@@ -18,7 +18,7 @@ use num_bigint::BigUint;
 
 use crate::joint_dfs::{
     fast_positive_ratio_float, validate_joint_options, CompactJointOverlaySlices, FxHashMap,
-    FxHashSet, JointSessionReadSnapshot, JointSessionState, RouteKey, WordRange,
+    FxHashSet, JointEdge, JointSessionReadSnapshot, JointSessionState, RouteKey, WordRange,
 };
 use crate::{
     above_spread, deadline_expired_with_clock, integer_bytes, route_key_bytes, EnumerationStats,
@@ -6952,6 +6952,100 @@ impl Drop for PooledBitset {
     }
 }
 
+const MAINNET_WETH_HEX_LOWER: &str = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+
+#[inline]
+fn is_weth_token_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("weth") || name.eq_ignore_ascii_case(MAINNET_WETH_HEX_LOWER)
+}
+
+#[inline]
+fn resolve_weth_token_id(
+    token_names: &[String],
+    funding_tokens: &[u32],
+    funding_empty: bool,
+) -> Option<u32> {
+    if !funding_empty {
+        for &tid in funding_tokens {
+            if token_names
+                .get(tid as usize)
+                .is_some_and(|name| is_weth_token_name(name))
+            {
+                return Some(tid);
+            }
+        }
+        None
+    } else {
+        for (idx, name) in token_names.iter().enumerate() {
+            if is_weth_token_name(name) {
+                return u32::try_from(idx).ok();
+            }
+        }
+        None
+    }
+}
+
+/// Selects the single canonical preferred rotation index from `valid_starts` (`len >= 1`)
+/// for a directed cycle `raw_edges` (`2 <= k <= 6`) in O(k) stack-only work (ZERO heap
+/// allocations, ZERO inner DFS overhead):
+/// 1. Prefer a rotation starting at `preferred_start_token` (WETH), avoiding profit-tail swaps;
+/// 2. Otherwise prefer the smallest starting `token_id` (`edges[raw_edges[s]].from`);
+/// 3. Tie-break identically-starting rotations (e.g. protocol-repeat cycles visiting the same
+///    starting token twice) by lexicographically smallest rotated directed edge-slot sequence.
+///
+/// Purely a function of the physical directed cycle (100% invariant to cyclic shifts of
+/// `raw_edges`), ensuring identical physical cycles always collapse to the same canonical
+/// rotation across DFS discovery orders and thread counts.
+#[inline]
+fn select_canonical_preferred_start(
+    raw_edges: &[u32],
+    edges: &[JointEdge],
+    valid_starts: &[usize],
+    preferred_start_token: Option<u32>,
+) -> usize {
+    let Some(&first) = valid_starts.first() else {
+        return 0;
+    };
+    if valid_starts.len() == 1 {
+        return first;
+    }
+    let k = raw_edges.len();
+    let mut best = first;
+    let mut best_tok = edges[raw_edges[best] as usize].from;
+    let mut best_is_pref = preferred_start_token == Some(best_tok);
+
+    for &cand in &valid_starts[1..] {
+        let cand_tok = edges[raw_edges[cand] as usize].from;
+        let cand_is_pref = preferred_start_token == Some(cand_tok);
+        let better = match (cand_is_pref, best_is_pref) {
+            (true, false) => true,
+            (false, true) => false,
+            _ => match cand_tok.cmp(&best_tok) {
+                Ordering::Less => true,
+                Ordering::Greater => false,
+                Ordering::Equal => {
+                    let mut lex_less = false;
+                    for step in 0..k {
+                        let c_edge = raw_edges[(cand + step) % k];
+                        let b_edge = raw_edges[(best + step) % k];
+                        if c_edge != b_edge {
+                            lex_less = c_edge < b_edge;
+                            break;
+                        }
+                    }
+                    lex_less
+                }
+            },
+        };
+        if better {
+            best = cand;
+            best_tok = cand_tok;
+            best_is_pref = cand_is_pref;
+        }
+    }
+    best
+}
+
 /// Owned, `Arc`-shareable (`'static + Send + Sync`) read-only query context across flat
 /// `FlatComputePool` worker chunks (`C12.2C`, zero unsafe code!).
 struct ClosureQueryCtx {
@@ -6986,6 +7080,12 @@ struct ClosureQueryCtx {
     victim_tokens: FxHashSet<u32>,
     funding_set: FxHashSet<u32>,
     funding_empty: bool,
+    /// Preferred starting token (WETH) when deduplicating cyclic rotations of a physical cycle.
+    preferred_start_token: Option<u32>,
+    /// When `true`, collapse all valid cyclic rotations of the same physical directed cycle to
+    /// a single canonical preferred rotation BEFORE inserting into `emitted_keys` /
+    /// `best_by_pool_set` / counting against `max_results_cap`.
+    dedup_cyclic_rotations: bool,
     max_hops: usize,
     threshold: BigUint,
     spread_reject_f64: f64,
@@ -7745,37 +7845,60 @@ impl<'a> LocalClosureCollector<'a> {
         let mut valid_starts = [0usize; 6];
         let mut valid_starts_len = 0usize;
         if self.ctx.funding_empty {
-            let mut best_start = 0usize;
-            for s in 1..k {
-                if raw_edges[s] < raw_edges[best_start] {
-                    best_start = s;
+            if self.ctx.dedup_cyclic_rotations {
+                for start in 0..k {
+                    if has_token_repeat {
+                        self.scratch_rotated.clear();
+                        for step in 0..k {
+                            self.scratch_rotated
+                                .push(raw_edges[(start + step) % k] as usize);
+                        }
+                        if !is_protocol_repeat_eligible_closure(
+                            &self.ctx.session,
+                            &self.scratch_rotated,
+                        ) {
+                            continue;
+                        }
+                    }
+                    valid_starts[valid_starts_len] = start;
+                    valid_starts_len += 1;
                 }
-            }
-            let try_starts = if has_token_repeat {
-                0..k
             } else {
-                best_start..(best_start + 1)
-            };
-            for offset_idx in try_starts {
-                let start = if has_token_repeat {
-                    (best_start + offset_idx) % k
+                let mut best_start = 0usize;
+                for s in 1..k {
+                    if raw_edges[s] < raw_edges[best_start] {
+                        best_start = s;
+                    }
+                }
+                let try_starts = if has_token_repeat {
+                    0..k
                 } else {
-                    offset_idx
+                    best_start..(best_start + 1)
                 };
-                self.scratch_rotated.clear();
-                for step in 0..k {
-                    self.scratch_rotated
-                        .push(raw_edges[(start + step) % k] as usize);
-                }
-                if has_token_repeat
-                    && !is_protocol_repeat_eligible_closure(&self.ctx.session, &self.scratch_rotated)
-                {
-                    continue;
-                }
-                valid_starts[valid_starts_len] = start;
-                valid_starts_len += 1;
-                if has_token_repeat {
-                    break;
+                for offset_idx in try_starts {
+                    let start = if has_token_repeat {
+                        (best_start + offset_idx) % k
+                    } else {
+                        offset_idx
+                    };
+                    self.scratch_rotated.clear();
+                    for step in 0..k {
+                        self.scratch_rotated
+                            .push(raw_edges[(start + step) % k] as usize);
+                    }
+                    if has_token_repeat
+                        && !is_protocol_repeat_eligible_closure(
+                            &self.ctx.session,
+                            &self.scratch_rotated,
+                        )
+                    {
+                        continue;
+                    }
+                    valid_starts[valid_starts_len] = start;
+                    valid_starts_len += 1;
+                    if has_token_repeat {
+                        break;
+                    }
                 }
             }
         } else {
@@ -7784,15 +7907,18 @@ impl<'a> LocalClosureCollector<'a> {
                 if !self.ctx.funding_set.contains(&start_tok) {
                     continue;
                 }
-                self.scratch_rotated.clear();
-                for step in 0..k {
-                    self.scratch_rotated
-                        .push(raw_edges[(start + step) % k] as usize);
-                }
-                if has_token_repeat
-                    && !is_protocol_repeat_eligible_closure(&self.ctx.session, &self.scratch_rotated)
-                {
-                    continue;
+                if has_token_repeat {
+                    self.scratch_rotated.clear();
+                    for step in 0..k {
+                        self.scratch_rotated
+                            .push(raw_edges[(start + step) % k] as usize);
+                    }
+                    if !is_protocol_repeat_eligible_closure(
+                        &self.ctx.session,
+                        &self.scratch_rotated,
+                    ) {
+                        continue;
+                    }
                 }
                 valid_starts[valid_starts_len] = start;
                 valid_starts_len += 1;
@@ -7803,7 +7929,23 @@ impl<'a> LocalClosureCollector<'a> {
             return;
         }
 
-        for &start in &valid_starts[..valid_starts_len] {
+        // C14.1: Deduplicate cyclic rotations of the same physical cycle BEFORE counting against
+        // `max_results_cap` (or emitting in `UnifiedEnumKernel`), preferring the WETH-starting
+        // rotation when eligible or the deterministic canonical smallest start otherwise.
+        let starts_slice: &[usize] = if self.ctx.dedup_cyclic_rotations && valid_starts_len > 1 {
+            let best_start = select_canonical_preferred_start(
+                raw_edges,
+                edges,
+                &valid_starts[..valid_starts_len],
+                self.ctx.preferred_start_token,
+            );
+            valid_starts[0] = best_start;
+            &valid_starts[..1]
+        } else {
+            &valid_starts[..valid_starts_len]
+        };
+
+        for &start in starts_slice {
             self.scratch_rotated.clear();
             for step in 0..k {
                 self.scratch_rotated
@@ -7845,8 +7987,9 @@ impl<'a> LocalClosureCollector<'a> {
             for &idx in &self.scratch_rotated {
                 let e = &edges[idx];
                 // Ordered per-hop `(from_token, primary_pool, sorted_extra_resources)` preserves
-                // distinct multi-token PropAMM swap orders and distinct funding-token rotations
-                // while deduplicating duplicate adapters on the same directed pool.
+                // distinct multi-token PropAMM swap orders and distinct directions while
+                // deduplicating duplicate adapters on the same directed pool (cyclic rotations
+                // are already canonically collapsed above when `dedup_cyclic_rotations` is set).
                 self.scratch_pool_key.push(e.from | 0x8000_0000);
                 self.scratch_pool_key.push(e.pool);
                 if self.ctx.session.has_extra_resources() {
@@ -11194,15 +11337,20 @@ pub(crate) fn enumerate_with_frozen_closure_slices_with_clock<F>(
 where
     F: FnMut(&[usize], &BigUint, &BigUint) -> std::result::Result<(), String>,
 {
-    enumerate_with_frozen_closure_slices_with_clock_and_mode(session, table, overlay, clock, false, emit)
+    enumerate_with_frozen_closure_slices_with_clock_and_mode(
+        session, table, overlay, clock, false, None, false, emit,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn enumerate_with_frozen_closure_slices_with_clock_and_mode<F>(
     session: &JointSessionState,
     table: &FrozenClosureTable,
     overlay: CompactJointOverlaySlices<'_>,
     clock: Option<&dyn RuntimeClock>,
     blockscan_any_seed: bool,
+    preferred_start_token: Option<u32>,
+    dedup_cyclic_rotations: bool,
     emit: F,
 ) -> std::result::Result<EnumerationStats, String>
 where
@@ -11215,6 +11363,8 @@ where
         overlay,
         clock,
         blockscan_any_seed,
+        preferred_start_token,
+        dedup_cyclic_rotations,
         shared_flat_hot_pool(),
         hint,
         emit,
@@ -11229,6 +11379,8 @@ pub(crate) fn enumerate_with_frozen_closure_slices_with_clock_and_mode_per_hop<F
     overlay: CompactJointOverlaySlices<'_>,
     clock: Option<&dyn RuntimeClock>,
     blockscan_any_seed: bool,
+    preferred_start_token: Option<u32>,
+    dedup_cyclic_rotations: bool,
     emit: F,
     on_hop_completed: &mut H,
 ) -> std::result::Result<EnumerationStats, String>
@@ -11243,6 +11395,8 @@ where
         overlay,
         clock,
         blockscan_any_seed,
+        preferred_start_token,
+        dedup_cyclic_rotations,
         shared_flat_hot_pool(),
         hint,
         emit,
@@ -11270,6 +11424,8 @@ where
         overlay,
         clock,
         blockscan_any_seed,
+        None,
+        false,
         pool,
         hint,
         emit,
@@ -11284,6 +11440,8 @@ fn enumerate_with_frozen_closure_slices_on_pool_per_hop<F, H>(
     overlay: CompactJointOverlaySlices<'_>,
     clock: Option<&dyn RuntimeClock>,
     blockscan_any_seed: bool,
+    preferred_start_token: Option<u32>,
+    dedup_cyclic_rotations: bool,
     pool: &Arc<FlatComputePool>,
     hint: FlatExecHint,
     mut emit: F,
@@ -11312,6 +11470,8 @@ where
         overlay,
         clock,
         blockscan_any_seed,
+        preferred_start_token,
+        dedup_cyclic_rotations,
         pool,
         hint,
         on_hop_completed,
@@ -11329,6 +11489,8 @@ fn enumerate_with_frozen_closure_slices_compute_on_pool<H>(
     overlay: CompactJointOverlaySlices<'_>,
     clock: Option<&dyn RuntimeClock>,
     blockscan_any_seed: bool,
+    preferred_start_token: Option<u32>,
+    dedup_cyclic_rotations: bool,
     pool: &Arc<FlatComputePool>,
     hint: FlatExecHint,
     mut on_hop_completed: Option<&mut H>,
@@ -11867,6 +12029,15 @@ where
         return Ok((stats, Vec::new()));
     }
 
+    let resolved_preferred_start = preferred_start_token.or_else(|| {
+        resolve_weth_token_id(
+            session.token_names(),
+            overlay.funding_tokens,
+            overlay.funding_empty,
+        )
+    });
+    let effective_dedup_cyclic_rotations = dedup_cyclic_rotations || max_results_cap.is_some();
+
     let ctx = Arc::new(ClosureQueryCtx {
         session: session.read_snapshot(),
         table: table.shallow_clone(),
@@ -11889,6 +12060,8 @@ where
         victim_tokens,
         funding_set,
         funding_empty: overlay.funding_empty,
+        preferred_start_token: resolved_preferred_start,
+        dedup_cyclic_rotations: effective_dedup_cyclic_rotations,
         max_hops,
         threshold,
         spread_reject_f64: min_ratio_f64 * FLOAT_SPREAD_SLACK,
@@ -14001,6 +14174,8 @@ pub(crate) enum BlockScanSeedInput<'a> {
 pub(crate) struct OrderedPairSearchParams<'a> {
     pub funding_tokens: &'a [u32],
     pub funding_empty: bool,
+    pub preferred_start_token: Option<u32>,
+    pub dedup_cyclic_rotations: bool,
     pub min_spread_bps: f64,
     pub max_hops: usize,
     pub allow_repeated_pools: bool,
@@ -14147,6 +14322,16 @@ fn enumerate_ordered_pair_seeds_on_frozen_closure_compute_on_pool(
     let mut merged_uncapped: Vec<(Vec<usize>, BigUint, BigUint)> = Vec::new();
     let mut pairs_processed: usize = 0;
 
+    let resolved_preferred_start = params.preferred_start_token.or_else(|| {
+        resolve_weth_token_id(
+            session.token_names(),
+            params.funding_tokens,
+            params.funding_empty,
+        )
+    });
+    let effective_dedup_cyclic_rotations =
+        params.dedup_cyclic_rotations || max_results_cap.is_some();
+
     let build_ctx = |ub2_map: FxHashMap<u32, Arc<FrameUb2>>| -> Arc<ClosureQueryCtx> {
         Arc::new(ClosureQueryCtx {
             session: snap.clone(),
@@ -14170,6 +14355,8 @@ fn enumerate_ordered_pair_seeds_on_frozen_closure_compute_on_pool(
             victim_tokens: FxHashSet::default(),
             funding_set: funding_set.clone(),
             funding_empty: params.funding_empty,
+            preferred_start_token: resolved_preferred_start,
+            dedup_cyclic_rotations: effective_dedup_cyclic_rotations,
             max_hops,
             threshold: threshold.clone(),
             spread_reject_f64: min_ratio_f64 * FLOAT_SPREAD_SLACK,
@@ -19730,6 +19917,8 @@ mod tests {
                 victim_tokens: FxHashSet::default(),
                 funding_set: FxHashSet::default(),
                 funding_empty: true,
+                preferred_start_token: None,
+                dedup_cyclic_rotations: true,
                 max_hops: 6,
                 threshold: BigUint::from(10_010u32),
                 spread_reject_f64: 1.001,
@@ -20466,6 +20655,99 @@ mod tests {
             out.iter().any(|(p, _, _)| p.len() == 2) && out.iter().any(|(p, _, _)| p.len() == 5),
             "P3 minimax scales must preserve all 2-hop and 5-hop profitable cycles losslessly (got {})",
             out.len()
+        );
+    }
+
+    #[test]
+    fn c14_1_low_level_capped_dedups_rotations_preferring_non_zero_weth_and_uncapped_keeps_oracle() {
+        // Put WETH intentionally at non-zero token ID 2 (`["USDC", "USDT", "WETH", "DAI"]`)
+        // to prove WETH preference works regardless of token interning ID, AND verify:
+        // - Low-level `max_results: None` keeps all 3 funded rotations (exact-oracle contract);
+        // - Low-level `max_results: Some(16)` collapses to 1 cycle starting at WETH (tid 2),
+        //   and collapses a non-WETH cycle (`USDC -> USDT -> DAI -> USDC`) to 1 cycle starting at
+        //   deterministic smallest funded token ID (`USDC` = tid 0).
+        let tokens = ["USDC", "USDT", "WETH", "DAI"];
+        let mut edges: Vec<(u32, u32, u32, u32, u32, Option<(u32, u32)>)> = Vec::new();
+        let mut p = 0u32;
+        let mut add = |u: u32, v: u32, num: u32| -> usize {
+            let idx = edges.len();
+            edges.push((u, v, p, num, 10_000, Some((num, 10_000))));
+            p += 1;
+            idx
+        };
+
+        // Trigger overlay edge `0 (USDC) -> 1 (USDT)` (starts at USDC, NOT WETH!)
+        let e_usdc_usdt = add(0, 1, 10_000);
+        // WETH cycle: `USDC(0) -> USDT(1) -> WETH(2) -> USDC(0)`
+        let e_usdt_weth = add(1, 2, 10_150);
+        let e_weth_usdc = add(2, 0, 10_150);
+        // Non-WETH cycle: `USDC(0) -> USDT(1) -> DAI(3) -> USDC(0)`
+        let e_usdt_dai = add(1, 3, 10_120);
+        let e_dai_usdc = add(3, 0, 10_120);
+
+        let session = init_session(&edges, &tokens, p, None);
+        session
+            .build_frozen_closure_with_hops(&[0, 1, 2, 3], true, 3)
+            .unwrap();
+
+        let (ov_w, ov_o) = pack_u32_words(&[(10_200, 10_000, Some((10_200, 10_000)))]);
+        let run = |cap: Option<u32>| -> Vec<Vec<usize>> {
+            let mut out = Vec::new();
+            session
+                .enumerate_with_frozen_closure_slices(
+                    CompactJointOverlaySlices {
+                        indices: &[e_usdc_usdt as u32],
+                        has_value: &[1],
+                        val_float: &[1.02],
+                        quote_float: &[1.02],
+                        bigint_words: &ov_w,
+                        bigint_offsets: &ov_o,
+                        signal_buys: &[],
+                        signal_sells: &[],
+                        funding_tokens: &[3, 1, 0, 2],
+                        funding_empty: false,
+                        min_spread_bps: 10.0,
+                        max_hops: 3.0,
+                        allow_repeated_pools: false,
+                        allow_repeated_tokens: false,
+                        allow_protocol_repeats: false,
+                        prefix_pruning_enabled: false,
+                        max_prefix_drawdown_bps: 500.0,
+                        hop_tokens_per_step: 0.0,
+                        deadline_at_ms: f64::INFINITY,
+                        threads: 2,
+                        memory_limit_bytes: 64.0 * 1024.0 * 1024.0,
+                        max_results: cap,
+                        require_overlay_edge: true,
+                        overlay_role_mask: Some(&[1]),
+                        required_role_mask: 1,
+                        cancel_flag: None,
+                    },
+                    |path, _, _| {
+                        out.push(path.to_vec());
+                        Ok(())
+                    },
+                )
+                .unwrap();
+            out
+        };
+
+        // Uncapped low-level exact-oracle preserves all 3 funded rotations per 3-hop cycle (6 total).
+        let uncapped = run(None);
+        assert_eq!(uncapped.len(), 6);
+
+        // Capped mode deduplicates cyclic rotations before cap (strictly 2 unique physical cycles!).
+        let capped = run(Some(16));
+        assert_eq!(capped.len(), 2);
+        assert_eq!(
+            capped[0],
+            vec![e_weth_usdc, e_usdc_usdt, e_usdt_weth],
+            "WETH-containing cycle must rotate to WETH start even when WETH has tid=2"
+        );
+        assert_eq!(
+            capped[1],
+            vec![e_usdc_usdt, e_usdt_dai, e_dai_usdc],
+            "non-WETH cycle must rotate deterministically to smallest funded token ID (USDC=0)"
         );
     }
 }

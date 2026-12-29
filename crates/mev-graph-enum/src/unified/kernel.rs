@@ -354,6 +354,7 @@ impl UnifiedEnumKernel {
             Ok(())
         };
 
+        let preferred_weth_tid = table.token_id(&table.weth_address());
         let search_res = if let Some(cb) = on_hop_completed.as_mut() {
             let mut raw_hop_cb = |completed_hop: u8, raw: &[(Vec<usize>, BigUint, BigUint)]| -> bool {
                 let mut snap_cycles = Vec::with_capacity(raw.len());
@@ -371,6 +372,8 @@ impl UnifiedEnumKernel {
                 slices,
                 query.clock,
                 false,
+                preferred_weth_tid,
+                true,
                 &mut push_cycle,
                 &mut raw_hop_cb,
             )
@@ -381,6 +384,8 @@ impl UnifiedEnumKernel {
                 slices,
                 query.clock,
                 false,
+                preferred_weth_tid,
+                true,
                 &mut push_cycle,
             )
         };
@@ -527,6 +532,7 @@ impl UnifiedEnumKernel {
             Ok(())
         };
 
+        let preferred_weth_tid = table.token_id(&table.weth_address());
         let mut fired_overlay_per_hop = false;
         let search_res = match seed_plan {
             UnifiedSeedPlan::OverlayAnchored(OverlayAnchorSeedPlan {
@@ -588,6 +594,8 @@ impl UnifiedEnumKernel {
                         slices,
                         query.clock,
                         false,
+                        preferred_weth_tid,
+                        true,
                         &mut push_cycle,
                         &mut raw_hop_cb,
                     )
@@ -598,6 +606,8 @@ impl UnifiedEnumKernel {
                         slices,
                         query.clock,
                         false,
+                        preferred_weth_tid,
+                        true,
                         &mut push_cycle,
                     )
                 }
@@ -622,6 +632,8 @@ impl UnifiedEnumKernel {
                         OrderedPairSearchParams {
                             funding_tokens: query.funding_tokens,
                             funding_empty: query.funding_empty,
+                            preferred_start_token: preferred_weth_tid,
+                            dedup_cyclic_rotations: true,
                             min_spread_bps: query.min_spread_bps,
                             max_hops: query.max_hops,
                             allow_repeated_pools: query.allow_repeated_pools,
@@ -651,6 +663,8 @@ impl UnifiedEnumKernel {
                     OrderedPairSearchParams {
                         funding_tokens: query.funding_tokens,
                         funding_empty: query.funding_empty,
+                        preferred_start_token: preferred_weth_tid,
+                        dedup_cyclic_rotations: true,
                         min_spread_bps: query.min_spread_bps,
                         max_hops: query.max_hops,
                         allow_repeated_pools: query.allow_repeated_pools,
@@ -1317,6 +1331,559 @@ mod c12_3c_kernel_tests {
                 "early stop at hop {stop_at} MUST NOT return > {stop_at}-hop cycles"
             );
             assert!(stopped.cycles.iter().any(|c| c.hops == stop_at as usize));
+        }
+    }
+
+    #[test]
+    fn c14_1_enum_dedups_cyclic_rotations_before_cap_preferring_weth() {
+        use std::collections::HashSet;
+
+        use crate::closure::canonical_cycle_route_key;
+        use crate::unified::selector::{UnifiedSeatSelectionRequest, UnifiedSeatSelector};
+
+        const USDC: Address = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        const USDT: Address = address!("dac17f958d2ee523a2206206994597c13d831ec7");
+        const DAI: Address = address!("6b175474e89094c44da98b954eedeac495271d0f");
+
+        let mut edges = Vec::new();
+        let mut base_quotes = HashMap::new();
+        let mut public_ids = BTreeSet::new();
+        let mut p = 1u32;
+
+        let mut add_edge = |eid: String, u: Address, v: Address, out_amt: u128| {
+            let ik = format!("pool-c14-1-{p}");
+            edges.push(UnifiedEdgeSpec {
+                edge_id: eid.clone(),
+                pool_address: pool_addr(p),
+                instance_key: ik.clone(),
+                token_in: u,
+                token_out: v,
+                state_resource_key: ik.clone(),
+                resources: vec![ik.clone()],
+                conflict_resources: vec![ik],
+                is_protocol: false,
+                is_standby: false,
+                conversion: true,
+                leaves_standing_position: false,
+                depth_score: None,
+            });
+            base_quotes.insert(
+                eid.clone(),
+                (U256::from(1_000_000_000_000_000_000u128), U256::from(out_amt)),
+            );
+            public_ids.insert(eid);
+            p += 1;
+        };
+
+        // Active overlay trigger edge `USDC -> USDT` (starts at USDC, NOT WETH!) so DFS closes
+        // raw cycles starting at USDC (`USDC -> USDT -> WETH -> USDC`).
+        add_edge(
+            "ov-usdc-usdt".to_string(),
+            USDC,
+            USDT,
+            1_000_000_000_000_000_000,
+        );
+        // Shared closing leg `USDT -> WETH`.
+        add_edge(
+            "usdt-weth".to_string(),
+            USDT,
+            WETH,
+            1_000_000_000_000_000_000,
+        );
+
+        // 50 distinct high-spread 3-hop physical cycles `WETH -> USDC -> USDT -> WETH`
+        // (150 total funded rotations > 112 cap BEFORE deduplication!).
+        for i in 0..50usize {
+            add_edge(
+                format!("hi-weth-usdc-{i:02}"),
+                WETH,
+                USDC,
+                1_030_000_000_000_000_000 + (i as u128) * 100_000_000_000_000,
+            );
+        }
+        // 30 distinct lower-spread 3-hop physical cycles `WETH -> USDC -> USDT -> WETH`
+        // (total 80 WETH cycles = 240 rotations > 112; BEFORE deduplication ALL 30 were truncated!).
+        let mut lower_spread_eids = Vec::with_capacity(30);
+        for i in 0..30usize {
+            let eid = format!("lo-weth-usdc-{i:02}");
+            lower_spread_eids.push(eid.clone());
+            add_edge(
+                eid,
+                WETH,
+                USDC,
+                1_005_000_000_000_000_000 + (i as u128) * 100_000_000_000_000,
+            );
+        }
+        // 1 non-WETH 3-hop physical cycle `USDC -> USDT -> DAI -> USDC` (all 3 tokens funded, no WETH).
+        add_edge(
+            "usdt-dai".to_string(),
+            USDT,
+            DAI,
+            1_002_000_000_000_000_000,
+        );
+        add_edge(
+            "dai-usdc".to_string(),
+            DAI,
+            USDC,
+            1_002_000_000_000_000_000,
+        );
+
+        let mut token_marks = BTreeMap::new();
+        for t in [WETH, USDC, USDT, DAI] {
+            token_marks.insert(t, TokenMarkRate::one());
+        }
+
+        let table = UnifiedEnumTable::build(UnifiedTableBuildInput {
+            static_topology: None,
+            edges,
+            base_quotes,
+            token_marks,
+            base_disabled_edge_ids: BTreeSet::new(),
+            standby_edge_ids: BTreeSet::new(),
+            public_quote_edge_ids: public_ids,
+            weth_address: WETH,
+            hop_tokens_per_step: 0,
+            allow_protocol_repeats: false,
+            initial_hub_tokens: vec![WETH, USDC, USDT, DAI],
+        })
+        .expect("build c14.1 table");
+
+        // Deliberately pass funding tokens in non-WETH-first order (like production BTreeSet<Address>:
+        // DAI < USDC < WETH < USDT)!
+        let funding_ids = table.funding_token_ids(&[DAI, USDC, USDT, WETH]);
+        assert_eq!(funding_ids.len(), 4);
+
+        let ov_input = FrameOverlayInput {
+            active_quotes: vec![EdgeQuote::new(
+                "ov-usdc-usdt",
+                U256::from(1_000_000_000_000_000_000u128),
+                U256::from(1_010_000_000_000_000_000u128),
+            )],
+            ..Default::default()
+        };
+        let ov = table.build_frame_overlay(&ov_input).expect("build overlay");
+        let slot_ov = table
+            .build_frame_overlay_from_slots(&FrameSlotOverlayInput::from_frame_overlay_input(
+                &table, &ov_input,
+            ))
+            .expect("build slot overlay");
+
+        let res_1t = UnifiedEnumKernel::enumerate(
+            &table,
+            UnifiedEnumQuery {
+                mode: UnifiedEnumMode::OverlayAnchored {
+                    overlay: &ov,
+                    require_overlay_edge: true,
+                    required_role_mask: 1,
+                },
+                funding_tokens: &funding_ids,
+                funding_empty: false,
+                min_spread_bps: 10.0,
+                max_hops: 3,
+                allow_repeated_pools: false,
+                allow_repeated_tokens: false,
+                allow_protocol_repeats: false,
+                prefix_pruning_enabled: false,
+                max_prefix_drawdown_bps: 500.0,
+                max_results: Some(112),
+                threads: 1,
+                memory_limit_bytes: 128.0 * 1024.0 * 1024.0,
+                deadline_at_ms: f64::INFINITY,
+                cancel_flag: None,
+                clock: None,
+            },
+        )
+        .expect("enum 1t");
+
+        // 81 distinct physical cycles (50 hi + 30 lo + 1 non-WETH) all fit cleanly inside 112 cap
+        // (would have been 243 rotations burning 3x slots and truncating all 30 lo + 12+ hi!).
+        assert_eq!(
+            res_1t.cycles.len(),
+            81,
+            "expected strictly 1 rotation per physical cycle (81 total), got {}",
+            res_1t.cycles.len()
+        );
+
+        let mut canonical_keys = HashSet::new();
+        let mut weth_cycle_count = 0usize;
+        let mut non_weth_starts = Vec::new();
+        for c in &res_1t.cycles {
+            assert_eq!(c.hops, 3);
+            assert!(
+                canonical_keys.insert(canonical_cycle_route_key(&c.edge_ids)),
+                "duplicate cyclic rotation emitted for {:?}",
+                c.edge_ids
+            );
+            let first_spec = table.edge_spec(c.edge_slots[0]).expect("first spec");
+            let touches_weth = c.edge_slots.iter().any(|&s| {
+                let sp = table.edge_spec(s).expect("spec");
+                sp.token_in == WETH || sp.token_out == WETH
+            });
+            if touches_weth {
+                weth_cycle_count += 1;
+                assert_eq!(
+                    first_spec.token_in, WETH,
+                    "WETH-containing cycle MUST rotate to WETH start (got {:?}, start={:?})",
+                    c.edge_ids, first_spec.token_in
+                );
+            } else {
+                non_weth_starts.push(first_spec.token_in);
+            }
+        }
+        assert_eq!(weth_cycle_count, 80);
+        assert_eq!(non_weth_starts.len(), 1);
+        // Deterministic canonical smallest start token_id among {USDC, USDT, DAI}
+        let expected_non_weth_start = [USDC, USDT, DAI]
+            .into_iter()
+            .min_by_key(|a| table.token_id(a).expect("tid"))
+            .expect("min");
+        assert_eq!(non_weth_starts[0], expected_non_weth_start);
+
+        // Prove ALL 30 lower-spread distinct physical cycles survived inside the 112 cap!
+        for lo_eid in &lower_spread_eids {
+            assert!(
+                res_1t.cycles.iter().any(|c| c.edge_ids[0] == *lo_eid),
+                "distinct lower-spread cycle starting with {lo_eid} must fit inside 112 cap"
+            );
+        }
+
+        // Bit-exact parity across threads=4, fast-slots, and per-hop callback!
+        let res_4t = UnifiedEnumKernel::enumerate(
+            &table,
+            UnifiedEnumQuery {
+                mode: UnifiedEnumMode::OverlayAnchored {
+                    overlay: &ov,
+                    require_overlay_edge: true,
+                    required_role_mask: 1,
+                },
+                funding_tokens: &funding_ids,
+                funding_empty: false,
+                min_spread_bps: 10.0,
+                max_hops: 3,
+                allow_repeated_pools: false,
+                allow_repeated_tokens: false,
+                allow_protocol_repeats: false,
+                prefix_pruning_enabled: false,
+                max_prefix_drawdown_bps: 500.0,
+                max_results: Some(112),
+                threads: 4,
+                memory_limit_bytes: 128.0 * 1024.0 * 1024.0,
+                deadline_at_ms: f64::INFINITY,
+                cancel_flag: None,
+                clock: None,
+            },
+        )
+        .expect("enum 4t");
+        assert_eq!(res_4t.cycles, res_1t.cycles);
+
+        let fast_res = UnifiedEnumKernel::enumerate_fast_slots(
+            &table,
+            UnifiedEnumSlotQuery {
+                overlay: &slot_ov,
+                require_overlay_edge: true,
+                required_role_mask: 1,
+                funding_tokens: &funding_ids,
+                funding_empty: false,
+                min_spread_bps: 10.0,
+                max_hops: 3,
+                allow_repeated_pools: false,
+                allow_repeated_tokens: false,
+                allow_protocol_repeats: false,
+                prefix_pruning_enabled: false,
+                max_prefix_drawdown_bps: 500.0,
+                max_results: Some(112),
+                threads: 4,
+                memory_limit_bytes: 128.0 * 1024.0 * 1024.0,
+                deadline_at_ms: f64::INFINITY,
+                cancel_flag: None,
+                clock: None,
+            },
+        )
+        .expect("fast slots");
+        assert_eq!(fast_res.cycles, res_1t.cycles);
+
+        let mut streamed_last = Vec::new();
+        let streamed_res = UnifiedEnumKernel::enumerate_per_hop_with_callback(
+            &table,
+            UnifiedEnumQuery {
+                mode: UnifiedEnumMode::OverlayAnchored {
+                    overlay: &ov,
+                    require_overlay_edge: true,
+                    required_role_mask: 1,
+                },
+                funding_tokens: &funding_ids,
+                funding_empty: false,
+                min_spread_bps: 10.0,
+                max_hops: 3,
+                allow_repeated_pools: false,
+                allow_repeated_tokens: false,
+                allow_protocol_repeats: false,
+                prefix_pruning_enabled: false,
+                max_prefix_drawdown_bps: 500.0,
+                max_results: Some(112),
+                threads: 4,
+                memory_limit_bytes: 128.0 * 1024.0 * 1024.0,
+                deadline_at_ms: f64::INFINITY,
+                cancel_flag: None,
+                clock: None,
+            },
+            |_h, snap, _ms| {
+                streamed_last = snap.to_vec();
+                true
+            },
+        )
+        .expect("streamed");
+        assert_eq!(streamed_res.cycles, res_1t.cycles);
+        assert_eq!(streamed_last, res_1t.cycles);
+
+        // UnifiedSeatSelector receives strictly 81 distinct pool sets with ZERO cyclic duplicates!
+        let mut active_quote_map = HashMap::new();
+        active_quote_map.insert(
+            "ov-usdc-usdt".to_string(),
+            (
+                U256::from(1_000_000_000_000_000_000u128),
+                U256::from(1_010_000_000_000_000_000u128),
+            ),
+        );
+        let sel = UnifiedSeatSelector::select(&UnifiedSeatSelectionRequest {
+            cycles: &res_1t.cycles,
+            index: table.topology_index(),
+            active_quotes: &active_quote_map,
+            base_quotes: table.base_quotes(),
+            token_marks: table.base_marks(),
+            extra_marks: &BTreeMap::new(),
+            weth_address: WETH,
+            disabled_edge_ids: &BTreeSet::new(),
+            rejected_pool_instance_keys: &HashSet::new(),
+            touched_instance_keys: &HashSet::new(),
+            incumbent_route_edge_ids: None,
+            max_cycles: 28,
+            distinct_scan_cap: 112,
+            multi_cycle_packing_enabled: true,
+            requested_fine_top_k: None,
+            use_two_sided_capacity: false,
+        });
+        assert_eq!(sel.distinct_pool_count, 81);
+    }
+
+    #[test]
+    fn c14_1_enum_dedup_preserves_distinct_cycles_zero_loss() {
+        use std::collections::HashSet;
+
+        use crate::closure::canonical_cycle_route_key;
+
+        const USDC: Address = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        const USDT: Address = address!("dac17f958d2ee523a2206206994597c13d831ec7");
+        const DAI: Address = address!("6b175474e89094c44da98b954eedeac495271d0f");
+        let tok_x = tok(0x41);
+        let tok_y = tok(0x42);
+
+        let mut edges = Vec::new();
+        let mut base_quotes = HashMap::new();
+        let mut public_ids = BTreeSet::new();
+        let mut p = 100u32;
+
+        let mut add_edge =
+            |eid: &str, ik: &str, u: Address, v: Address, out_amt: u128, is_proto: bool| {
+                edges.push(UnifiedEdgeSpec {
+                    edge_id: eid.to_string(),
+                    pool_address: pool_addr(p),
+                    instance_key: ik.to_string(),
+                    token_in: u,
+                    token_out: v,
+                    state_resource_key: ik.to_string(),
+                    resources: vec![ik.to_string()],
+                    conflict_resources: vec![ik.to_string()],
+                    is_protocol: is_proto,
+                    is_standby: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    depth_score: None,
+                });
+                base_quotes.insert(
+                    eid.to_string(),
+                    (U256::from(1_000_000_000_000_000_000u128), U256::from(out_amt)),
+                );
+                public_ids.insert(eid.to_string());
+                p += 1;
+            };
+
+        // 1. Shared edges, different first-leg maker (`p-a` vs `p-b`), sharing `e-s1` and `e-s2`:
+        //    Cycle A: [e-a, e-s1, e-s2]
+        //    Cycle B: [e-b, e-s1, e-s2]
+        add_edge("e-a", "p-a", WETH, USDC, 1_015_000_000_000_000_000, false);
+        add_edge("e-b", "p-b", WETH, USDC, 1_012_000_000_000_000_000, false);
+        add_edge("e-s1", "p-s1", USDC, USDT, 1_010_000_000_000_000_000, false);
+        add_edge("e-s2", "p-s2", USDT, WETH, 1_010_000_000_000_000_000, false);
+
+        // 2. Exact reverse direction on the SAME pools (`p-a`, `p-s1`, `p-s2`) and SAME tokens:
+        //    Cycle C (reverse of A): [e-rev-1 (WETH->USDT on p-s2), e-rev-2 (USDT->USDC on p-s1), e-rev-3 (USDC->WETH on p-a)]
+        add_edge("e-rev-1", "p-s2", WETH, USDT, 1_010_000_000_000_000_000, false);
+        add_edge("e-rev-2", "p-s1", USDT, USDC, 1_010_000_000_000_000_000, false);
+        add_edge("e-rev-3", "p-a", USDC, WETH, 1_014_000_000_000_000_000, false);
+
+        // 3. Different hop counts sharing `e-a` and `e-s1`:
+        //    Cycle D (2-hop): [e-a, e-ret-2h]
+        //    Cycle E (4-hop): [e-a, e-s1, e-u-dai, e-dai-weth]
+        add_edge("e-ret-2h", "p-2h", USDC, WETH, 1_011_000_000_000_000_000, false);
+        add_edge("e-u-dai", "p-u-dai", USDT, DAI, 1_010_000_000_000_000_000, false);
+        add_edge("e-dai-weth", "p-dai-weth", DAI, WETH, 1_010_000_000_000_000_000, false);
+
+        // 4. Multi-token pools visited in two distinct token orders sharing pool set {p-m1, p-m2, p-m3}:
+        //    Cycle F: WETH -p-m1-> USDC -p-m2-> USDT -p-m3-> WETH
+        //    Cycle G: WETH -p-m1-> USDT -p-m2-> USDC -p-m3-> WETH
+        add_edge("e-m1-wu", "p-m1", WETH, USDC, 1_011_000_000_000_000_000, false);
+        add_edge("e-m2-ut", "p-m2", USDC, USDT, 1_011_000_000_000_000_000, false);
+        add_edge("e-m3-tw", "p-m3", USDT, WETH, 1_011_000_000_000_000_000, false);
+        add_edge("e-m1-wt", "p-m1", WETH, USDT, 1_011_000_000_000_000_000, false);
+        add_edge("e-m2-tu", "p-m2", USDT, USDC, 1_011_000_000_000_000_000, false);
+        add_edge("e-m3-uw", "p-m3", USDC, WETH, 1_011_000_000_000_000_000, false);
+
+        // 5. Protocol-repeat 5-hop cycle where WETH start is protocol-INELIGIBLE while USDC start
+        //    IS protocol-eligible (second visit to `tok_x` entered by protocol edge only when
+        //    starting at USDC!):
+        //    `USDC -> tok_x (non-proto) -> WETH -> tok_y -> tok_x (proto!) -> USDC`
+        //    Wait: if starting at WETH: WETH->tok_y->tok_x(proto)->USDC->tok_x(non-proto)->WETH =>
+        //    2nd visit to `tok_x` is NON-proto -> INELIGIBLE at WETH, ELIGIBLE at USDC!
+        add_edge("e-pr-1", "p-pr-1", USDC, tok_x, 1_015_000_000_000_000_000, false);
+        add_edge("e-pr-2", "p-pr-2", tok_x, WETH, 1_015_000_000_000_000_000, false);
+        add_edge("e-pr-3", "p-pr-3", WETH, tok_y, 1_015_000_000_000_000_000, false);
+        add_edge("e-pr-4", "p-pr-4", tok_y, tok_x, 1_015_000_000_000_000_000, true);
+        add_edge("e-pr-5", "p-pr-5", tok_x, USDC, 1_015_000_000_000_000_000, false);
+
+        let mut token_marks = BTreeMap::new();
+        for t in [WETH, USDC, USDT, DAI, tok_x, tok_y] {
+            token_marks.insert(t, TokenMarkRate::one());
+        }
+
+        let table = UnifiedEnumTable::build(UnifiedTableBuildInput {
+            static_topology: None,
+            edges,
+            base_quotes,
+            token_marks,
+            base_disabled_edge_ids: BTreeSet::new(),
+            standby_edge_ids: BTreeSet::new(),
+            public_quote_edge_ids: public_ids,
+            weth_address: WETH,
+            hop_tokens_per_step: 0,
+            allow_protocol_repeats: true,
+            initial_hub_tokens: vec![WETH, USDC, USDT, DAI],
+        })
+        .expect("build zero-loss table");
+
+        let funding_ids = table.funding_token_ids(&[DAI, USDC, USDT, WETH]);
+        let ov = table
+            .build_frame_overlay(&FrameOverlayInput {
+                active_quotes: vec![
+                    EdgeQuote::new(
+                        "e-s1",
+                        U256::from(1_000_000_000_000_000_000u128),
+                        U256::from(1_012_000_000_000_000_000u128),
+                    ),
+                    EdgeQuote::new(
+                        "e-rev-2",
+                        U256::from(1_000_000_000_000_000_000u128),
+                        U256::from(1_012_000_000_000_000_000u128),
+                    ),
+                    EdgeQuote::new(
+                        "e-ret-2h",
+                        U256::from(1_000_000_000_000_000_000u128),
+                        U256::from(1_012_000_000_000_000_000u128),
+                    ),
+                    EdgeQuote::new(
+                        "e-m2-ut",
+                        U256::from(1_000_000_000_000_000_000u128),
+                        U256::from(1_012_000_000_000_000_000u128),
+                    ),
+                    EdgeQuote::new(
+                        "e-m2-tu",
+                        U256::from(1_000_000_000_000_000_000u128),
+                        U256::from(1_012_000_000_000_000_000u128),
+                    ),
+                    EdgeQuote::new(
+                        "e-pr-1",
+                        U256::from(1_000_000_000_000_000_000u128),
+                        U256::from(1_018_000_000_000_000_000u128),
+                    ),
+                ],
+                ..Default::default()
+            })
+            .expect("build overlay");
+
+        let expected_cycles: &[(&[&str], Address)] = &[
+            (&["e-a", "e-s1", "e-s2"], WETH),
+            (&["e-b", "e-s1", "e-s2"], WETH),
+            (&["e-rev-1", "e-rev-2", "e-rev-3"], WETH),
+            (&["e-a", "e-ret-2h"], WETH),
+            (&["e-a", "e-s1", "e-u-dai", "e-dai-weth"], WETH),
+            (&["e-m1-wu", "e-m2-ut", "e-m3-tw"], WETH),
+            (&["e-m1-wt", "e-m2-tu", "e-m3-uw"], WETH),
+            (&["e-pr-1", "e-pr-2", "e-pr-3", "e-pr-4", "e-pr-5"], USDC),
+        ];
+
+        for (label, mode_is_blockscan, cap) in [
+            ("overlay-capped-112", false, Some(112)),
+            ("overlay-uncapped", false, None),
+            ("blockscan-capped-112", true, Some(112)),
+        ] {
+            let mode = if mode_is_blockscan {
+                UnifiedEnumMode::BlockScan { signal_pairs: None }
+            } else {
+                UnifiedEnumMode::OverlayAnchored {
+                    overlay: &ov,
+                    require_overlay_edge: true,
+                    required_role_mask: 1,
+                }
+            };
+            let res = UnifiedEnumKernel::enumerate(
+                &table,
+                UnifiedEnumQuery {
+                    mode,
+                    funding_tokens: &funding_ids,
+                    funding_empty: false,
+                    min_spread_bps: 10.0,
+                    max_hops: 5,
+                    allow_repeated_pools: false,
+                    allow_repeated_tokens: false,
+                    allow_protocol_repeats: true,
+                    prefix_pruning_enabled: false,
+                    max_prefix_drawdown_bps: 500.0,
+                    max_results: cap,
+                    threads: 2,
+                    memory_limit_bytes: 128.0 * 1024.0 * 1024.0,
+                    deadline_at_ms: f64::INFINITY,
+                    cancel_flag: None,
+                    clock: None,
+                },
+            )
+            .expect(label);
+
+            let mut seen_keys = HashSet::new();
+            for c in &res.cycles {
+                assert!(
+                    seen_keys.insert(canonical_cycle_route_key(&c.edge_ids)),
+                    "{label}: duplicate cyclic rotation found: {:?}",
+                    c.edge_ids
+                );
+            }
+
+            for &(exp_eids, exp_start_tok) in expected_cycles {
+                let exp_vec: Vec<String> = exp_eids.iter().map(|s| (*s).to_string()).collect();
+                let exp_key = canonical_cycle_route_key(&exp_vec);
+                let matched = res
+                    .cycles
+                    .iter()
+                    .find(|c| canonical_cycle_route_key(&c.edge_ids) == exp_key);
+                let cyc = matched.unwrap_or_else(|| {
+                    panic!("{label}: distinct cycle {exp_vec:?} was falsely dropped!")
+                });
+                let start_tok = table.edge_spec(cyc.edge_slots[0]).expect("spec").token_in;
+                assert_eq!(
+                    start_tok, exp_start_tok,
+                    "{label}: cycle {exp_vec:?} expected start {:?}, got {:?} (emitted={:?})",
+                    exp_start_tok, start_tok, cyc.edge_ids
+                );
+            }
         }
     }
 }
