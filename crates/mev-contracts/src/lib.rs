@@ -11,6 +11,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod checkpoint_audit;
 pub mod clock;
 pub mod compute;
 pub mod entry;
@@ -25,6 +26,11 @@ pub mod telemetry;
 pub mod wave_sink;
 pub mod whale_grid;
 
+pub use checkpoint_audit::{
+    CheckpointAuditEmitter, CheckpointEmitCallback, CheckpointKind, CheckpointRecordV1,
+    CheckpointRunMode, CheckpointSource, ALL_CHECKPOINT_KINDS, ALL_CHECKPOINT_SOURCES,
+    CHECKPOINTS_JSONL_FILENAME, CHECKPOINT_AUDIT_SCHEMA_VERSION,
+};
 pub use clock::{
     system_now_unix_ns, RebasedWall1xClock, RuntimeClock, SystemClock, VirtualClock,
     REBASED_WALL_1X_MAX_GAP_MS,

@@ -17,6 +17,7 @@
 #![forbid(unsafe_code)]
 
 pub mod artifacts;
+pub mod checkpoint_sink;
 pub mod flight_sqlite;
 pub mod live_log;
 pub mod manifest;
@@ -34,9 +35,11 @@ use std::time::Duration;
 
 use chrono::{DateTime, SecondsFormat};
 use mev_contracts::{
-    BlockTimingRecord, EntryMode, JournalRunIdentity, RecordedEvaluationFacts, RunDirContract,
-    RuntimeClock, ShutdownPhase, SqlTraceEventRow, StreamFrameSnapshot, SystemClock,
-    TelemetryAndJournal, WaveDisposition, WaveDispositionKind,
+    BlockTimingRecord, CheckpointAuditEmitter, CheckpointEmitCallback, CheckpointKind,
+    CheckpointRecordV1, CheckpointRunMode, CheckpointSource, EntryMode, JournalRunIdentity,
+    RecordedEvaluationFacts, RunDirContract, RuntimeClock, ShutdownPhase, SqlTraceEventRow,
+    StreamFrameSnapshot, SystemClock, TelemetryAndJournal, WaveDisposition, WaveDispositionKind,
+    CHECKPOINTS_JSONL_FILENAME,
 };
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -63,6 +66,9 @@ pub use artifacts::{
     CAUSAL_TELEMETRY_SUMMARY_SCHEMA, DEFAULT_LIVE_CAP_MAX_CANDIDATES, DEFAULT_LIVE_SEAT_CAP,
     DEFAULT_WIDE_CAP_MAX_CANDIDATES, DEFAULT_WIDE_CAP_MODE, GAP_REPORT_V2_SCHEMA,
     WIDE_CAP_2000_RECALL_SCHEMA,
+};
+pub use checkpoint_sink::{
+    read_checkpoints_jsonl, CheckpointAuditSink, CHECKPOINT_SINK_CHANNEL_CAPACITY,
 };
 pub use flight_sqlite::{
     compress_frbin_segments_gzip, encode_frbin_segment_bytes, flight_event_to_sql_row,
@@ -264,6 +270,9 @@ pub struct UnifiedTelemetryConfig {
     pub enable_flight_recorder_bin: bool,
     pub enable_routes_jsonl: bool,
     pub enable_shadow_jsonl: bool,
+    pub enable_checkpoint_audit: bool,
+    pub is_dry_run: bool,
+    pub binary_git_sha: String,
     pub state_stream_max_segment_bytes: Option<u64>,
     pub drain_timeout: Duration,
 }
@@ -281,6 +290,11 @@ impl UnifiedTelemetryConfig {
             enable_flight_recorder_bin: false,
             enable_routes_jsonl: false,
             enable_shadow_jsonl: false,
+            enable_checkpoint_audit: true,
+            is_dry_run: false,
+            binary_git_sha: option_env!("MEV_BINARY_GIT_SHA")
+                .unwrap_or("unknown")
+                .to_string(),
             state_stream_max_segment_bytes: None,
             drain_timeout: DEFAULT_SIGTERM_DRAIN_TIMEOUT,
         }
@@ -313,6 +327,11 @@ impl UnifiedTelemetryConfig {
             enable_flight_recorder_bin: true,
             enable_routes_jsonl: true,
             enable_shadow_jsonl: true,
+            enable_checkpoint_audit: true,
+            is_dry_run: !matches!(entry_mode, EntryMode::Live),
+            binary_git_sha: option_env!("MEV_BINARY_GIT_SHA")
+                .unwrap_or("unknown")
+                .to_string(),
             state_stream_max_segment_bytes: None,
             drain_timeout: DEFAULT_SIGTERM_DRAIN_TIMEOUT,
         }
@@ -320,6 +339,21 @@ impl UnifiedTelemetryConfig {
 
     pub fn with_entry_mode(mut self, entry_mode: EntryMode) -> Self {
         self.entry_mode = entry_mode;
+        self
+    }
+
+    pub fn with_is_dry_run(mut self, is_dry_run: bool) -> Self {
+        self.is_dry_run = is_dry_run;
+        self
+    }
+
+    pub fn with_binary_git_sha(mut self, binary_git_sha: impl Into<String>) -> Self {
+        self.binary_git_sha = binary_git_sha.into();
+        self
+    }
+
+    pub fn with_checkpoint_audit(mut self, enabled: bool) -> Self {
+        self.enable_checkpoint_audit = enabled;
         self
     }
 
@@ -963,6 +997,8 @@ pub struct UnifiedTelemetrySink {
     orderflow_enabled: bool,
     routes_enabled: bool,
     shadow_enabled: bool,
+    is_dry_run: AtomicBool,
+    binary_git_sha: Mutex<String>,
     drain_timeout: Duration,
     live_log_file: Mutex<fs::File>,
     sqlite: FlightRecorderSqlite,
@@ -970,6 +1006,7 @@ pub struct UnifiedTelemetrySink {
     state_stream_journal: Mutex<Option<JournalActor>>,
     orderflow_journal: Mutex<Option<OrderflowJournalWriter>>,
     orderflow_payloads_writer: Mutex<Option<AsyncOrderflowPayloadsWriter>>,
+    checkpoint_sink: Option<Arc<CheckpointAuditSink>>,
     routes_writer: Mutex<Option<RoutesJsonlWriter>>,
     shadow_writer: Mutex<Option<ShadowJsonlWriter>>,
     lifecycle_ownership: Mutex<LifecycleOwnershipState>,
@@ -1065,6 +1102,30 @@ impl UnifiedTelemetrySink {
             None
         };
 
+        let mut initial_extra_artifacts = BTreeSet::new();
+        let checkpoint_sink = if cfg.enable_checkpoint_audit
+            && !cfg.contract.run_dir.as_os_str().is_empty()
+        {
+            let cp = CheckpointAuditSink::open_in_run_dir(
+                &cfg.contract.run_dir,
+                cfg.is_dry_run,
+                &cfg.binary_git_sha,
+            )?;
+            initial_extra_artifacts.insert(CHECKPOINTS_JSONL_FILENAME.to_string());
+            Some(Arc::new(cp))
+        } else {
+            None
+        };
+        let initial_sha = {
+            let clean = scrub_log_secrets(cfg.binary_git_sha.trim())
+                .replace(char::is_whitespace, "_");
+            if clean.is_empty() {
+                "unknown".to_string()
+            } else {
+                clean
+            }
+        };
+
         Ok(Self {
             contract: cfg.contract,
             clock: cfg.clock,
@@ -1074,6 +1135,8 @@ impl UnifiedTelemetrySink {
             orderflow_enabled: cfg.enable_orderflow_journal,
             routes_enabled: cfg.enable_routes_jsonl,
             shadow_enabled: cfg.enable_shadow_jsonl,
+            is_dry_run: AtomicBool::new(cfg.is_dry_run),
+            binary_git_sha: Mutex::new(initial_sha),
             drain_timeout: cfg.drain_timeout,
             live_log_file: Mutex::new(live_log_file),
             sqlite,
@@ -1081,6 +1144,7 @@ impl UnifiedTelemetrySink {
             state_stream_journal: Mutex::new(state_stream_journal),
             orderflow_journal: Mutex::new(orderflow_journal),
             orderflow_payloads_writer: Mutex::new(None),
+            checkpoint_sink,
             routes_writer: Mutex::new(routes_writer),
             shadow_writer: Mutex::new(shadow_writer),
             lifecycle_ownership: Mutex::new(LifecycleOwnershipState::default()),
@@ -1088,7 +1152,7 @@ impl UnifiedTelemetrySink {
             cutover_segments: Mutex::new(Vec::new()),
             startup_identity: Mutex::new(None),
             recorded_io_errors: Arc::new(Mutex::new(Vec::new())),
-            extra_required_artifacts: Mutex::new(BTreeSet::new()),
+            extra_required_artifacts: Mutex::new(initial_extra_artifacts),
             last_manifest: Mutex::new(None),
             direct_disposition_trace_seq: AtomicI64::new(1_000_000_000),
             shutdown_coordinator: Arc::new(ShutdownCoordinator::new()),
@@ -1309,8 +1373,119 @@ impl UnifiedTelemetrySink {
             .clone()
     }
 
+    /// Emits a `CP-1..CP-5` checkpoint audit record into `<run_dir>/checkpoints.jsonl` via
+    /// non-blocking `try_send`. No-op if checkpoint auditing is disabled.
+    pub fn record_checkpoint(&self, mut record: CheckpointRecordV1) {
+        let Some(ref cp) = self.checkpoint_sink else {
+            return;
+        };
+        if record.ts_ms == 0 {
+            record.ts_ms = self.clock.now_unix_ms();
+        }
+        let _ = cp.record(record);
+    }
+
+    /// Builds a [`CheckpointRecordV1`] pre-populated with this sink's stored `mode`
+    /// (`live | dryrun`) and `binary_git_sha`.
+    pub fn new_checkpoint_record(
+        &self,
+        checkpoint: CheckpointKind,
+        source: CheckpointSource,
+        ts_ms: u64,
+        block_number: u64,
+        stream_name: impl Into<String>,
+    ) -> CheckpointRecordV1 {
+        CheckpointRecordV1::new(
+            checkpoint,
+            self.checkpoint_run_mode(),
+            source,
+            if ts_ms == 0 {
+                self.clock.now_unix_ms()
+            } else {
+                ts_ms
+            },
+            block_number,
+            self.binary_git_sha(),
+            stream_name,
+        )
+    }
+
+    /// Returns a cloned `Arc<CheckpointAuditSink>` handle when checkpoint auditing is enabled,
+    /// allowing submitters (`wave_sink.rs`) or auxiliary workers to emit `CP-5` directly via
+    /// a lightweight handle or callback without coupling `mev-submitter` to `mev-core`.
+    pub fn checkpoint_sink_handle(&self) -> Option<Arc<CheckpointAuditSink>> {
+        self.checkpoint_sink.as_ref().map(Arc::clone)
+    }
+
+    /// Returns a crate-decoupled [`CheckpointAuditEmitter`] trait object handle (`mev-contracts`)
+    /// backed by `<run_dir>/checkpoints.jsonl` when checkpoint auditing is enabled.
+    pub fn checkpoint_emitter(&self) -> Option<Arc<dyn CheckpointAuditEmitter>> {
+        self.checkpoint_sink.as_ref().map(CheckpointAuditSink::as_emitter)
+    }
+
+    /// Returns a lightweight closure callback handle backed by `<run_dir>/checkpoints.jsonl`
+    /// when checkpoint auditing is enabled.
+    pub fn checkpoint_emit_callback(&self) -> Option<CheckpointEmitCallback> {
+        self.checkpoint_sink
+            .as_ref()
+            .map(CheckpointAuditSink::as_emit_callback)
+    }
+
+    /// Synchronously flushes all queued checkpoint records to `<run_dir>/checkpoints.jsonl`.
+    pub fn flush_checkpoints(&self) -> Result<(), String> {
+        if let Some(ref cp) = self.checkpoint_sink {
+            cp.flush()?;
+        }
+        Ok(())
+    }
+
+    /// Returns whether this sink is configured in dry-run mode.
+    #[inline]
+    pub fn is_dry_run(&self) -> bool {
+        self.is_dry_run.load(Ordering::Acquire)
+    }
+
+    /// Returns the canonical [`CheckpointRunMode`] (`"live" | "dryrun"`) stored on this sink.
+    #[inline]
+    pub fn checkpoint_run_mode(&self) -> CheckpointRunMode {
+        CheckpointRunMode::from_is_dry_run(self.is_dry_run())
+    }
+
+    /// Returns the compile-time `binary_git_sha` stored on this sink.
+    pub fn binary_git_sha(&self) -> String {
+        self.binary_git_sha
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Flushes and cleanly closes `<run_dir>/checkpoints.jsonl` and executes idempotent 5-step
+    /// ordered shutdown.
+    pub fn shutdown(&self) -> Result<(), String> {
+        let mut errs = Vec::new();
+        if let Err(err) = self.execute_ordered_shutdown_with_hooks(false, || {}, |_| Ok(())) {
+            errs.push(err);
+        }
+        if let Some(ref cp) = self.checkpoint_sink {
+            if let Err(err) = cp.shutdown() {
+                if !errs.contains(&err) {
+                    errs.push(err);
+                }
+            }
+        }
+        if errs.is_empty() {
+            Ok(())
+        } else {
+            Err(errs.join("; "))
+        }
+    }
+
     /// Emits the canonical affirmative dry-run / entry-mode bootstrap line identically across `live | replay | accept`.
     pub fn emit_bootstrap_mode_marker(&self, mode: EntryMode, dry_run: bool) -> Result<(), String> {
+        self.is_dry_run.store(dry_run, Ordering::Release);
+        if let Some(ref cp) = self.checkpoint_sink {
+            cp.set_is_dry_run(dry_run);
+        }
         let line = format_bootstrap_mode_line(mode, dry_run, &self.run_id);
         self.emit_live_log_line(&line)
     }
@@ -1569,6 +1744,13 @@ impl UnifiedTelemetrySink {
         let clean_manifest = ready_manifest_commit
             .map(|s| scrub_log_secrets(s.trim()).replace(char::is_whitespace, "_"))
             .filter(|s| !s.is_empty());
+        *self
+            .binary_git_sha
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = bin_val.clone();
+        if let Some(ref cp) = self.checkpoint_sink {
+            cp.set_binary_git_sha(&bin_val);
+        }
         *self
             .startup_identity
             .lock()
@@ -2257,6 +2439,11 @@ impl UnifiedTelemetrySink {
                 if let Err(err) = writer.flush_and_close() {
                     flush_errors.push(format!("orderflow payloads.jsonl flush failed: {err}"));
                 }
+            }
+        }
+        if let Some(ref cp) = self.checkpoint_sink {
+            if let Err(err) = cp.shutdown() {
+                flush_errors.push(format!("checkpoints.jsonl shutdown failed: {err}"));
             }
         }
         for err in self.recorded_io_errors() {
@@ -3178,6 +3365,28 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
     fn execute_ordered_shutdown(&self, had_gap: bool) -> Result<Vec<ShutdownPhase>, String> {
         let report = self.execute_ordered_shutdown_with_hooks(had_gap, || {}, |_| Ok(()))?;
         Ok(report.phases)
+    }
+}
+
+impl CheckpointAuditEmitter for UnifiedTelemetrySink {
+    fn emit_checkpoint(&self, record: CheckpointRecordV1) {
+        self.record_checkpoint(record);
+    }
+
+    fn checkpoint_run_mode(&self) -> CheckpointRunMode {
+        self.checkpoint_run_mode()
+    }
+
+    fn checkpoint_binary_git_sha(&self) -> String {
+        self.binary_git_sha()
+    }
+}
+
+impl Drop for UnifiedTelemetrySink {
+    fn drop(&mut self) {
+        if let Some(ref cp) = self.checkpoint_sink {
+            let _ = cp.shutdown();
+        }
     }
 }
 
@@ -5851,5 +6060,191 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c14_cp_unified_telemetry_sink_mounts_and_closes_checkpoints_jsonl() {
+        let dir = std::env::temp_dir().join(format!(
+            "mev_core_cp_unified_sink_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let base_ms: u64 = 1_798_600_000_000;
+        let clock = Arc::new(mev_contracts::VirtualClock::new(base_ms));
+        let contract = RunDirContract::from_run_dir(&dir);
+        let cfg = UnifiedTelemetryConfig::full_for_entry_mode(
+            EntryMode::Live,
+            contract,
+            Arc::clone(&clock) as Arc<dyn RuntimeClock>,
+            "run-c14-cp-mount".to_string(),
+            1,
+        )
+        .with_is_dry_run(true)
+        .with_binary_git_sha("c0584766696d");
+
+        let sink = UnifiedTelemetrySink::open_with_config(cfg).expect("open UnifiedTelemetrySink");
+        assert!(sink.is_dry_run());
+        assert_eq!(sink.checkpoint_run_mode(), CheckpointRunMode::DryRun);
+        assert_eq!(sink.binary_git_sha(), "c0584766696d");
+
+        let handle = sink
+            .checkpoint_sink_handle()
+            .expect("checkpoint_sink_handle must be mounted when enabled");
+        assert_eq!(handle.path(), dir.join(CHECKPOINTS_JSONL_FILENAME));
+        assert!(handle.path().is_file());
+
+        // Emit CP-1 via UnifiedTelemetrySink::record_checkpoint (ts_ms=0 -> filled from VirtualClock).
+        let mut cp1 = CheckpointRecordV1::cp1_ingress(
+            sink.checkpoint_run_mode(),
+            CheckpointSource::StateStream,
+            0,
+            26_738_710,
+            "",
+            "titan-eu",
+        )
+        .with_seq(2539)
+        .with_maker_slot("slot1");
+        cp1.seen = Some(true);
+        cp1.maker_name = Some("Goliath".to_string());
+        sink.record_checkpoint(cp1);
+
+        // Update startup identity & mode marker and verify propagation to CheckpointAuditSink.
+        sink.record_startup_identity("deadbeef1234", Some("c0584766696d"))
+            .expect("record_startup_identity");
+        sink.emit_bootstrap_mode_marker(EntryMode::Live, false)
+            .expect("emit_bootstrap_mode_marker");
+        assert!(!sink.is_dry_run());
+        assert_eq!(handle.mode(), CheckpointRunMode::Live);
+        assert_eq!(handle.binary_git_sha(), "deadbeef1234");
+
+        // Emit CP-5 directly via the decoupled CheckpointAuditEmitter & CheckpointEmitCallback handles
+        // (matching how `mev-submitter::wave_sink` emits without coupling to `mev-core`).
+        let emitter = sink
+            .checkpoint_emitter()
+            .expect("checkpoint_emitter mounted");
+        let mut cp5_a = CheckpointRecordV1::cp5_submit_receipt(
+            emitter.checkpoint_run_mode(),
+            CheckpointSource::MevBlocker,
+            base_ms + 50,
+            26_738_710,
+            emitter.checkpoint_binary_git_sha(),
+            "mev-blocker",
+        )
+        .with_seq(10);
+        cp5_a.submitted = Some(true);
+        cp5_a.http_status = Some(200);
+        cp5_a.builder_accepted = Some(true);
+        emitter.emit_checkpoint(cp5_a);
+
+        let cb = sink
+            .checkpoint_emit_callback()
+            .expect("checkpoint_emit_callback mounted");
+        let mut cp5_b = sink.new_checkpoint_record(
+            CheckpointKind::Cp5SubmitReceipt,
+            CheckpointSource::Servo,
+            base_ms + 75,
+            26_738_710,
+            "servo",
+        );
+        cp5_b.submitted = Some(false);
+        cp5_b.http_status = Some(400);
+        cp5_b.builder_accepted = Some(false);
+        cp5_b.builder_error = Some("invalid_bundle".to_string());
+        cb(cp5_b);
+
+        // Clean shutdown flushes & closes checkpoints.jsonl and verifies run-artifacts-manifest.json!
+        sink.shutdown().expect("UnifiedTelemetrySink::shutdown");
+        assert!(handle.is_closed());
+        assert_eq!(handle.emitted_count(), 3);
+        assert_eq!(handle.written_count(), 3);
+        assert_eq!(handle.dropped_count(), 0);
+
+        let manifest = verify_run_artifacts_manifest(&dir)
+            .expect("run-artifacts-manifest.json must verify cleanly with checkpoints.jsonl");
+        assert!(
+            manifest
+                .required_artifacts
+                .contains(&CHECKPOINTS_JSONL_FILENAME.to_string()),
+            "checkpoints.jsonl must be tracked in requiredArtifacts: {:?}",
+            manifest.required_artifacts
+        );
+
+        let rows = read_checkpoints_jsonl(&dir.join(CHECKPOINTS_JSONL_FILENAME))
+            .expect("read mounted checkpoints.jsonl");
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[0].checkpoint, CheckpointKind::Cp1Ingress);
+        assert_eq!(rows[0].ts_ms, base_ms);
+        assert_eq!(rows[0].binary_git_sha, "c0584766696d");
+        assert_eq!(rows[0].mode, CheckpointRunMode::DryRun);
+        assert_eq!(rows[0].source, CheckpointSource::StateStream);
+        assert_eq!(rows[0].maker_slot.as_deref(), Some("slot1"));
+        assert_eq!(rows[1].checkpoint, CheckpointKind::Cp5SubmitReceipt);
+        assert_eq!(rows[1].mode, CheckpointRunMode::Live);
+        assert_eq!(rows[1].binary_git_sha, "deadbeef1234");
+        assert_eq!(rows[1].source, CheckpointSource::MevBlocker);
+        assert_eq!(rows[2].source, CheckpointSource::Servo);
+        assert_eq!(rows[2].http_status, Some(400));
+
+        // Verify disabled mode is a safe no-op and never creates checkpoints.jsonl.
+        let dir_disabled = std::env::temp_dir().join(format!(
+            "mev_core_cp_unified_disabled_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir_disabled);
+        let cfg_disabled = UnifiedTelemetryConfig::minimal(
+            RunDirContract::from_run_dir(&dir_disabled),
+            Arc::clone(&clock) as Arc<dyn RuntimeClock>,
+        )
+        .with_checkpoint_audit(false);
+        let sink_disabled =
+            UnifiedTelemetrySink::open_with_config(cfg_disabled).expect("open disabled sink");
+        assert!(sink_disabled.checkpoint_sink_handle().is_none());
+        assert!(sink_disabled.checkpoint_emitter().is_none());
+        assert!(sink_disabled.checkpoint_emit_callback().is_none());
+        sink_disabled.record_checkpoint(CheckpointRecordV1::cp1_ingress(
+            CheckpointRunMode::DryRun,
+            CheckpointSource::Claim,
+            base_ms,
+            26_738_711,
+            "c0584766696d",
+            "claim",
+        ));
+        assert!(!dir_disabled.join(CHECKPOINTS_JSONL_FILENAME).exists());
+        drop(sink_disabled);
+
+        // Verify Drop closes checkpoints.jsonl cleanly even without calling shutdown().
+        let dir_drop = std::env::temp_dir().join(format!(
+            "mev_core_cp_unified_drop_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir_drop);
+        {
+            let cfg_drop = UnifiedTelemetryConfig::minimal(
+                RunDirContract::from_run_dir(&dir_drop),
+                Arc::clone(&clock) as Arc<dyn RuntimeClock>,
+            )
+            .with_is_dry_run(true)
+            .with_binary_git_sha("feedface0001");
+            let sink_drop =
+                UnifiedTelemetrySink::open_with_config(cfg_drop).expect("open drop sink");
+            let rec = sink_drop.new_checkpoint_record(
+                CheckpointKind::Cp4SettleBid,
+                CheckpointSource::BlockScan,
+                base_ms + 200,
+                26_738_712,
+                "block-scan",
+            );
+            sink_drop.record_checkpoint(rec);
+        }
+        let drop_rows = read_checkpoints_jsonl(&dir_drop.join(CHECKPOINTS_JSONL_FILENAME))
+            .expect("read drop-flushed checkpoints.jsonl");
+        assert_eq!(drop_rows.len(), 1);
+        assert_eq!(drop_rows[0].binary_git_sha, "feedface0001");
+        assert_eq!(drop_rows[0].mode, CheckpointRunMode::DryRun);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&dir_disabled);
+        let _ = fs::remove_dir_all(&dir_drop);
     }
 }
