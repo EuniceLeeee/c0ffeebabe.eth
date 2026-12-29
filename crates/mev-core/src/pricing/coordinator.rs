@@ -425,6 +425,8 @@ pub struct EdgeProbeResult {
     pub evm_revert_observed: bool,
     pub unsupported: bool,
     pub disable_for_run: bool,
+    /// Measured single-leg execution gas used (`0` if unmeasured / mocked).
+    pub gas_used: u64,
 }
 
 /// Default maximum multi-hop forward-propagation depth for cold-start L0 pricing (`P0-01`).
@@ -442,6 +444,7 @@ pub enum L0ProbeAdmission {
         amount_in_raw: U256,
         amount_out_raw: U256,
         amount_spent_raw: U256,
+        gas_used: u64,
     },
     /// Permanently disabled for this run (`res.disable_for_run`).
     DisableForRun { evm_revert_observed: bool },
@@ -503,6 +506,7 @@ pub fn admit_l0_probe_outcome(res: &EdgeProbeResult) -> L0ProbeAdmission {
                 amount_in_raw: res.amount_in_raw,
                 amount_out_raw: out_wei,
                 amount_spent_raw: res.amount_spent_raw.unwrap_or(res.amount_in_raw),
+                gas_used: res.gas_used,
             }
         }
         Some(out_wei) if out_wei.is_zero() => L0ProbeAdmission::NoOutput {
@@ -803,6 +807,7 @@ where
             evm_revert_observed,
             unsupported: false,
             disable_for_run: false,
+            gas_used: outcome.gas_used,
         })
     }
 
@@ -858,6 +863,7 @@ fn map_single_leg_outcome_to_probe_result_typed(
         evm_revert_observed,
         unsupported: false,
         disable_for_run: false,
+        gas_used: outcome.gas_used,
     })
 }
 
@@ -2204,6 +2210,7 @@ impl L0PricingEngine {
             HashSet::with_capacity(non_standby_indices.len());
         let mut permanently_skipped: HashSet<String> = HashSet::new();
         let mut admitted_quotes: BTreeMap<String, EdgeQuoteEntry> = BTreeMap::new();
+        let mut admitted_gas_used: BTreeMap<String, u64> = BTreeMap::new();
         let mut staged_rows: BTreeMap<String, EffectiveMidRow> = BTreeMap::new();
         let mut staged_disabled: BTreeSet<String> = BTreeSet::new();
         let mut staged_run_disabled: BTreeSet<String> = BTreeSet::new();
@@ -2273,6 +2280,7 @@ impl L0PricingEngine {
                             amount_in_raw,
                             amount_out_raw,
                             amount_spent_raw,
+                            gas_used,
                         } => {
                             round_admitted += 1;
                             let nf = u256_to_f64(amount_out_raw);
@@ -2287,6 +2295,11 @@ impl L0PricingEngine {
                                     amount_out_raw,
                                 },
                             );
+                            if gas_used > 0 {
+                                admitted_gas_used.insert(req.edge_id.clone(), gas_used);
+                            } else {
+                                admitted_gas_used.remove(&req.edge_id);
+                            }
                             staged_rows.insert(
                                 req.edge_id.clone(),
                                 EffectiveMidRow {
@@ -2309,6 +2322,7 @@ impl L0PricingEngine {
                             evm_revert_observed,
                         } => {
                             admitted_quotes.remove(&req.edge_id);
+                            admitted_gas_used.remove(&req.edge_id);
                             permanently_skipped.insert(req.edge_id.clone());
                             staged_run_disabled.insert(req.edge_id.clone());
                             staged_disabled.insert(req.edge_id.clone());
@@ -2334,6 +2348,7 @@ impl L0PricingEngine {
                             evm_revert_observed,
                         } => {
                             admitted_quotes.remove(&req.edge_id);
+                            admitted_gas_used.remove(&req.edge_id);
                             permanently_skipped.insert(req.edge_id.clone());
                             staged_disabled.insert(req.edge_id.clone());
                             staged_rows.insert(
@@ -2361,6 +2376,7 @@ impl L0PricingEngine {
                         } => {
                             // Large-Amount Failure Non-Downgrade: evict any prior micro-amount quote!
                             admitted_quotes.remove(&req.edge_id);
+                            admitted_gas_used.remove(&req.edge_id);
                             staged_disabled.insert(req.edge_id.clone());
                             staged_rows.insert(
                                 req.edge_id.clone(),
@@ -2388,6 +2404,7 @@ impl L0PricingEngine {
                         } => {
                             // Large-Amount Failure Non-Downgrade: evict any prior micro-amount quote!
                             admitted_quotes.remove(&req.edge_id);
+                            admitted_gas_used.remove(&req.edge_id);
                             staged_disabled.insert(req.edge_id.clone());
                             staged_rows.insert(
                                 req.edge_id.clone(),
@@ -2422,6 +2439,7 @@ impl L0PricingEngine {
                     }
                     Err(L0ProbeError::EdgeBusiness(_)) => {
                         admitted_quotes.remove(&req.edge_id);
+                        admitted_gas_used.remove(&req.edge_id);
                         staged_disabled.insert(req.edge_id.clone());
                         staged_rows.insert(
                             req.edge_id.clone(),
@@ -2494,7 +2512,8 @@ impl L0PricingEngine {
         let ratio_count = ratios.len();
         let overlay_ratios = build_token_to_weth_ratios(ratios);
 
-        let active_quotes = ShardedQuoteMap::from_btree_map(&admitted_quotes);
+        let mut active_quotes = ShardedQuoteMap::from_btree_map(&admitted_quotes);
+        active_quotes.apply_gas_updates(admitted_gas_used, std::iter::empty());
         self.active_quotes = active_quotes.clone();
         self.execution_epoch = next_epoch;
         self.graph_generation = next_gen;
@@ -2597,12 +2616,17 @@ impl L0PricingEngine {
         let mut staged_disabled = self.disabled_edge_ids.clone();
         let mut staged_run_disabled = self.run_disabled_edge_ids.clone();
         let mut admitted_quotes = self.active_quotes.to_btree_map();
+        let mut admitted_gas_used: BTreeMap<String, u64> = admitted_quotes
+            .keys()
+            .filter_map(|eid| self.active_quotes.gas_used(eid).map(|g| (eid.clone(), g)))
+            .collect();
 
         // Apply post-Pass-1 startup filter exclusions.
         for eid in filtered_disabled_edge_ids {
             staged_run_disabled.insert(eid.clone());
             staged_disabled.insert(eid.clone());
             admitted_quotes.remove(eid);
+            admitted_gas_used.remove(eid);
             if let Some(&idx) = self.topology.edge_index_by_id.get(eid) {
                 let rec = &self.topology.edges[idx];
                 staged_rows.insert(
@@ -2636,6 +2660,7 @@ impl L0PricingEngine {
                 staged_run_disabled.remove(&rec.edge_id);
                 staged_disabled.remove(&rec.edge_id);
                 admitted_quotes.remove(&rec.edge_id);
+                admitted_gas_used.remove(&rec.edge_id);
                 pass2_target_indices.push(idx);
             } else if !admitted_quotes.contains_key(&rec.edge_id)
                 && !staged_disabled.contains(&rec.edge_id)
@@ -2725,6 +2750,7 @@ impl L0PricingEngine {
                             amount_in_raw,
                             amount_out_raw,
                             amount_spent_raw,
+                            gas_used,
                         } => {
                             round_admitted += 1;
                             let nf = u256_to_f64(amount_out_raw);
@@ -2740,6 +2766,11 @@ impl L0PricingEngine {
                                     amount_out_raw,
                                 },
                             );
+                            if gas_used > 0 {
+                                admitted_gas_used.insert(req.edge_id.clone(), gas_used);
+                            } else {
+                                admitted_gas_used.remove(&req.edge_id);
+                            }
                             staged_rows.insert(
                                 req.edge_id.clone(),
                                 EffectiveMidRow {
@@ -2762,6 +2793,7 @@ impl L0PricingEngine {
                             evm_revert_observed,
                         } => {
                             admitted_quotes.remove(&req.edge_id);
+                            admitted_gas_used.remove(&req.edge_id);
                             newly_changed_edge_ids.remove(&req.edge_id);
                             permanently_skipped.insert(req.edge_id.clone());
                             staged_run_disabled.insert(req.edge_id.clone());
@@ -2788,6 +2820,7 @@ impl L0PricingEngine {
                             evm_revert_observed,
                         } => {
                             admitted_quotes.remove(&req.edge_id);
+                            admitted_gas_used.remove(&req.edge_id);
                             newly_changed_edge_ids.remove(&req.edge_id);
                             permanently_skipped.insert(req.edge_id.clone());
                             staged_disabled.insert(req.edge_id.clone());
@@ -2815,6 +2848,7 @@ impl L0PricingEngine {
                             evm_revert_observed,
                         } => {
                             admitted_quotes.remove(&req.edge_id);
+                            admitted_gas_used.remove(&req.edge_id);
                             newly_changed_edge_ids.remove(&req.edge_id);
                             staged_disabled.insert(req.edge_id.clone());
                             staged_rows.insert(
@@ -2842,6 +2876,7 @@ impl L0PricingEngine {
                             ..
                         } => {
                             admitted_quotes.remove(&req.edge_id);
+                            admitted_gas_used.remove(&req.edge_id);
                             newly_changed_edge_ids.remove(&req.edge_id);
                             staged_disabled.insert(req.edge_id.clone());
                             staged_rows.insert(
@@ -2877,6 +2912,7 @@ impl L0PricingEngine {
                     }
                     Err(L0ProbeError::EdgeBusiness(_)) => {
                         admitted_quotes.remove(&req.edge_id);
+                        admitted_gas_used.remove(&req.edge_id);
                         newly_changed_edge_ids.remove(&req.edge_id);
                         staged_disabled.insert(req.edge_id.clone());
                         staged_rows.insert(
@@ -2947,7 +2983,8 @@ impl L0PricingEngine {
         let ratio_count = ratios.len();
         let overlay_ratios = build_token_to_weth_ratios(ratios);
 
-        let active_quotes = ShardedQuoteMap::from_btree_map(&admitted_quotes);
+        let mut active_quotes = ShardedQuoteMap::from_btree_map(&admitted_quotes);
+        active_quotes.apply_gas_updates(admitted_gas_used, std::iter::empty());
         self.active_quotes = active_quotes.clone();
         self.execution_epoch = next_epoch;
         self.graph_generation = next_gen;
@@ -4530,6 +4567,7 @@ impl L0PricingEngine {
         // P0-03: `repriced_quotes` strictly records EVERY valid executable raw quote
         // `(amount_in_raw, amount_out_raw)` independent of 3-hop `token_to_weth_ratios`!
         let mut repriced_quotes: BTreeMap<String, EdgeQuoteEntry> = BTreeMap::new();
+        let mut repriced_gas_used: BTreeMap<String, u64> = BTreeMap::new();
         let mut repriced_edge_count = 0usize;
 
         // Upgrade U1 probe input resolution (strictly non-cascading):
@@ -4688,6 +4726,7 @@ impl L0PricingEngine {
                             amount_in_raw,
                             amount_out_raw,
                             amount_spent_raw,
+                            gas_used,
                         } => {
                             // Recovered or freshly quoted edge: clear any prior disabled status (`P0-01`).
                             self.remove_run_disabled_recorded(&req.edge_id, &mut undo_run_disabled);
@@ -4706,6 +4745,7 @@ impl L0PricingEngine {
                                     amount_out_raw,
                                 },
                             );
+                            repriced_gas_used.insert(req.edge_id.clone(), gas_used);
                             self.set_row_recorded(
                                 req.edge_id.clone(),
                                 EffectiveMidRow {
@@ -4879,9 +4919,10 @@ impl L0PricingEngine {
 
         // P0-01: EVERY published `QuoteOverlay.quotes` (`ShardedQuoteMap`) is ALWAYS logically
         // complete for `block_number`, built in O(dirty) via copy-on-write `apply_delta`!
-        let next_active_quotes = self
+        let mut next_active_quotes = self
             .active_quotes
             .apply_delta(&repriced_quotes, &removed_edge_ids);
+        next_active_quotes.apply_gas_updates(repriced_gas_used, std::iter::empty());
         self.active_quotes = next_active_quotes.clone();
 
         let overlay_quotes: ShardedQuoteMap = match self.config.overlay_publish_mode {
@@ -5308,6 +5349,7 @@ mod tests {
                 evm_revert_observed: false,
                 unsupported: false,
                 disable_for_run: false,
+                gas_used: 0,
             })
         });
 
@@ -5343,6 +5385,7 @@ mod tests {
             evm_revert_observed: false,
             unsupported: false,
             disable_for_run: false,
+            gas_used: 0,
         };
         assert!(matches!(
             admit_l0_probe_outcome(&partial),
@@ -5359,6 +5402,7 @@ mod tests {
             evm_revert_observed: false,
             unsupported: false,
             disable_for_run: false,
+            gas_used: 0,
         };
         assert!(matches!(
             admit_l0_probe_outcome(&missing_spent),
@@ -5405,6 +5449,7 @@ mod tests {
                 evm_revert_observed: false,
                 unsupported: false,
                 disable_for_run: false,
+                gas_used: 0,
             })
         });
         let err = engine
@@ -5451,6 +5496,7 @@ mod tests {
                 evm_revert_observed: false,
                 unsupported: false,
                 disable_for_run: false,
+                gas_used: 0,
             })
         });
         let q102 = FnQuoter(|req: &EdgeProbeRequest| {
@@ -5461,6 +5507,7 @@ mod tests {
                 evm_revert_observed: false,
                 unsupported: false,
                 disable_for_run: false,
+                gas_used: 0,
             })
         });
         let mk_input = |num: u64, h: u8, p: u8| BlockPricingInput {
@@ -5567,6 +5614,7 @@ mod tests {
                 evm_revert_observed: false,
                 unsupported: false,
                 disable_for_run: false,
+                gas_used: 0,
             })
         });
 
@@ -5705,6 +5753,7 @@ mod tests {
                     evm_revert_observed: false,
                     unsupported: false,
                     disable_for_run: false,
+                    gas_used: 0,
                 })
             }
 
@@ -5742,6 +5791,7 @@ mod tests {
                                 evm_revert_observed: false,
                                 unsupported: false,
                                 disable_for_run: false,
+                                gas_used: 0,
                             })
                         })
                         .collect()
@@ -5961,6 +6011,7 @@ mod tests {
                 evm_revert_observed: false,
                 unsupported: false,
                 disable_for_run: false,
+                gas_used: 0,
             })
         });
         let hdr_p = mk_hdr(100, 0x10, 0x09);
@@ -5998,6 +6049,7 @@ mod tests {
                 evm_revert_observed: false,
                 unsupported: false,
                 disable_for_run: false,
+                gas_used: 0,
             })
         });
         let hdr_a = mk_hdr(101, 0xaa, 0x10);
@@ -6112,6 +6164,7 @@ mod tests {
                     evm_revert_observed: false,
                     unsupported: false,
                     disable_for_run: false,
+                    gas_used: 0,
                 });
             }
             Err(L0ProbeError::RetryableInfra(
@@ -6246,6 +6299,7 @@ mod tests {
                 evm_revert_observed: false,
                 unsupported: false,
                 disable_for_run: false,
+                gas_used: 0,
             })
         });
         let hdr100 = mk_hdr(100, 0x10, 0x09);
@@ -6338,6 +6392,7 @@ mod tests {
                 evm_revert_observed: false,
                 unsupported: false,
                 disable_for_run: false,
+                gas_used: 0,
             })
         });
         let (outcome, snap102) = engine
@@ -6403,6 +6458,7 @@ mod tests {
                 evm_revert_observed: false,
                 unsupported: false,
                 disable_for_run: false,
+                gas_used: 0,
             })
         });
         let hdr100 = mk_hdr(100, 0x10, 0x09);

@@ -92,6 +92,7 @@ impl L0EdgeQuoter for HashDependentQuoter {
             evm_revert_observed: false,
             unsupported: false,
             disable_for_run: false,
+            gas_used: 0,
         })
     }
 }

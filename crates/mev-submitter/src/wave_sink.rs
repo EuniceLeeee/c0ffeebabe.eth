@@ -47,12 +47,13 @@ use crate::safety::{
 };
 use crate::wire_core::{
     assert_channel_endpoint_allowed, build_safe_state_stream_bundle_json_rpc,
-    classify_http_response_ambiguity, classify_submission_receipt, encode_builder_cancel_json_rpc,
+    build_safe_state_stream_bundle_json_rpc_with_seq, classify_http_response_ambiguity,
+    classify_submission_receipt, encode_builder_cancel_json_rpc,
     encode_builder_wire_replacement_uuid, encode_mev_blocker_send_bundle_json_rpc,
     encode_mev_blocker_send_raw_tx_json_rpc, encode_mev_share_send_bundle_json_rpc,
     encode_mev_share_wire_replacement_uuid, encode_servo_send_bundle_json_rpc,
-    encode_servo_wire_replacement_uuid, shape_builder_bundle_json_rpc, HttpResponseAmbiguityKind,
-    PrivateChannelEndpointKind,
+    encode_servo_wire_replacement_uuid, shape_builder_bundle_json_rpc_with_seq,
+    HttpResponseAmbiguityKind, PrivateChannelEndpointKind,
 };
 
 /// Default per-request HTTP timeout for live channel calls (milliseconds).
@@ -65,6 +66,7 @@ pub const DEFAULT_STATE_STREAM_HTTP_TIMEOUT_MS: u64 = 350;
 pub const DEFAULT_ASYNC_DISPATCH_CAPACITY: usize = 64;
 
 type AsyncFinalizeHook = Arc<dyn Fn() + Send + Sync>;
+type ReceiptLogger = Arc<dyn Fn(&str) + Send + Sync>;
 
 /// Tracks spawned in-flight HTTP dispatch tasks on `mev-submitter-io` so shutdown can drain
 /// cleanly with zero lost-wakeup races.
@@ -1029,12 +1031,15 @@ impl ChannelRouteConfig {
 pub struct EndpointDispatchOutcome {
     pub channel: WaveChannelKind,
     pub endpoint_name: String,
+    pub http_status: Option<u16>,
     pub accepted: bool,
     pub timed_out: bool,
     /// `P1-05` / `R-15`: `true` for ANY post-send ambiguous error (timeout, body read error,
     /// post-send connection reset, partial read, HTTP 5xx, HTTP 408, unconfirmed 2xx).
     pub post_send_unknown: bool,
     pub bundle_hash: Option<String>,
+    pub replacement_seq_number: Option<u64>,
+    pub elapsed_ms: u64,
     pub error: Option<String>,
 }
 
@@ -1097,8 +1102,10 @@ pub struct LiveMultiChannelWaveSink {
     async_dispatch_semaphore: Arc<Semaphore>,
     nonblocking_http_dispatch: bool,
     on_async_finalize: Option<AsyncFinalizeHook>,
+    receipt_logger: Option<ReceiptLogger>,
     in_flight_http: Arc<InFlightHttpTracker>,
     next_rpc_id: AtomicU64,
+    next_replacement_seq: AtomicU64,
 }
 
 impl LiveMultiChannelWaveSink {
@@ -1143,8 +1150,10 @@ impl LiveMultiChannelWaveSink {
             async_dispatch_semaphore: Arc::new(Semaphore::new(DEFAULT_ASYNC_DISPATCH_CAPACITY)),
             nonblocking_http_dispatch: false,
             on_async_finalize: None,
+            receipt_logger: None,
             in_flight_http: Arc::new(InFlightHttpTracker::new()),
             next_rpc_id: AtomicU64::new(1),
+            next_replacement_seq: AtomicU64::new(1),
         })
     }
 
@@ -1239,6 +1248,13 @@ impl LiveMultiChannelWaveSink {
     /// `finalize_dispatch_outcomes` settles (e.g., to persist updated bounded-session spend state).
     pub fn with_async_finalize_hook(mut self, hook: Arc<dyn Fn() + Send + Sync>) -> Self {
         self.on_async_finalize = Some(hook);
+        self
+    }
+
+    /// Registers an optional thread-safe log sink receiving one structured single-line
+    /// `[searcher/builder-receipt]` entry per builder endpoint after real HTTP responses arrive.
+    pub fn with_receipt_logger(mut self, logger: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
+        self.receipt_logger = Some(logger);
         self
     }
 
@@ -2074,6 +2090,7 @@ impl LiveMultiChannelWaveSink {
             &candidate.logical_replacement_uuid,
             cancel_gen,
         );
+        let replacement_seq_number = self.next_replacement_seq.fetch_add(1, Ordering::Relaxed);
         Ok(PreparedLiveWave {
             signed,
             signer_addr,
@@ -2085,6 +2102,7 @@ impl LiveMultiChannelWaveSink {
             cancel_gen,
             revision,
             wire_uuid,
+            replacement_seq_number,
             submission_id: Self::next_submission_uuid(),
             spend_reservation: Some(spend_reservation),
         })
@@ -2095,10 +2113,12 @@ impl LiveMultiChannelWaveSink {
         &self,
         routes: &[ChannelRouteConfig],
         ctx: &SubmissionContext,
+        stream_name: &str,
         signed_raw_tx_hex: &str,
         target_block: u64,
         logical_replacement_uuid: &str,
         cancel_gen: u32,
+        replacement_seq_number: u64,
         auth_signer: &CachedSigner,
     ) -> Result<Vec<ChannelHttpRequest>, String> {
         let mut reqs = Vec::new();
@@ -2122,7 +2142,6 @@ impl LiveMultiChannelWaveSink {
             );
             match route.channel {
                 WaveChannelKind::BuilderBundle => {
-                    let endpoints = self.effective_builder_endpoints_for_route(route);
                     let victim_raws: Vec<String> = if !ctx_victim_raw_hexes.is_empty() {
                         ctx_victim_raw_hexes.clone()
                     } else if let Some(v) = lock_unpoisoned(&self.victim_raw_tx).clone() {
@@ -2130,13 +2149,22 @@ impl LiveMultiChannelWaveSink {
                     } else {
                         Vec::new()
                     };
+                    let is_victim_backrun =
+                        ctx.requires_victim_context || !victim_raws.is_empty();
+                    let endpoints = select_builder_endpoints_for_stream(
+                        self.effective_builder_endpoints_for_route(route),
+                        stream_name,
+                        is_victim_backrun,
+                    );
                     for ep in endpoints {
+                        let rep_seq = ep.supports_replacement_uuid.then_some(replacement_seq_number);
                         let body = if route.state_stream_atomic_mode && victim_raws.is_empty() {
                             if ep.supports_replacement_uuid {
-                                build_safe_state_stream_bundle_json_rpc(
+                                build_safe_state_stream_bundle_json_rpc_with_seq(
                                     signed_raw_tx_hex,
                                     target_block,
                                     Some(&wire_uuid),
+                                    rep_seq,
                                 )?
                             } else {
                                 build_safe_state_stream_bundle_json_rpc(
@@ -2149,10 +2177,11 @@ impl LiveMultiChannelWaveSink {
                             let mut txs = victim_raws.clone();
                             txs.push(signed_raw_tx_hex.to_string());
                             let block_hex = format!("0x{target_block:x}");
-                            match shape_builder_bundle_json_rpc(
+                            match shape_builder_bundle_json_rpc_with_seq(
                                 &txs,
                                 &block_hex,
                                 Some(&wire_uuid),
+                                rep_seq,
                                 None,
                                 ep.supports_replacement_uuid,
                                 ep.supports_reverting_tx_hashes,
@@ -2174,6 +2203,7 @@ impl LiveMultiChannelWaveSink {
                             expected_rpc_id: 1,
                             is_titan: ep.is_titan,
                             is_cancel_rpc: false,
+                            replacement_seq_number: rep_seq,
                             flashbots_signature: flashbots_sig,
                             api_key: None,
                         });
@@ -2206,6 +2236,7 @@ impl LiveMultiChannelWaveSink {
                         expected_rpc_id: 1,
                         is_titan: false,
                         is_cancel_rpc: false,
+                        replacement_seq_number: None,
                         flashbots_signature: Some(flashbots_sig),
                         api_key: None,
                     });
@@ -2247,6 +2278,7 @@ impl LiveMultiChannelWaveSink {
                         expected_rpc_id: rpc_id as i64,
                         is_titan: false,
                         is_cancel_rpc: false,
+                        replacement_seq_number: None,
                         flashbots_signature: None,
                         api_key: route.api_key.clone().or_else(|| self.api_key.clone()),
                     });
@@ -2293,6 +2325,7 @@ impl LiveMultiChannelWaveSink {
                         expected_rpc_id: rpc_id as i64,
                         is_titan: false,
                         is_cancel_rpc: false,
+                        replacement_seq_number: None,
                         flashbots_signature: None,
                         api_key,
                     });
@@ -2318,6 +2351,7 @@ impl LiveMultiChannelWaveSink {
             &self.order_state,
             &self.submission_contexts,
             self.followup.as_deref(),
+            self.receipt_logger.as_deref(),
             candidate,
             prep,
             outcomes,
@@ -2381,10 +2415,12 @@ impl LiveMultiChannelWaveSink {
         let reqs = match self.build_channel_requests_for_routes(
             &prep.routes,
             ctx,
+            &candidate.stream_name,
             &signed_raw_hex,
             candidate.target_block,
             &candidate.logical_replacement_uuid,
             prep.cancel_gen,
+            prep.replacement_seq_number,
             &prep.flashbots_auth_signer,
         ) {
             Ok(r) => r,
@@ -2488,6 +2524,7 @@ impl LiveMultiChannelWaveSink {
         &self,
         active: &ActiveSubmittedOrder,
         routes: &[ChannelRouteConfig],
+        is_victim_backrun: bool,
         auth_signer: &CachedSigner,
     ) -> Result<Vec<ChannelHttpRequest>, String> {
         let mut cancel_reqs = Vec::new();
@@ -2504,7 +2541,12 @@ impl LiveMultiChannelWaveSink {
             match route.channel {
                 WaveChannelKind::BuilderBundle => {
                     let body = encode_builder_cancel_json_rpc(&wire_uuid)?;
-                    for ep in self.effective_builder_endpoints_for_route(route) {
+                    let endpoints = select_builder_endpoints_for_stream(
+                        self.effective_builder_endpoints_for_route(route),
+                        &active.stream_name,
+                        is_victim_backrun,
+                    );
+                    for ep in endpoints {
                         if !ep.supports_cancel {
                             continue;
                         }
@@ -2521,6 +2563,7 @@ impl LiveMultiChannelWaveSink {
                             expected_rpc_id: 1,
                             is_titan: false,
                             is_cancel_rpc: true,
+                            replacement_seq_number: None,
                             flashbots_signature: flashbots_sig,
                             api_key: None,
                         });
@@ -2541,6 +2584,7 @@ impl LiveMultiChannelWaveSink {
                         expected_rpc_id: 1,
                         is_titan: false,
                         is_cancel_rpc: true,
+                        replacement_seq_number: None,
                         flashbots_signature: None,
                         api_key: route.api_key.clone().or_else(|| self.api_key.clone()),
                     });
@@ -2612,6 +2656,18 @@ impl LiveMultiChannelWaveSink {
         wire_uuid: String,
         outcomes: &[EndpointDispatchOutcome],
     ) -> Result<RevokeOrReplaceOutcome, String> {
+        let raw_tx_hex = self
+            .receipt_logger
+            .as_ref()
+            .map(|_| format!("0x{}", hex::encode(&repl.raw_tx)));
+        emit_builder_receipt_logs(
+            self.receipt_logger.as_deref(),
+            req.target_block,
+            &req.stream_name,
+            repl.nonce,
+            outcomes,
+            raw_tx_hex.as_deref(),
+        );
         let any_accepted = outcomes.iter().any(|o| o.accepted);
         let any_unknown = outcomes.iter().any(|o| o.post_send_unknown || o.timed_out);
         let reported_channel = outcomes
@@ -2726,13 +2782,16 @@ impl LiveMultiChannelWaveSink {
                 cur_gen,
             );
             let raw_hex = format!("0x{}", hex::encode(&repl.raw_tx));
+            let rep_seq = self.next_replacement_seq.fetch_add(1, Ordering::Relaxed);
             let http_reqs = self.build_channel_requests_for_routes(
                 &routes,
                 &inherited_ctx,
+                &req.stream_name,
                 &raw_hex,
                 req.target_block,
                 &req.logical_replacement_uuid,
                 cur_gen,
+                rep_seq,
                 &auth_signer,
             )?;
             let mut secrets = self.collect_api_key_secrets(&routes);
@@ -2763,7 +2822,10 @@ impl LiveMultiChannelWaveSink {
             return Ok(RevokeOrReplaceOutcome::AlreadyFinalized);
         };
 
-        let cancel_reqs = self.build_cancel_requests(&active, &routes, &auth_signer)?;
+        let is_victim_backrun =
+            inherited_ctx.requires_victim_context || !inherited_ctx.victim_raw_txs.is_empty();
+        let cancel_reqs =
+            self.build_cancel_requests(&active, &routes, is_victim_backrun, &auth_signer)?;
         if cancel_reqs.is_empty() {
             lock_unpoisoned(&self.order_state).mark_revoked(
                 &req.logical_replacement_uuid,
@@ -2831,10 +2893,12 @@ impl LiveMultiChannelWaveSink {
         let reqs = match self.build_channel_requests_for_routes(
             &prep.routes,
             ctx,
+            &candidate.stream_name,
             &signed_raw_hex,
             candidate.target_block,
             &candidate.logical_replacement_uuid,
             prep.cancel_gen,
+            prep.replacement_seq_number,
             &prep.flashbots_auth_signer,
         ) {
             Ok(r) => r,
@@ -2888,6 +2952,7 @@ impl LiveMultiChannelWaveSink {
         let order_state = Arc::clone(&self.order_state);
         let submission_contexts = Arc::clone(&self.submission_contexts);
         let followup = self.followup.clone();
+        let receipt_logger = self.receipt_logger.clone();
         let on_async_finalize = self.on_async_finalize.clone();
         let candidate_owned = candidate.clone();
         let dispatch_started_ms = clock.now_unix_ms();
@@ -2897,15 +2962,17 @@ impl LiveMultiChannelWaveSink {
             let _in_flight_guard = in_flight_guard;
             let _permit = permit;
             let outcomes = dispatch_http_requests(client, reqs, secrets).await;
-            let _disp = finalize_dispatch_outcomes_shared(
+            let settled_disp = finalize_dispatch_outcomes_shared(
                 &order_state,
                 &submission_contexts,
                 followup.as_deref(),
+                receipt_logger.as_deref(),
                 &candidate_owned,
                 prep,
                 &outcomes,
                 dispatch_started_ms,
             );
+            drop(settled_disp);
             if let Some(hook) = on_async_finalize {
                 hook();
             }
@@ -2936,10 +3003,12 @@ impl LiveMultiChannelWaveSink {
         let reqs = match self.build_channel_requests_for_routes(
             &prep.routes,
             ctx,
+            &candidate.stream_name,
             &signed_raw_hex,
             candidate.target_block,
             &candidate.logical_replacement_uuid,
             prep.cancel_gen,
+            prep.replacement_seq_number,
             &prep.flashbots_auth_signer,
         ) {
             Ok(r) => r,
@@ -3077,13 +3146,16 @@ impl WaveSink for LiveMultiChannelWaveSink {
                 cur_gen,
             );
             let raw_hex = format!("0x{}", hex::encode(&repl.raw_tx));
+            let rep_seq = self.next_replacement_seq.fetch_add(1, Ordering::Relaxed);
             let http_reqs = self.build_channel_requests_for_routes(
                 &routes,
                 &inherited_ctx,
+                &req.stream_name,
                 &raw_hex,
                 req.target_block,
                 &req.logical_replacement_uuid,
                 cur_gen,
+                rep_seq,
                 &auth_signer,
             )?;
             let client = self.http_client.clone();
@@ -3115,7 +3187,10 @@ impl WaveSink for LiveMultiChannelWaveSink {
             return Ok(RevokeOrReplaceOutcome::AlreadyFinalized);
         };
 
-        let cancel_reqs = self.build_cancel_requests(&active, &routes, &auth_signer)?;
+        let is_victim_backrun =
+            inherited_ctx.requires_victim_context || !inherited_ctx.victim_raw_txs.is_empty();
+        let cancel_reqs =
+            self.build_cancel_requests(&active, &routes, is_victim_backrun, &auth_signer)?;
         if cancel_reqs.is_empty() {
             lock_unpoisoned(&self.order_state).mark_revoked(
                 &req.logical_replacement_uuid,
@@ -3163,8 +3238,158 @@ struct PreparedLiveWave {
     cancel_gen: u32,
     revision: u64,
     wire_uuid: String,
+    replacement_seq_number: u64,
     submission_id: String,
     spend_reservation: Option<SpendReservationGuard>,
+}
+
+/// Returns `true` for canonical non-StateStream source stream labels (`BlockScan`,
+/// `PublicMempool`, `Claim`, `MevShare`, `MevBlocker`, `Servo`) that MUST preserve full
+/// multi-builder fan-out on `WaveChannelKind::BuilderBundle`.
+fn is_non_state_stream_name(stream_name: &str) -> bool {
+    let norm = stream_name.trim().to_ascii_lowercase();
+    norm.is_empty()
+        || matches!(
+            norm.as_str(),
+            "block-scan"
+                | "block_scan"
+                | "blockscan"
+                | "public-mempool"
+                | "public_mempool"
+                | "publicmempool"
+                | "mempool"
+                | "claim"
+                | "mev-share"
+                | "mev_share"
+                | "mevshare"
+                | "mev-blocker"
+                | "mev_blocker"
+                | "mevblocker"
+                | "servo"
+        )
+}
+
+fn normalized_builder_token(raw: &str) -> String {
+    raw.trim()
+        .to_ascii_lowercase()
+        .split(['-', '_', ':', '/', ' '])
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+/// Routes `StateStream` private orderflow waves exclusively to the originating builder endpoint(s)
+/// when one or more configured endpoints match `stream_name` (e.g. `"titan-eu"` -> `titan`,
+/// `"bombora"` -> `bombora`), while preserving full multi-builder fan-out for all non-`StateStream`
+/// sources (`BlockScan`, `PublicMempool`, `Claim`, victim backruns) or unmatched stream names.
+fn select_builder_endpoints_for_stream(
+    endpoints: Vec<BuilderEndpointConfig>,
+    stream_name: &str,
+    is_victim_backrun: bool,
+) -> Vec<BuilderEndpointConfig> {
+    if is_victim_backrun || endpoints.len() <= 1 || is_non_state_stream_name(stream_name) {
+        return endpoints;
+    }
+    let stream_norm = stream_name.trim().to_ascii_lowercase();
+    let stream_prefix = normalized_builder_token(&stream_norm);
+    if stream_prefix.is_empty() {
+        return endpoints;
+    }
+
+    let exact: Vec<BuilderEndpointConfig> = endpoints
+        .iter()
+        .filter(|ep| ep.name.trim().to_ascii_lowercase() == stream_norm)
+        .cloned()
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+
+    let matched: Vec<BuilderEndpointConfig> = endpoints
+        .iter()
+        .filter(|ep| {
+            let ep_norm = ep.name.trim().to_ascii_lowercase();
+            let ep_prefix = normalized_builder_token(&ep_norm);
+            ep_prefix == stream_prefix
+                || (ep.is_titan && stream_prefix == "titan")
+                || (ep_norm.starts_with(&stream_prefix)
+                    && ep_norm
+                        .as_bytes()
+                        .get(stream_prefix.len())
+                        .is_some_and(|b| !b.is_ascii_alphanumeric()))
+        })
+        .cloned()
+        .collect();
+    if !matched.is_empty() {
+        matched
+    } else {
+        endpoints
+    }
+}
+
+fn sanitize_log_token(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(ch, '\r' | '\n' | '\t') {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn channel_log_label(channel: WaveChannelKind) -> &'static str {
+    match channel {
+        WaveChannelKind::BuilderBundle => "builder_bundle",
+        WaveChannelKind::MevShare => "mev_share",
+        WaveChannelKind::MevBlocker => "mev_blocker",
+        WaveChannelKind::Servo => "servo",
+        WaveChannelKind::DryRun => "dry_run",
+    }
+}
+
+/// Emits one structured single-line `[searcher/builder-receipt]` record per builder endpoint
+/// after real HTTP responses arrive (NEVER logging raw signed tx hex or auth signatures/keys).
+fn emit_builder_receipt_logs(
+    receipt_logger: Option<&(dyn Fn(&str) + Send + Sync)>,
+    target_block: u64,
+    stream_name: &str,
+    nonce: u64,
+    outcomes: &[EndpointDispatchOutcome],
+    signed_raw_tx_hex: Option<&str>,
+) {
+    let Some(logger) = receipt_logger else {
+        return;
+    };
+    let stream = sanitize_log_token(stream_name);
+    for outcome in outcomes {
+        let builder = sanitize_log_token(&outcome.endpoint_name);
+        let channel = channel_log_label(outcome.channel);
+        let status_str = outcome
+            .http_status
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "none".to_string());
+        let bundle_hash_str = outcome.bundle_hash.as_deref().unwrap_or("none");
+        let rep_seq_str = outcome
+            .replacement_seq_number
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "none".to_string());
+        let err_clean = outcome
+            .error
+            .as_deref()
+            .map(|e| {
+                let scrubbed = scrub_secret(e, signed_raw_tx_hex);
+                sanitize_log_token(&scrubbed)
+            })
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "none".to_string());
+        let line = format!(
+            "[searcher/builder-receipt] target={target_block} stream={stream} channel={channel} builder={builder} httpStatus={status_str} accepted={} bundleHash={bundle_hash_str} nonce={nonce} repSeq={rep_seq_str} elapsedMs={} error={err_clean}",
+            outcome.accepted, outcome.elapsed_ms,
+        );
+        logger(&line);
+    }
 }
 
 #[expect(
@@ -3202,15 +3427,31 @@ fn make_wave_disposition(
     }
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "shared live dispatch outcome finalizer"
+)]
 fn finalize_dispatch_outcomes_shared(
     order_state: &Mutex<SubmitterOrderState>,
     submission_contexts: &Mutex<BTreeMap<String, SubmissionContext>>,
     followup: Option<&SubmissionFollowup>,
+    receipt_logger: Option<&(dyn Fn(&str) + Send + Sync)>,
     candidate: &WaveCandidate,
     mut prep: PreparedLiveWave,
     outcomes: &[EndpointDispatchOutcome],
     now_ms: u64,
 ) -> WaveDisposition {
+    let raw_tx_hex_for_scrub =
+        receipt_logger.map(|_| format!("0x{}", hex::encode(&prep.signed.raw_tx)));
+    emit_builder_receipt_logs(
+        receipt_logger,
+        candidate.target_block,
+        &candidate.stream_name,
+        prep.signed.nonce,
+        outcomes,
+        raw_tx_hex_for_scrub.as_deref(),
+    );
+
     let any_accepted = outcomes.iter().any(|o| o.accepted);
     let any_unknown = outcomes.iter().any(|o| o.post_send_unknown || o.timed_out);
     let first_bundle_hash = outcomes.iter().find_map(|o| o.bundle_hash.clone());
@@ -3228,8 +3469,9 @@ fn finalize_dispatch_outcomes_shared(
         if let Some(res) = prep.spend_reservation.take() {
             res.commit();
         }
-        {
+        let target_expired = {
             let mut st = lock_unpoisoned(order_state);
+            let expired = st.is_target_block_expired(candidate.target_block);
             st.record_confirmed_submission(
                 candidate,
                 prep.wire_uuid.clone(),
@@ -3251,13 +3493,16 @@ fn finalize_dispatch_outcomes_shared(
                     reported_channel,
                 );
             }
+            expired
+        };
+        if !target_expired {
+            // P0-14: Persist original SubmissionContext per logical_replacement_uuid so Wave 2
+            // replacements and cancellations inherit exact target channels & victim txs/hashes!
+            lock_unpoisoned(submission_contexts).insert(
+                candidate.logical_replacement_uuid.clone(),
+                prep.submission_context.clone(),
+            );
         }
-        // P0-14: Persist original SubmissionContext per logical_replacement_uuid so Wave 2
-        // replacements and cancellations inherit exact target channels & victim txs/hashes!
-        lock_unpoisoned(submission_contexts).insert(
-            candidate.logical_replacement_uuid.clone(),
-            prep.submission_context.clone(),
-        );
         if let Some(f) = followup {
             f.record_committed_spend(worst_gas, now_ms);
             f.register_submission(TrackedSubmission {
@@ -3300,8 +3545,9 @@ fn finalize_dispatch_outcomes_shared(
         if let Some(res) = prep.spend_reservation.take() {
             res.commit();
         }
-        {
+        let target_expired = {
             let mut st = lock_unpoisoned(order_state);
+            let expired = st.is_target_block_expired(candidate.target_block);
             st.record_remote_order_unknown(
                 candidate,
                 prep.wire_uuid.clone(),
@@ -3311,11 +3557,14 @@ fn finalize_dispatch_outcomes_shared(
                 prep.signed.tx_hash,
                 reported_channel,
             );
+            expired
+        };
+        if !target_expired {
+            lock_unpoisoned(submission_contexts).insert(
+                candidate.logical_replacement_uuid.clone(),
+                prep.submission_context.clone(),
+            );
         }
-        lock_unpoisoned(submission_contexts).insert(
-            candidate.logical_replacement_uuid.clone(),
-            prep.submission_context.clone(),
-        );
         if let Some(f) = followup {
             f.record_committed_spend(worst_gas, now_ms);
             f.register_submission(TrackedSubmission {
@@ -3345,13 +3594,16 @@ fn finalize_dispatch_outcomes_shared(
 
     // Definite pre-send / HTTP 4xx / JSON-RPC rejection across ALL endpoints:
     // Refund atomic spend budget reservation (`P0-12`), release nonce if not held by an active
-    // order (`P0-13`), and preserve any prior confirmed Wave 1 active order untouched!
+    // order (`P0-13`) and not already superseded by a newer reconciled canonical head, and
+    // preserve any prior confirmed Wave 1 active order untouched!
     if let Some(res) = prep.spend_reservation.take() {
         res.refund_definite_rejection();
     }
     let still_active = {
         let mut st = lock_unpoisoned(order_state);
-        st.on_tx_dropped(prep.signer_addr, prep.signed.nonce);
+        if !st.is_target_block_expired(candidate.target_block) {
+            st.on_tx_dropped(prep.signer_addr, prep.signed.nonce);
+        }
         st.active_order(&candidate.logical_replacement_uuid).is_some()
     };
     if !still_active {
@@ -3380,6 +3632,7 @@ struct ChannelHttpRequest {
     expected_rpc_id: i64,
     is_titan: bool,
     is_cancel_rpc: bool,
+    replacement_seq_number: Option<u64>,
     flashbots_signature: Option<String>,
     api_key: Option<String>,
 }
@@ -3453,6 +3706,7 @@ async fn dispatch_single_http_request(
     req: ChannelHttpRequest,
     secrets: Vec<String>,
 ) -> EndpointDispatchOutcome {
+    let started = std::time::Instant::now();
     let mut builder = client
         .post(&req.url)
         .header(reqwest::header::CONTENT_TYPE, "application/json");
@@ -3470,6 +3724,8 @@ async fn dispatch_single_http_request(
             let status_code = status.as_u16();
             match resp.text().await {
                 Ok(body_text) => {
+                    let elapsed_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     if req.is_cancel_rpc {
                         let (accepted, post_send_unknown, error) = classify_cancel_rpc_outcome(
                             ok,
@@ -3480,10 +3736,13 @@ async fn dispatch_single_http_request(
                         EndpointDispatchOutcome {
                             channel: req.channel,
                             endpoint_name: req.endpoint_name,
+                            http_status: Some(status_code),
                             accepted,
                             timed_out: false,
                             post_send_unknown,
                             bundle_hash: None,
+                            replacement_seq_number: req.replacement_seq_number,
+                            elapsed_ms,
                             error: error.map(|e| scrub_secrets(&e, &secrets)),
                         }
                     } else {
@@ -3501,15 +3760,20 @@ async fn dispatch_single_http_request(
                         EndpointDispatchOutcome {
                             channel: req.channel,
                             endpoint_name: req.endpoint_name,
+                            http_status: Some(status_code),
                             accepted: classified.accepted,
                             timed_out: false,
                             post_send_unknown,
                             bundle_hash: classified.bundle_hash,
+                            replacement_seq_number: req.replacement_seq_number,
+                            elapsed_ms,
                             error: classified.error.map(|e| scrub_secrets(&e, &secrets)),
                         }
                     }
                 }
                 Err(err) => {
+                    let elapsed_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
                     // P1-05: Request was ALREADY sent and response headers arrived; ANY body read
                     // error (timeout, connection reset, partial read, decode failure) is strictly
                     // post-send unknown!
@@ -3518,26 +3782,33 @@ async fn dispatch_single_http_request(
                     EndpointDispatchOutcome {
                         channel: req.channel,
                         endpoint_name: req.endpoint_name,
+                        http_status: Some(status_code),
                         accepted: false,
                         timed_out,
                         post_send_unknown: true,
                         bundle_hash: None,
+                        replacement_seq_number: req.replacement_seq_number,
+                        elapsed_ms,
                         error: Some(clean),
                     }
                 }
             }
         }
         Err(err) => {
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
             let timed_out = err.is_timeout();
             let post_send_unknown = is_send_error_post_send_unknown(&err);
             let clean = scrub_secrets(&err.to_string(), &secrets);
             EndpointDispatchOutcome {
                 channel: req.channel,
                 endpoint_name: req.endpoint_name,
+                http_status: None,
                 accepted: false,
                 timed_out,
                 post_send_unknown,
                 bundle_hash: None,
+                replacement_seq_number: req.replacement_seq_number,
+                elapsed_ms,
                 error: Some(clean),
             }
         }
@@ -3569,11 +3840,14 @@ async fn dispatch_http_requests(
             Err(join_err) => outcomes.push(EndpointDispatchOutcome {
                 channel: WaveChannelKind::BuilderBundle,
                 endpoint_name: "unknown".to_string(),
+                http_status: None,
                 accepted: false,
                 timed_out: false,
                 // P1-05: Task panic/cancel after spawn may have already dispatched HTTP bytes -> unknown!
                 post_send_unknown: true,
                 bundle_hash: None,
+                replacement_seq_number: None,
+                elapsed_ms: 0,
                 error: Some(format!("dispatch task join error: {join_err}")),
             }),
         }
@@ -4308,6 +4582,229 @@ mod tests {
                 .expect("cand3 active")
                 .nonce,
             41
+        );
+    }
+
+    #[test]
+    fn c13_state_stream_routes_exclusively_to_origin_builder() {
+        let now_ms = 1_798_005_000_000u64;
+        let clock = VirtualClock::new(now_ms);
+        let target_block = 26_733_421u64;
+
+        let fb_relay = DelayedMockRelay::start(Duration::ZERO, DelayedRelayResponse::Accept200);
+        let titan_relay = DelayedMockRelay::start(Duration::ZERO, DelayedRelayResponse::Accept200);
+        let beaver_relay = DelayedMockRelay::start(Duration::ZERO, DelayedRelayResponse::Accept200);
+        let rsync_relay = DelayedMockRelay::start(Duration::ZERO, DelayedRelayResponse::Accept200);
+        let bombora_relay =
+            DelayedMockRelay::start(Duration::ZERO, DelayedRelayResponse::Accept200);
+
+        let receipt_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let receipt_lines_cb = Arc::clone(&receipt_lines);
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let (sink, _followup) = build_live_nonblocking_test_sink(
+            fb_relay.url.clone(),
+            now_ms,
+            target_block,
+            226,
+            U256::from(50_000_000_000_000_000u128),
+            5_000,
+            Arc::clone(&hook_calls),
+        );
+        let sink = sink
+            .with_builder_endpoints(vec![
+                BuilderEndpointConfig::flashbots(fb_relay.url.clone()),
+                BuilderEndpointConfig::titan(titan_relay.url.clone()),
+                BuilderEndpointConfig::beaverbuild(beaver_relay.url.clone()),
+                BuilderEndpointConfig::rsync(rsync_relay.url.clone()),
+                BuilderEndpointConfig::bombora(bombora_relay.url.clone()),
+            ])
+            .with_receipt_logger(Arc::new(move |line: &str| {
+                lock_unpoisoned(&receipt_lines_cb).push(line.to_string());
+            }));
+
+        // 1. Two consecutive `titan-eu` StateStream waves MUST route EXCLUSIVELY to Titan
+        //    (NEVER leaking to flashbots / beaverbuild / rsync / bombora) and emit strictly
+        //    increasing `replacementSeqNumber` (1 < 2) with identical nonce (226) and UUID!
+        let mut titan_w1 = sample_candidate("state-stream:titan-eu:26733421", 5001, now_ms);
+        titan_w1.stream_name = "titan-eu".to_string();
+        titan_w1.target_block = target_block;
+        titan_w1.parent_block = target_block - 1;
+        let d_t1 = sink.submit_wave_with_context(&titan_w1, &SubmissionContext::default(), &clock);
+        assert_eq!(d_t1.kind, WaveDispositionKind::Submitted);
+        assert!(sink.drain_in_flight_submissions(Duration::from_secs(5)));
+
+        let mut titan_w2 = titan_w1.clone();
+        titan_w2.seq = 5002;
+        titan_w2.wave_index = 2;
+        // Latest-frame-wins: lower coinbase_bid_wei still submits cleanly with higher repSeq!
+        titan_w2.coinbase_bid_wei = U256::from(10_000_000_000_000_000u128);
+        let d_t2 = sink.submit_wave_with_context(&titan_w2, &SubmissionContext::default(), &clock);
+        assert_eq!(d_t2.kind, WaveDispositionKind::Submitted);
+        assert!(sink.drain_in_flight_submissions(Duration::from_secs(5)));
+
+        assert_eq!(titan_relay.request_count(), 2, "titan-eu must dispatch ONLY to Titan");
+        assert_eq!(fb_relay.request_count(), 0, "titan-eu MUST NOT leak to Flashbots");
+        assert_eq!(beaver_relay.request_count(), 0, "titan-eu MUST NOT leak to Beaverbuild");
+        assert_eq!(rsync_relay.request_count(), 0, "titan-eu MUST NOT leak to Rsync");
+        assert_eq!(bombora_relay.request_count(), 0, "titan-eu MUST NOT leak to Bombora");
+
+        let titan_bodies = lock_unpoisoned(&titan_relay.requests).clone();
+        let t1_json: serde_json::Value =
+            serde_json::from_str(&titan_bodies[0]).expect("parse titan w1");
+        let t2_json: serde_json::Value =
+            serde_json::from_str(&titan_bodies[1]).expect("parse titan w2");
+        let seq1 = t1_json["params"][0]["replacementSeqNumber"]
+            .as_u64()
+            .expect("titan w1 replacementSeqNumber");
+        let seq2 = t2_json["params"][0]["replacementSeqNumber"]
+            .as_u64()
+            .expect("titan w2 replacementSeqNumber");
+        assert!(
+            seq1 >= 1 && seq2 > seq1,
+            "consecutive Titan waves must emit strictly increasing replacementSeqNumber ({seq1} vs {seq2})"
+        );
+        assert_eq!(
+            t1_json["params"][0]["replacementUuid"],
+            t2_json["params"][0]["replacementUuid"]
+        );
+
+        // 2. `bombora` StateStream wave MUST route EXCLUSIVELY to Bombora!
+        let mut bombora_w = sample_candidate("state-stream:bombora:26733421", 5003, now_ms);
+        bombora_w.stream_name = "bombora".to_string();
+        bombora_w.target_block = target_block;
+        bombora_w.parent_block = target_block - 1;
+        let d_b = sink.submit_wave_with_context(&bombora_w, &SubmissionContext::default(), &clock);
+        assert_eq!(d_b.kind, WaveDispositionKind::Submitted);
+        assert!(sink.drain_in_flight_submissions(Duration::from_secs(5)));
+
+        assert_eq!(bombora_relay.request_count(), 1, "bombora must dispatch ONLY to Bombora");
+        assert_eq!(titan_relay.request_count(), 2, "bombora MUST NOT leak to Titan");
+        assert_eq!(fb_relay.request_count(), 0, "bombora MUST NOT leak to Flashbots");
+        assert_eq!(beaver_relay.request_count(), 0, "bombora MUST NOT leak to Beaverbuild");
+        assert_eq!(rsync_relay.request_count(), 0, "bombora MUST NOT leak to Rsync");
+
+        // 3. `BlockScan` wave (`stream_name = "block-scan"`) MUST fan out to ALL 5 builders!
+        let mut block_scan_w =
+            sample_candidate("state-stream:block-scan:26733421", 5004, now_ms);
+        block_scan_w.stream_name = "block-scan".to_string();
+        block_scan_w.target_block = target_block;
+        block_scan_w.parent_block = target_block - 1;
+        let d_bs =
+            sink.submit_wave_with_context(&block_scan_w, &SubmissionContext::default(), &clock);
+        assert_eq!(d_bs.kind, WaveDispositionKind::Submitted);
+        assert!(sink.drain_in_flight_submissions(Duration::from_secs(5)));
+
+        assert_eq!(fb_relay.request_count(), 1, "BlockScan must fan out to Flashbots");
+        assert_eq!(titan_relay.request_count(), 3, "BlockScan must fan out to Titan");
+        assert_eq!(beaver_relay.request_count(), 1, "BlockScan must fan out to Beaverbuild");
+        assert_eq!(rsync_relay.request_count(), 1, "BlockScan must fan out to Rsync");
+        assert_eq!(bombora_relay.request_count(), 2, "BlockScan must fan out to Bombora");
+
+        // 4. Verify `with_receipt_logger` captured real per-builder post-HTTP receipts
+        //    (2 titan + 1 bombora + 5 block-scan = 8 total structured single-line receipts),
+        //    and NEVER leaked private keys or raw signed tx hex!
+        let logged = lock_unpoisoned(&receipt_lines).clone();
+        assert_eq!(
+            logged.len(),
+            8,
+            "expected 8 per-builder receipt lines (2 titan + 1 bombora + 5 block-scan), got {}: {:?}",
+            logged.len(),
+            logged
+        );
+        let pk_bare = TEST_ANVIL_PK_0.trim_start_matches("0x");
+        for line in &logged {
+            assert!(
+                line.starts_with("[searcher/builder-receipt] "),
+                "unexpected receipt prefix: {line}"
+            );
+            assert!(
+                !line.contains('\n') && !line.contains('\r'),
+                "must be single-line: {line}"
+            );
+            assert!(line.contains(&format!("target={target_block} ")));
+            assert!(line.contains("channel=builder_bundle "));
+            assert!(line.contains("httpStatus=200 "));
+            assert!(line.contains("accepted=true "));
+            assert!(
+                line.contains(
+                    "bundleHash=0xb2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2 "
+                ),
+                "missing bundleHash in receipt: {line}"
+            );
+            assert!(line.contains("nonce="));
+            assert!(line.contains("repSeq="));
+            assert!(line.contains("elapsedMs="));
+            assert!(line.ends_with("error=none"), "unexpected error field: {line}");
+            assert!(
+                !line.contains(pk_bare),
+                "private key MUST NEVER appear in receipt logs"
+            );
+            assert!(
+                !line.contains("0x02f8"),
+                "raw signed tx hex MUST NEVER appear in receipt logs"
+            );
+        }
+        assert!(logged.iter().any(|l| {
+            l.contains("stream=titan-eu ")
+                && l.contains("builder=titan ")
+                && l.contains("nonce=226 ")
+                && l.contains(&format!("repSeq={seq1} "))
+        }));
+        assert!(logged.iter().any(|l| {
+            l.contains("stream=titan-eu ")
+                && l.contains("builder=titan ")
+                && l.contains("nonce=226 ")
+                && l.contains(&format!("repSeq={seq2} "))
+        }));
+        assert!(logged
+            .iter()
+            .any(|l| l.contains("stream=bombora ") && l.contains("builder=bombora ")));
+        for expected_builder in ["flashbots", "titan", "beaverbuild", "rsync", "bombora"] {
+            assert!(
+                logged.iter().any(|l| {
+                    l.contains("stream=block-scan ")
+                        && l.contains(&format!("builder={expected_builder} "))
+                }),
+                "missing block-scan receipt for builder={expected_builder}"
+            );
+        }
+
+        // 5. Verify rejected builder HTTP 400 receipt also emits structured single-line log
+        //    with `httpStatus=400 accepted=false bundleHash=none ... error=definite_bundle_rejection`.
+        let reject_relay = DelayedMockRelay::start(Duration::ZERO, DelayedRelayResponse::Reject400);
+        let rej_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let rej_lines_cb = Arc::clone(&rej_lines);
+        let (rej_sink, _) = build_live_nonblocking_test_sink(
+            reject_relay.url.clone(),
+            now_ms,
+            target_block,
+            226,
+            U256::from(50_000_000_000_000_000u128),
+            5_000,
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let rej_sink = rej_sink
+            .with_builder_endpoints(vec![BuilderEndpointConfig::titan(reject_relay.url.clone())])
+            .with_receipt_logger(Arc::new(move |line: &str| {
+                lock_unpoisoned(&rej_lines_cb).push(line.to_string());
+            }));
+        let d_rej =
+            rej_sink.submit_wave_with_context(&titan_w1, &SubmissionContext::default(), &clock);
+        assert_eq!(d_rej.kind, WaveDispositionKind::Submitted);
+        assert!(rej_sink.drain_in_flight_submissions(Duration::from_secs(5)));
+        let rej_logged = lock_unpoisoned(&rej_lines).clone();
+        assert_eq!(rej_logged.len(), 1);
+        assert!(
+            rej_logged[0].starts_with("[searcher/builder-receipt] ")
+                && rej_logged[0].contains("builder=titan ")
+                && rej_logged[0].contains("httpStatus=400 ")
+                && rej_logged[0].contains("accepted=false ")
+                && rej_logged[0].contains("bundleHash=none ")
+                && rej_logged[0].contains("nonce=226 ")
+                && rej_logged[0].contains("repSeq=1 ")
+                && rej_logged[0].contains("error=definite_bundle_rejection"),
+            "unexpected rejected receipt line: {}",
+            rej_logged[0]
         );
     }
 }

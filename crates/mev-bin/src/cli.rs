@@ -251,6 +251,9 @@ pub struct ReplayArgs {
     /// Offline Stage 0 `package-b-state-fixture` directory (0 Alchemy CU replay state fixture)
     #[arg(long)]
     pub package_b_state_fixture: Option<PathBuf>,
+    /// Local Reth MDBX database path for historical replay against local Reth (`SEARCHER_RETH_MDBX_PATH` / `RETH_MDBX_PATH`)
+    #[arg(long)]
+    pub mdbx_path: Option<PathBuf>,
     /// Seed L0 prices / continuation state from existing `price-continuation` directory
     #[arg(long)]
     pub seed_continuation_dir: Option<PathBuf>,

@@ -2168,6 +2168,7 @@ mod tests {
                         evm_revert_observed: false,
                         unsupported: false,
                         disable_for_run: false,
+                        gas_used: 0,
                     })
                 })
                 .collect()
@@ -2208,6 +2209,7 @@ mod tests {
                         evm_revert_observed: false,
                         unsupported: false,
                         disable_for_run: false,
+                        gas_used: 0,
                     })
                 })
                 .collect()

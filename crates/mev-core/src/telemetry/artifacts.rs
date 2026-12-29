@@ -309,6 +309,53 @@ pub struct StateStreamShadowRecord {
     pub eval_ms: f64,
 }
 
+/// Additive `C13-2` shadow metadata fields (`0x16` multi-cycle packing + explicit `gasLimit`
+/// separation from `gasUsed`) flattened onto `state-stream-shadow.jsonl` lines without modifying
+/// existing [`StateStreamShadowRecord`] struct literals.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StateStreamShadowExtras {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub packed_cycles: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub winner_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gas_limit: Option<String>,
+}
+
+impl StateStreamShadowExtras {
+    /// Returns `true` when all optional extra fields are `None`.
+    pub fn is_empty(&self) -> bool {
+        self.packed_cycles.is_none() && self.winner_kind.is_none() && self.gas_limit.is_none()
+    }
+}
+
+#[derive(Serialize)]
+struct FlatShadowRecordWithExtras<'a> {
+    #[serde(flatten)]
+    base: &'a StateStreamShadowRecord,
+    #[serde(flatten)]
+    extras: &'a StateStreamShadowExtras,
+}
+
+/// Serializes a [`StateStreamShadowRecord`] with flattened [`StateStreamShadowExtras`] into a
+/// single flat JSON object line containing `"packedCycles"`, `"winnerKind"`, `"gasUsed"`, and
+/// `"gasLimit"` (omitting any `None` extras cleanly).
+pub fn serialize_shadow_record_with_extras(
+    record: &StateStreamShadowRecord,
+    extras: &StateStreamShadowExtras,
+) -> Result<String, String> {
+    if extras.is_empty() {
+        return serde_json::to_string(record)
+            .map_err(|e| format!("serialize StateStreamShadowRecord failed: {e}"));
+    }
+    serde_json::to_string(&FlatShadowRecordWithExtras {
+        base: record,
+        extras,
+    })
+    .map_err(|e| format!("serialize StateStreamShadowRecord with extras failed: {e}"))
+}
+
 /// Append-only `0600` writer for `state-stream-shadow.jsonl` and companion `*-shadow.jsonl` files.
 pub struct ShadowJsonlWriter {
     path: PathBuf,
@@ -343,6 +390,19 @@ impl ShadowJsonlWriter {
     pub fn append_state_stream_shadow(&mut self, rec: &StateStreamShadowRecord) -> Result<(), String> {
         let line = serde_json::to_string(rec)
             .map_err(|e| format!("serialize StateStreamShadowRecord failed: {e}"))?;
+        writeln!(self.file, "{line}")
+            .and_then(|_| self.file.flush())
+            .map_err(|e| format!("write {}: {e}", self.path.display()))?;
+        self.records_written = self.records_written.saturating_add(1);
+        Ok(())
+    }
+
+    pub fn append_state_stream_shadow_with_extras(
+        &mut self,
+        rec: &StateStreamShadowRecord,
+        extras: &StateStreamShadowExtras,
+    ) -> Result<(), String> {
+        let line = serialize_shadow_record_with_extras(rec, extras)?;
         writeln!(self.file, "{line}")
             .and_then(|_| self.file.flush())
             .map_err(|e| format!("write {}: {e}", self.path.display()))?;

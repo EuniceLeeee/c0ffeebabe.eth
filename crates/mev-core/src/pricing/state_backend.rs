@@ -1381,11 +1381,22 @@ impl PinnedRevmExecutor {
             }
         }
 
+        let exec_call_gas_used = envelope_out
+            .calls
+            .get(idx_exec)
+            .map(|c| c.gas_used)
+            .unwrap_or(0);
+        let measured_gas_used = if svm_out.gas_used > 0 {
+            svm_out.gas_used
+        } else {
+            exec_call_gas_used
+        };
+
         Ok(PinnedSingleLegQuote {
             amount_in: svm_out.amount_in,
             amount_out,
             amount_spent,
-            gas_used: svm_out.gas_used,
+            gas_used: measured_gas_used,
             exec_fact: svm_out.exec_fact,
             executed_at_ms: svm_out.executed_at_ms,
             demand_fetch_rounds: rounds,

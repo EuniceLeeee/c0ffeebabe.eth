@@ -22,7 +22,7 @@ use mev_contracts::{
     BlockTimingRecord, ComputePoolError, ComputePriorityTier, ComputeStage, EntryMode,
     ForceRefreshSnapshot, HotPoolTier, LiveSafetyConfig, OpportunitySource, OpportunityTask,
     OrderflowEvent, OrderflowFeed, OrderflowPayload, QuoteOverlay, RuntimeClock, ShutdownPhase,
-    TelemetryAndJournal, WaveChannelKind, WaveSink,
+    SourceExecutionProfileTable, TelemetryAndJournal, WaveChannelKind, WaveSink,
 };
 use mev_graph_enum::unified::UnifiedEnumTable;
 use mev_revm::{hot_pool_threads, shared_hot_pool_dispatcher, HotPoolPermit};
@@ -422,6 +422,13 @@ pub trait OpportunityEvaluator: Send + Sync {
         task: &OpportunityTask,
         ctx: &OpportunityEvalContext<'_>,
     ) -> Result<OpportunityEvalOutcome, String>;
+
+    /// Optional per-source execution profile table (`C13-2`) propagated automatically into
+    /// `UnifiedDispatchCore` so table-driven per-source `queue_deadline_ms` stays aligned with
+    /// the evaluator's profile table without duplicating config.
+    fn source_execution_profiles(&self) -> Option<SourceExecutionProfileTable> {
+        None
+    }
 }
 
 /// Alias trait matching `D2` `OpportunityTaskSink` / `OpportunityEvaluator` naming.
@@ -921,6 +928,10 @@ impl<E: OpportunityEvaluator + ?Sized> OpportunityEvaluator for ArcEvaluatorAdap
     ) -> Result<OpportunityEvalOutcome, String> {
         self.0.evaluate_opportunity_task(task, ctx)
     }
+
+    fn source_execution_profiles(&self) -> Option<SourceExecutionProfileTable> {
+        self.0.source_execution_profiles()
+    }
 }
 
 /// Non-generic unified dispatch state shared identically by [`DispatchExecutionMode::SerialDrain`]
@@ -933,6 +944,7 @@ struct UnifiedDispatchCore {
     mode: DispatchExecutionMode,
     runtime: SharedEvalRuntime,
     scheduler: Arc<UnifiedComputeScheduler>,
+    source_profiles: SourceExecutionProfileTable,
     inner: Mutex<LiveDispatchInner>,
     drained_cv: Condvar,
     drained_notify: Notify,
@@ -949,21 +961,30 @@ struct UnifiedDispatchCore {
     independent_max_in_flight: usize,
     independent_defer_state_stream_threshold: Option<usize>,
     independent_queue_cap: usize,
-    independent_queue_deadline_ms: u64,
+    independent_queue_deadline_override_ms: Option<u64>,
 }
 
 impl UnifiedDispatchCore {
-    fn new(mode: DispatchExecutionMode, runtime: SharedEvalRuntime) -> Arc<Self> {
-        Self::new_with_limits(
-            mode,
-            runtime,
-            DEFAULT_INDEPENDENT_SOURCE_QUEUE_CAP,
-            DEFAULT_INDEPENDENT_QUEUE_DEADLINE_MS,
-            default_independent_max_in_flight(),
-            default_independent_defer_state_stream_threshold(),
+    fn new_with_source_profiles(
+        mode: DispatchExecutionMode,
+        runtime: SharedEvalRuntime,
+        source_profiles: SourceExecutionProfileTable,
+    ) -> Arc<Self> {
+        Arc::new(
+            Self::build_with_options(
+                mode,
+                runtime,
+                SourceExecutionProfileTable::default(),
+                DEFAULT_INDEPENDENT_SOURCE_QUEUE_CAP,
+                None,
+                default_independent_max_in_flight(),
+                default_independent_defer_state_stream_threshold(),
+            )
+            .with_source_profiles(source_profiles),
         )
     }
 
+    #[cfg(test)]
     fn new_with_limits(
         mode: DispatchExecutionMode,
         runtime: SharedEvalRuntime,
@@ -972,15 +993,36 @@ impl UnifiedDispatchCore {
         independent_max_in_flight: usize,
         independent_defer_state_stream_threshold: Option<usize>,
     ) -> Arc<Self> {
+        Arc::new(Self::build_with_options(
+            mode,
+            runtime,
+            SourceExecutionProfileTable::default(),
+            independent_queue_cap,
+            Some(independent_queue_deadline_ms.max(1)),
+            independent_max_in_flight,
+            independent_defer_state_stream_threshold,
+        ))
+    }
+
+    fn build_with_options(
+        mode: DispatchExecutionMode,
+        runtime: SharedEvalRuntime,
+        source_profiles: SourceExecutionProfileTable,
+        independent_queue_cap: usize,
+        independent_queue_deadline_override_ms: Option<u64>,
+        independent_max_in_flight: usize,
+        independent_defer_state_stream_threshold: Option<usize>,
+    ) -> Self {
         let best_effort_max_in_flight = shared_hot_pool_dispatcher()
             .config()
             .best_effort_max_in_flight
             .max(1);
         let scheduler = Arc::clone(shared_compute_scheduler());
-        Arc::new(Self {
+        Self {
             mode,
             runtime,
             scheduler,
+            source_profiles,
             inner: Mutex::new(LiveDispatchInner {
                 slots: BTreeMap::new(),
                 best_effort_active: Vec::new(),
@@ -1008,8 +1050,28 @@ impl UnifiedDispatchCore {
             independent_max_in_flight: independent_max_in_flight.max(1),
             independent_defer_state_stream_threshold,
             independent_queue_cap: independent_queue_cap.max(1),
-            independent_queue_deadline_ms: independent_queue_deadline_ms.max(1),
-        })
+            independent_queue_deadline_override_ms,
+        }
+    }
+
+    fn with_source_profiles(mut self, source_profiles: SourceExecutionProfileTable) -> Self {
+        self.source_profiles = source_profiles;
+        self
+    }
+
+    /// Resolves the table-driven queue expiry deadline for `source` (`C13-2`), preserving any
+    /// explicit custom limit injected via `new_with_limits` for existing tests.
+    #[inline]
+    fn effective_queue_deadline_ms(&self, source: OpportunitySource) -> u64 {
+        if let Some(override_ms) = self.independent_queue_deadline_override_ms {
+            return override_ms.max(1);
+        }
+        let profile_deadline_ms = self.source_profiles.profile_for(source).queue_deadline_ms;
+        if profile_deadline_ms > 0 {
+            profile_deadline_ms
+        } else {
+            DEFAULT_INDEPENDENT_QUEUE_DEADLINE_MS
+        }
     }
 
     #[inline]
@@ -1246,7 +1308,11 @@ impl UnifiedDispatchCore {
     }
 
     #[inline]
-    fn compute_independent_deadline_ms(&self, task_received_at_ms: u64) -> u64 {
+    fn compute_independent_deadline_ms(
+        &self,
+        source: OpportunitySource,
+        task_received_at_ms: u64,
+    ) -> u64 {
         let now_ms = self.runtime.clock.now_unix_ms();
         let base_ms = if task_received_at_ms > 0
             && task_received_at_ms <= now_ms
@@ -1256,7 +1322,7 @@ impl UnifiedDispatchCore {
         } else {
             now_ms
         };
-        base_ms.saturating_add(self.independent_queue_deadline_ms)
+        base_ms.saturating_add(self.effective_queue_deadline_ms(source))
     }
 
     #[inline]
@@ -1283,9 +1349,9 @@ impl UnifiedDispatchCore {
         {
             return true;
         }
+        let source_deadline_ms = self.effective_queue_deadline_ms(pending.task.source);
         now_ms >= pending.deadline_at_ms
-            || pending.enqueued_at.elapsed()
-                >= Duration::from_millis(self.independent_queue_deadline_ms)
+            || pending.enqueued_at.elapsed() >= Duration::from_millis(source_deadline_ms)
     }
 
     #[inline]
@@ -1524,7 +1590,8 @@ impl UnifiedDispatchCore {
         let graph_generation = task.block_snapshot.graph_generation;
         let execution_epoch = task.block_snapshot.execution_epoch;
         let victim_identity = extract_victim_identity(&task);
-        let deadline_at_ms = self.compute_independent_deadline_ms(task.received_at_ms);
+        let deadline_at_ms =
+            self.compute_independent_deadline_ms(task.source, task.received_at_ms);
 
         let task_to_run = {
             let mut inner_guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
@@ -2539,7 +2606,20 @@ struct UnifiedEvalDispatcher<'a> {
 
 impl<'a> UnifiedEvalDispatcher<'a> {
     fn new_serial(runtime: SharedEvalRuntime, evaluator: &'a dyn OpportunityEvaluator) -> Self {
-        let core = UnifiedDispatchCore::new(DispatchExecutionMode::SerialDrain, runtime);
+        let profiles = evaluator.source_execution_profiles().unwrap_or_default();
+        Self::new_serial_with_source_profiles(runtime, evaluator, profiles)
+    }
+
+    fn new_serial_with_source_profiles(
+        runtime: SharedEvalRuntime,
+        evaluator: &'a dyn OpportunityEvaluator,
+        source_profiles: SourceExecutionProfileTable,
+    ) -> Self {
+        let core = UnifiedDispatchCore::new_with_source_profiles(
+            DispatchExecutionMode::SerialDrain,
+            runtime,
+            source_profiles,
+        );
         Self {
             core,
             runner: EvalRunner::Serial(evaluator),
@@ -2547,12 +2627,26 @@ impl<'a> UnifiedEvalDispatcher<'a> {
         }
     }
 
+    #[cfg(test)]
     fn new_concurrent<E: OpportunityEvaluator + ?Sized + 'static>(
         runtime: SharedEvalRuntime,
         evaluator: Arc<E>,
     ) -> Self {
+        let profiles = evaluator.source_execution_profiles().unwrap_or_default();
+        Self::new_concurrent_with_source_profiles(runtime, evaluator, profiles)
+    }
+
+    fn new_concurrent_with_source_profiles<E: OpportunityEvaluator + ?Sized + 'static>(
+        runtime: SharedEvalRuntime,
+        evaluator: Arc<E>,
+        source_profiles: SourceExecutionProfileTable,
+    ) -> Self {
         let dyn_eval: Arc<dyn OpportunityEvaluator> = Arc::new(ArcEvaluatorAdapter(evaluator));
-        let core = UnifiedDispatchCore::new(DispatchExecutionMode::ConcurrentLive, runtime);
+        let core = UnifiedDispatchCore::new_with_source_profiles(
+            DispatchExecutionMode::ConcurrentLive,
+            runtime,
+            source_profiles,
+        );
         let workers = ConcurrentCoordWorkers::new(Arc::clone(&core), dyn_eval);
         Self {
             core,
@@ -3053,12 +3147,40 @@ impl SearcherCore {
     where
         E: OpportunityEvaluator + ?Sized + 'static,
     {
+        let source_profiles = evaluator.source_execution_profiles().unwrap_or_default();
+        self.run_until_complete_with_options_and_source_profiles(
+            evaluator,
+            options,
+            source_profiles,
+        )
+        .await
+    }
+
+    /// Full options variant with an explicit [`SourceExecutionProfileTable`] override for
+    /// table-driven per-source queue deadlines (`C13-2`).
+    pub async fn run_until_complete_with_options_and_source_profiles<E>(
+        &mut self,
+        evaluator: Arc<E>,
+        options: SearcherRunOptions,
+        source_profiles: SourceExecutionProfileTable,
+    ) -> Result<SearcherRunSummary, String>
+    where
+        E: OpportunityEvaluator + ?Sized + 'static,
+    {
         let runtime = self.shared_eval_runtime();
         let serial_adapter = ArcEvaluatorAdapter(Arc::clone(&evaluator));
         let dispatcher = if options.async_hot_pool_dispatch {
-            UnifiedEvalDispatcher::new_concurrent(runtime, evaluator)
+            UnifiedEvalDispatcher::new_concurrent_with_source_profiles(
+                runtime,
+                evaluator,
+                source_profiles,
+            )
         } else {
-            UnifiedEvalDispatcher::new_serial(runtime, &serial_adapter)
+            UnifiedEvalDispatcher::new_serial_with_source_profiles(
+                runtime,
+                &serial_adapter,
+                source_profiles,
+            )
         };
         self.run_event_loop(
             dispatcher,
@@ -11442,6 +11564,181 @@ mod tests {
                 .expect("prebuilt closure")
                 .is_bit_identical(full_ref.load_closure().expect("full closure").as_ref()),
             "SearcherCore P5 prebuilt enum table after superseded cutover MUST be bit-identical to full build"
+        );
+    }
+
+    #[tokio::test]
+    async fn c13_searcher_core_table_driven_queue_deadline_ms() {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.lock().await;
+        let vclock = Arc::new(VirtualClock::new(1_799_050_000_000));
+        let topo = StaticTopology::build(1, "c13-queue-dl", B256::repeat_byte(0xc5), Vec::new());
+        let snap = mk_snap_at(Arc::clone(&topo), 26_728_500, 0xc5, 1, 1);
+        let snapshots = Arc::new(BlockSnapshotStore::new(Arc::clone(&snap)));
+        let r2 = Arc::new(R2OverlayCoordinator::new(Arc::clone(&snapshots)));
+        r2.commit_block_snapshot(Arc::clone(&snap), CommitSnapshotMeta::default())
+            .expect("commit snap");
+
+        struct PerSourceGatedEval {
+            mev_share_started: AtomicBool,
+            servo_started: AtomicBool,
+            release: AtomicBool,
+            executed: Mutex<Vec<(OpportunitySource, u64)>>,
+            profiles: SourceExecutionProfileTable,
+        }
+
+        impl OpportunityEvaluator for PerSourceGatedEval {
+            fn evaluate_opportunity_task(
+                &self,
+                task: &OpportunityTask,
+                _ctx: &OpportunityEvalContext<'_>,
+            ) -> Result<OpportunityEvalOutcome, String> {
+                if task.task_id == 1 {
+                    self.mev_share_started.store(true, Ordering::Release);
+                    let dl = Instant::now() + Duration::from_secs(2);
+                    while !self.release.load(Ordering::Acquire) && Instant::now() < dl {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                } else if task.task_id == 2 {
+                    self.servo_started.store(true, Ordering::Release);
+                    let dl = Instant::now() + Duration::from_secs(2);
+                    while !self.release.load(Ordering::Acquire) && Instant::now() < dl {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                self.executed
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((task.source, task.task_id));
+                Ok(OpportunityEvalOutcome {
+                    evaluated: true,
+                    skipped_cancelled: false,
+                    waves_submitted: 0,
+                    reason: None,
+                })
+            }
+
+            fn source_execution_profiles(&self) -> Option<SourceExecutionProfileTable> {
+                Some(self.profiles.clone())
+            }
+        }
+
+        // Customize Servo queue_deadline_ms = 120ms while MevShare stays at canonical 400ms.
+        let mut profiles = SourceExecutionProfileTable::default();
+        let mut servo_prof = profiles.profile_for(OpportunitySource::Servo);
+        servo_prof.queue_deadline_ms = 120;
+        profiles.set_profile(OpportunitySource::Servo, servo_prof);
+
+        let eval = Arc::new(PerSourceGatedEval {
+            mev_share_started: AtomicBool::new(false),
+            servo_started: AtomicBool::new(false),
+            release: AtomicBool::new(false),
+            executed: Mutex::new(Vec::new()),
+            profiles: profiles.clone(),
+        });
+        let rt = SharedEvalRuntime {
+            entry_mode: EntryMode::Live,
+            clock: Arc::clone(&vclock) as Arc<dyn RuntimeClock>,
+            r2_overlay: Arc::clone(&r2),
+            wave_sink: Arc::new(MockWaveSink {
+                tag: AtomicUsize::new(0),
+            }),
+            telemetry: Arc::new(MockTelemetry::default()),
+        };
+        let disp = UnifiedEvalDispatcher::new_concurrent(rt, Arc::clone(&eval));
+        assert_eq!(
+            disp.core.effective_queue_deadline_ms(OpportunitySource::MevShare),
+            400
+        );
+        assert_eq!(
+            disp.core.effective_queue_deadline_ms(OpportunitySource::Servo),
+            120
+        );
+        assert_eq!(
+            disp.core.effective_queue_deadline_ms(OpportunitySource::MevBlocker),
+            400
+        );
+        assert_eq!(
+            disp.core.effective_queue_deadline_ms(OpportunitySource::PublicMempool),
+            500
+        );
+
+        let mk_ms = |id: u64, h: B256, ts: u64| OpportunityTask {
+            task_id: id,
+            source: OpportunitySource::MevShare,
+            stream_name: "mev-share".into(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&snap),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::MevShare {
+                hint_hash: h,
+                logs_json: "[]".into(),
+            }),
+            channel_hint: None,
+            target_block: Some(26_728_501),
+            received_at_ms: ts,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        let mk_servo = |id: u64, oid: &str, ts: u64| OpportunityTask {
+            task_id: id,
+            source: OpportunitySource::Servo,
+            stream_name: "servo".into(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&snap),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::Servo {
+                order_id: oid.into(),
+                target_block: 26_728_501,
+                raw_payload: "{}".into(),
+            }),
+            channel_hint: None,
+            target_block: Some(26_728_501),
+            received_at_ms: ts,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+
+        let t0 = vclock.now_unix_ms();
+        // Start active MevShare (id=1) and Servo (id=2).
+        disp.dispatch_task(mk_ms(1, B256::repeat_byte(0x01), t0));
+        disp.dispatch_task(mk_servo(2, "servo-active", t0));
+        let wait_dl = Instant::now() + Duration::from_secs(2);
+        while !eval.mev_share_started.load(Ordering::Acquire) && Instant::now() < wait_dl {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(eval.mev_share_started.load(Ordering::Acquire));
+
+        // Queue one MevShare victim (id=3, 400ms deadline) and one Servo victim (id=4, 120ms deadline).
+        let t_ms_queued = mk_ms(3, B256::repeat_byte(0x03), t0);
+        let t_ms_cancel = Arc::clone(&t_ms_queued.cancel_token);
+        let t_servo_queued = mk_servo(4, "servo-exp", t0);
+        let t_servo_cancel = Arc::clone(&t_servo_queued.cancel_token);
+        disp.dispatch_task(t_ms_queued);
+        disp.dispatch_task(t_servo_queued);
+
+        // Advance VirtualClock by 200ms: past Servo's 120ms deadline, BEFORE MevShare's 400ms deadline!
+        vclock.advance_ms(200);
+        eval.release.store(true, Ordering::Release);
+        disp.drain_all_on_eof().await;
+
+        assert!(
+            t_servo_cancel.load(Ordering::Acquire),
+            "Servo queued task must expire & cancel at +200ms (> 120ms table queue_deadline_ms)"
+        );
+        assert!(
+            !t_ms_cancel.load(Ordering::Acquire),
+            "MevShare queued task must NOT expire at +200ms (< 400ms table queue_deadline_ms)"
+        );
+        let executed = eval.executed.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert!(
+            executed.contains(&(OpportunitySource::MevShare, 3)),
+            "MevShare queued task (id=3) must execute; executed={executed:?}"
+        );
+        assert!(
+            !executed.contains(&(OpportunitySource::Servo, 4)),
+            "Servo expired task (id=4) must be pruned; executed={executed:?}"
         );
     }
 }

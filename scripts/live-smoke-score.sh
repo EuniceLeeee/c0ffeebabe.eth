@@ -129,6 +129,186 @@ def pct(num, den):
     return round((float(num) * 100.0) / float(den), 2)
 
 
+def fmt_pct(v) -> str:
+    return f"{v:.2f}%" if isinstance(v, (int, float)) else "n/a"
+
+
+def normalize_winner_kind(raw) -> str | None:
+    if raw is None:
+        return None
+    s = str(raw).strip()
+    if not s or s.lower() in ("none", "null"):
+        return None
+    return s
+
+
+def classify_packing_wave(packed_cycles, winner_kind):
+    wk = normalize_winner_kind(winner_kind)
+    wk_lower = (wk or "").lower()
+    is_packed = (packed_cycles is not None and packed_cycles >= 2) or (
+        "packed" in wk_lower or "0x16" in wk_lower
+    )
+    if is_packed:
+        cyc = packed_cycles if (packed_cycles is not None and packed_cycles >= 2) else 2
+        return ("packed_0x16", cyc, wk or "packed_0x16")
+    if (packed_cycles is not None and packed_cycles == 1) or wk_lower == "single":
+        return ("single", 1, wk or "single")
+    return (None, None, wk)
+
+
+def classify_builder_receipt(accepted, http_status, error_raw) -> str:
+    if accepted is True:
+        return "accepted"
+    err_str = (error_raw or "").strip()
+    err_lower = err_str.lower()
+    has_error = bool(err_str) and err_lower not in ("none", "null", "false", "ok")
+    if (
+        http_status is not None
+        and 200 <= http_status < 300
+        and not (
+            has_error
+            and any(
+                tok in err_lower
+                for tok in ("timeout", "timed_out", "connect", "connection", "transport")
+            )
+        )
+    ):
+        return "rejected"
+    if http_status is not None and (http_status == 0 or http_status < 200 or http_status >= 300):
+        return "error"
+    if has_error:
+        return "error"
+    return "rejected"
+
+
+def compute_packing_0x16_summary(
+    run_dir: str,
+    live_profitable_frames: list,
+    live_packing_by_key: dict,
+    live_log_packing_instrumented_frames: int,
+) -> dict:
+    """Computes `[Packing0x16]` wave/cycle/net-profit breakdown and shadow gasUsed vs gasLimit."""
+    shadow_path = os.path.join(run_dir, "state-stream-shadow.jsonl")
+    shadow_rows = []
+    gas_used_vals = []
+    gas_limit_vals = []
+
+    if os.path.isfile(shadow_path):
+        with open(shadow_path, "r", encoding="utf-8", errors="replace") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if obj.get("accepted") is False:
+                    continue
+                stream_norm = (obj.get("streamName") or "unknown").strip().lower() or "unknown"
+                tb = parse_int(obj.get("targetBlock")) or 0
+                seq = parse_int(obj.get("snapshotSeq")) or 0
+                gu = parse_int(obj.get("gasUsed"))
+                gl = parse_int(obj.get("gasLimit"))
+                if gu is not None:
+                    gas_used_vals.append(gu)
+                if gl is not None:
+                    gas_limit_vals.append(gl)
+                net_wei = parse_int(obj.get("netProfitWei"))
+                pc = parse_int(obj.get("packedCycles"))
+                wk = normalize_winner_kind(obj.get("winnerKind"))
+                if pc is None and wk is None:
+                    live_pc, live_wk = live_packing_by_key.get((stream_norm, tb, seq), (None, None))
+                    pc = live_pc
+                    wk = live_wk
+                shadow_rows.append(
+                    {
+                        "packedCycles": pc,
+                        "winnerKind": wk,
+                        "netProfitWei": net_wei,
+                    }
+                )
+
+    if shadow_rows:
+        source = "shadow"
+        records = shadow_rows
+    else:
+        source = "live.log"
+        records = [
+            {
+                "packedCycles": item.get("packedCycles"),
+                "winnerKind": item.get("winnerKind"),
+                "netProfitWei": None,
+            }
+            for item in live_profitable_frames
+        ]
+
+    total_waves = len(records)
+    single_waves = 0
+    packed_waves = 0
+    uninstrumented_waves = 0
+    packed_cycles_hist = Counter()
+    winner_kind_counts = Counter()
+    total_net_wei = 0
+    single_net_wei = 0
+    packed_net_wei = 0
+    has_net_profit_data = False
+
+    for rec in records:
+        kind, cyc, wk_label = classify_packing_wave(rec["packedCycles"], rec["winnerKind"])
+        net_wei = rec["netProfitWei"]
+        if net_wei is not None:
+            has_net_profit_data = True
+            total_net_wei += net_wei
+        if kind == "packed_0x16":
+            packed_waves += 1
+            if cyc is not None:
+                packed_cycles_hist[cyc] += 1
+            if wk_label:
+                winner_kind_counts[wk_label] += 1
+            if net_wei is not None:
+                packed_net_wei += net_wei
+        elif kind == "single":
+            single_waves += 1
+            packed_cycles_hist[1] += 1
+            if wk_label:
+                winner_kind_counts[wk_label] += 1
+            if net_wei is not None:
+                single_net_wei += net_wei
+        else:
+            uninstrumented_waves += 1
+
+    instrumented_waves = single_waves + packed_waves
+    available = instrumented_waves > 0 or live_log_packing_instrumented_frames > 0
+
+    return {
+        "available": available,
+        "source": source,
+        "totalProfitableWaves": total_waves,
+        "instrumentedWaves": instrumented_waves,
+        "uninstrumentedWaves": uninstrumented_waves,
+        "singleCycleWaves": single_waves if available else None,
+        "singleCyclePct": pct(single_waves, total_waves) if available else None,
+        "packed0x16Waves": packed_waves if available else None,
+        "packed0x16Pct": pct(packed_waves, total_waves) if available else None,
+        "packedCyclesHistogram": {
+            str(k): packed_cycles_hist[k] for k in sorted(packed_cycles_hist.keys())
+        },
+        "winnerKindCounts": dict(sorted(winner_kind_counts.items())),
+        "hasNetProfitData": has_net_profit_data,
+        "totalNetProfitWei": str(total_net_wei) if has_net_profit_data else None,
+        "singleNetProfitWei": str(single_net_wei) if (has_net_profit_data and available) else None,
+        "packedNetProfitWei": str(packed_net_wei) if (has_net_profit_data and available) else None,
+        "packedNetProfitSharePct": (
+            pct(packed_net_wei, total_net_wei)
+            if (has_net_profit_data and available and total_net_wei > 0)
+            else None
+        ),
+        "shadowGasUsed": quantiles(gas_used_vals),
+        "shadowGasLimit": quantiles(gas_limit_vals),
+    }
+
+
 def new_hop_bucket() -> dict:
     return {
         "valid_frames": 0,
@@ -405,11 +585,48 @@ def score_run_dir(run_dir: str, reth_rpc: str | None) -> dict:
     hop_overall = new_hop_bucket()
     hop_by_stream = defaultdict(new_hop_bucket)
 
+    # C13-2 `0x16` packing & builder-receipt accumulators (backward-tolerant on older/dry-run logs)
+    live_log_packing_instrumented_frames = 0
+    live_packing_by_key = {}
+    builder_receipts_total = 0
+    builder_receipts_accepted = 0
+    builder_receipts_rejected = 0
+    builder_receipts_error = 0
+    builder_receipts_elapsed_ms = []
+    builder_receipts_by_builder = defaultdict(
+        lambda: {"total": 0, "accepted": 0, "rejected": 0, "error": 0, "elapsed_ms": []}
+    )
+
     if os.path.isfile(live_log_path):
         with open(live_log_path, "r", encoding="utf-8", errors="replace") as fh:
             for raw_line in fh:
                 line = raw_line.strip()
                 if not line:
+                    continue
+
+                if "[searcher/builder-receipt]" in line:
+                    kv = parse_kv(line)
+                    builder = (kv.get("builder") or "unknown").strip() or "unknown"
+                    accepted = parse_bool(kv.get("accepted"))
+                    http_status = parse_int(kv.get("httpStatus"))
+                    err_raw = kv.get("error")
+                    elapsed_ms = parse_ms(kv.get("elapsedMs"))
+                    bucket_kind = classify_builder_receipt(accepted, http_status, err_raw)
+                    builder_receipts_total += 1
+                    b_rec = builder_receipts_by_builder[builder]
+                    b_rec["total"] += 1
+                    if bucket_kind == "accepted":
+                        builder_receipts_accepted += 1
+                        b_rec["accepted"] += 1
+                    elif bucket_kind == "rejected":
+                        builder_receipts_rejected += 1
+                        b_rec["rejected"] += 1
+                    else:
+                        builder_receipts_error += 1
+                        b_rec["error"] += 1
+                    if elapsed_ms is not None:
+                        builder_receipts_elapsed_ms.append(elapsed_ms)
+                        b_rec["elapsed_ms"].append(elapsed_ms)
                     continue
 
                 if "[searcher/binary-identity]" in line:
@@ -467,10 +684,27 @@ def score_run_dir(run_dir: str, reth_rpc: str | None) -> dict:
                 if tb is not None and tb > 0:
                     target_blocks_seen.add(tb)
                 seq = parse_int(kv.get("seq")) or 0
+                stream_norm_raw = (kv.get("stream") or "unknown").strip().lower() or "unknown"
+                has_packing_kv = ("packedCycles" in kv) or ("winnerKind" in kv)
+                if has_packing_kv:
+                    live_log_packing_instrumented_frames += 1
+                packed_cycles_kv = parse_int(kv.get("packedCycles"))
+                winner_kind_kv = normalize_winner_kind(kv.get("winnerKind"))
                 if outcome == "profitable_opportunity":
                     live_profitable_frames.append(
-                        {"stream": kv.get("stream", "unknown"), "targetBlock": tb or 0, "seq": seq}
+                        {
+                            "stream": kv.get("stream", "unknown"),
+                            "targetBlock": tb or 0,
+                            "seq": seq,
+                            "packedCycles": packed_cycles_kv,
+                            "winnerKind": winner_kind_kv,
+                        }
                     )
+                    if packed_cycles_kv is not None or winner_kind_kv is not None:
+                        live_packing_by_key[(stream_norm_raw, tb or 0, seq)] = (
+                            packed_cycles_kv,
+                            winner_kind_kv,
+                        )
 
                 # Point 2: Scheduler & contention
                 qm = parse_ms(kv.get("queueMs"))
@@ -721,6 +955,32 @@ def score_run_dir(run_dir: str, reth_rpc: str | None) -> dict:
     r2_probe_total = r2_dirty_vals and sum(r2_dirty_vals) or 0
 
     reth_check = probe_reth_rpc(reth_rpc) if reth_rpc else None
+    packing_0x16 = compute_packing_0x16_summary(
+        run_dir,
+        live_profitable_frames,
+        live_packing_by_key,
+        live_log_packing_instrumented_frames,
+    )
+    builder_receipts = {
+        "available": builder_receipts_total > 0,
+        "totalReceipts": builder_receipts_total,
+        "accepted": builder_receipts_accepted,
+        "rejected": builder_receipts_rejected,
+        "error": builder_receipts_error,
+        "acceptRatePct": pct(builder_receipts_accepted, builder_receipts_total),
+        "elapsedMs": quantiles(builder_receipts_elapsed_ms),
+        "byBuilder": {
+            b_name: {
+                "total": b_rec["total"],
+                "accepted": b_rec["accepted"],
+                "rejected": b_rec["rejected"],
+                "error": b_rec["error"],
+                "acceptRatePct": pct(b_rec["accepted"], b_rec["total"]),
+                "elapsedMs": quantiles(b_rec["elapsed_ms"]),
+            }
+            for b_name, b_rec in sorted(builder_receipts_by_builder.items())
+        },
+    }
 
     return {
         "schema": "live-smoke-7point-scorecard/v1",
@@ -860,6 +1120,8 @@ def score_run_dir(run_dir: str, reth_rpc: str | None) -> dict:
                 for k in sorted(hop_by_stream.keys())
             },
         },
+        "packing0x16": packing_0x16,
+        "builderReceipts": builder_receipts,
     }
 
 
@@ -874,6 +1136,8 @@ def extract_delta_metrics(report: dict) -> dict:
     p4d = p7.get("profitabilityFourDim", {})
     fe = report.get("firstEmit", {})
     hc = report.get("hopCompletion") or {}
+    pk = report.get("packing0x16") or {}
+    br = report.get("builderReceipts") or {}
 
     def hc_rate(sec_key: str, hop_key: str):
         sec = hc.get(sec_key)
@@ -916,6 +1180,13 @@ def extract_delta_metrics(report: dict) -> dict:
         "logicalReplacementGroups": p4d.get("logicalReplacementGroups"),
         "profitableTargetBlocks": p4d.get("profitableTargetBlocks"),
         "uniqueRouteOpportunities": p4d.get("uniqueRouteOpportunities"),
+        "packed0x16Waves": pk.get("packed0x16Waves"),
+        "packed0x16Pct": pk.get("packed0x16Pct"),
+        "packedNetProfitSharePct": pk.get("packedNetProfitSharePct"),
+        "builderReceiptsTotal": br.get("totalReceipts"),
+        "builderReceiptsAccepted": br.get("accepted"),
+        "builderReceiptsRejected": br.get("rejected"),
+        "builderReceiptsError": br.get("error"),
         "rpcErrorCount": p7.get("rpcErrorCount"),
         "unclassifiedCount": p7.get("unclassifiedCount"),
     }
@@ -1139,6 +1410,76 @@ def print_scorecard(report: dict, delta: dict | None, violations: list) -> None:
                 print_hop_bucket(hc_by_stream[st], "        ")
     else:
         print("    n/a")
+
+    pk = report.get("packing0x16") or {}
+    print("[Packing0x16] Multi-Cycle Packing & Shadow Gas Clarity")
+    if pk:
+        tot_w = pk.get("totalProfitableWaves", 0)
+        if pk.get("available"):
+            s_w = pk.get("singleCycleWaves", 0)
+            s_p = fmt_pct(pk.get("singleCyclePct"))
+            p_w = pk.get("packed0x16Waves", 0)
+            p_p = fmt_pct(pk.get("packed0x16Pct"))
+            uninst = pk.get("uninstrumentedWaves", 0)
+            uninst_suffix = f" | uninstrumented={uninst}" if uninst else ""
+            print(
+                f"    waves         : total={tot_w} | single={s_w} ({s_p}) "
+                f"| packed0x16={p_w} ({p_p}){uninst_suffix}"
+            )
+            pc_hist = pk.get("packedCyclesHistogram") or {}
+            pc_hist_str = (
+                " ".join(
+                    f"{k}={pc_hist[k]}"
+                    for k in sorted(pc_hist.keys(), key=lambda x: int(x) if x.isdigit() else 999)
+                )
+                if pc_hist
+                else "none"
+            )
+            print(f"    packedCycles  : {pc_hist_str}")
+            if pk.get("hasNetProfitData"):
+                print(
+                    f"    netProfitShare: packed={fmt_pct(pk.get('packedNetProfitSharePct'))} "
+                    f"(packedWei={pk.get('packedNetProfitWei')} / totalWei={pk.get('totalNetProfitWei')})"
+                )
+            else:
+                print("    netProfitShare: n/a (no shadow netProfitWei)")
+        else:
+            print(
+                f"    waves         : total={tot_w} | single=n/a | packed0x16=n/a "
+                "(legacy: no packedCycles/winnerKind fields)"
+            )
+            print("    packedCycles  : n/a")
+            if pk.get("hasNetProfitData"):
+                print(f"    netProfitShare: n/a (totalWei={pk.get('totalNetProfitWei')})")
+            else:
+                print("    netProfitShare: n/a")
+        gu_q = pk.get("shadowGasUsed") or {}
+        gl_q = pk.get("shadowGasLimit") or {}
+        gl_str = fmt_q(gl_q) if gl_q.get("count", 0) > 0 else "n=0 (legacy)"
+        print(f"    shadowGas     : gasUsed: {fmt_q(gu_q)} | gasLimit: {gl_str}")
+    else:
+        print("    n/a")
+
+    br = report.get("builderReceipts") or {}
+    print("[BuilderReceipts] Real HTTP Builder Receipts")
+    if br and br.get("available"):
+        print(
+            f"    total         : receipts={br.get('totalReceipts', 0)} "
+            f"| accepted={br.get('accepted', 0)} ({fmt_pct(br.get('acceptRatePct'))}) "
+            f"rejected={br.get('rejected', 0)} error={br.get('error', 0)} "
+            f"| elapsedMs: {fmt_q(br.get('elapsedMs'), 'ms')}"
+        )
+        by_builder = br.get("byBuilder") or {}
+        for b_name in sorted(by_builder.keys()):
+            b_rec = by_builder[b_name]
+            print(
+                f"      builder={b_name:14s} total={b_rec.get('total', 0)} "
+                f"accepted={b_rec.get('accepted', 0)} ({fmt_pct(b_rec.get('acceptRatePct'))}) "
+                f"rejected={b_rec.get('rejected', 0)} error={b_rec.get('error', 0)} "
+                f"| elapsedMs: {fmt_q(b_rec.get('elapsedMs'), 'ms')}"
+            )
+    else:
+        print("    no_builder_receipts (dry-run or legacy)")
 
     if delta is not None:
         print("")

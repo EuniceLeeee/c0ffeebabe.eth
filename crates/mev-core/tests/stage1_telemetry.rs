@@ -1981,3 +1981,51 @@ fn stage0_gap_report_v2_and_wide_cap_2000_recall_schema_fidelity_and_roundtrip()
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn c13_causal_stage_telemetry_packed_cycles_and_winner_kind_roundtrip() {
+    use mev_contracts::CausalStageTelemetry;
+
+    // 1. Default (no winner) carries packed_cycles = 0 and omits winnerKind on wire.
+    let none = CausalStageTelemetry::default();
+    assert_eq!(none.packed_cycles, 0);
+    assert_eq!(none.winner_kind, None);
+    let none_json = serde_json::to_string(&none).expect("serialize default causal");
+    assert!(!none_json.contains("winnerKind"));
+
+    // 2. Legacy JSON without `packedCycles` / `winnerKind` deserializes backward-compatibly.
+    let legacy: CausalStageTelemetry =
+        serde_json::from_str(r#"{"enumMaxHopDone":3,"r3aMaxHopDone":3,"r3aEntered":true}"#)
+            .expect("deserialize legacy causal");
+    assert_eq!(legacy.packed_cycles, 0);
+    assert_eq!(legacy.winner_kind, None);
+    assert_eq!(legacy.enum_max_hop_done, 3);
+    assert_eq!(legacy.r3a_max_hop_done, 3);
+    assert!(legacy.r3a_entered);
+
+    // 3. Single-cycle winner roundtrips with `packedCycles: 1, winnerKind: "single"`.
+    let single = CausalStageTelemetry {
+        packed_cycles: 1,
+        winner_kind: Some("single".to_string()),
+        ..CausalStageTelemetry::default()
+    };
+    let single_json = serde_json::to_string(&single).expect("serialize single causal");
+    assert!(single_json.contains(r#""packedCycles":1"#));
+    assert!(single_json.contains(r#""winnerKind":"single""#));
+    let single_back: CausalStageTelemetry =
+        serde_json::from_str(&single_json).expect("roundtrip single causal");
+    assert_eq!(single_back, single);
+
+    // 4. `0x16` multi-cycle packed winner roundtrips with `packedCycles: 3, winnerKind: "packed_0x16"`.
+    let packed = CausalStageTelemetry {
+        packed_cycles: 3,
+        winner_kind: Some("packed_0x16".to_string()),
+        ..CausalStageTelemetry::default()
+    };
+    let packed_json = serde_json::to_string(&packed).expect("serialize packed causal");
+    assert!(packed_json.contains(r#""packedCycles":3"#));
+    assert!(packed_json.contains(r#""winnerKind":"packed_0x16""#));
+    let packed_back: CausalStageTelemetry =
+        serde_json::from_str(&packed_json).expect("roundtrip packed causal");
+    assert_eq!(packed_back, packed);
+}

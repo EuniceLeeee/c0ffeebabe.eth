@@ -52,13 +52,13 @@ use crate::state_stream_journal::disk_writer::{
 };
 
 pub use artifacts::{
-    assert_not_harness_owned, write_effective_mid_progress, BackrunSourceSlice,
-    CausalTelemetrySummaryArtifact, DirectionLegDiagnostics, EffectiveMidProgress,
-    EntrySourceSlice, GapActiveFilters, GapReportV2, GapRpcCallCounts, GapSummary,
-    GapVerdictSlice, OrderflowChannelFunnelRow, OrderflowFunnelSummary,
+    assert_not_harness_owned, serialize_shadow_record_with_extras, write_effective_mid_progress,
+    BackrunSourceSlice, CausalTelemetrySummaryArtifact, DirectionLegDiagnostics,
+    EffectiveMidProgress, EntrySourceSlice, GapActiveFilters, GapReportV2, GapRpcCallCounts,
+    GapSummary, GapVerdictSlice, OrderflowChannelFunnelRow, OrderflowFunnelSummary,
     OrderflowLandingDistribution, PipelineStageSlice, RouteLockOwner, RouteTelemetryRecord,
-    RoutesJsonlWriter, ShadowJsonlWriter, StateStreamShadowRecord, StrategyKindSlice,
-    WideCap2000RecallReport, WideCapMatchedFrame, WideCapNonAdaptedEntry,
+    RoutesJsonlWriter, ShadowJsonlWriter, StateStreamShadowExtras, StateStreamShadowRecord,
+    StrategyKindSlice, WideCap2000RecallReport, WideCapMatchedFrame, WideCapNonAdaptedEntry,
     WideCapRecallOpportunity, WideCapRecallTotals, CAUSAL_TELEMETRY_SUMMARY_FILENAME,
     CAUSAL_TELEMETRY_SUMMARY_SCHEMA, DEFAULT_LIVE_CAP_MAX_CANDIDATES, DEFAULT_LIVE_SEAT_CAP,
     DEFAULT_WIDE_CAP_MAX_CANDIDATES, DEFAULT_WIDE_CAP_MODE, GAP_REPORT_V2_SCHEMA,
@@ -379,8 +379,30 @@ fn canonical_frame_key(stream_name: &str, connection_epoch: u64, seq: u64) -> Fr
 struct LifecycleOwnershipState {
     pending_profitable: HashMap<FrameKey, PendingProfitableFrame>,
     pending_causal: HashMap<FrameKey, CausalStageTelemetry>,
+    pending_shadow_extras: HashMap<FrameKey, StateStreamShadowExtras>,
     emitted_terminal: HashSet<FrameKey>,
     dispositions: Vec<WaveDisposition>,
+}
+
+fn merge_shadow_extras_with_causal(
+    explicit: Option<StateStreamShadowExtras>,
+    causal: Option<&CausalStageTelemetry>,
+) -> StateStreamShadowExtras {
+    let mut extras = explicit.unwrap_or_default();
+    if let Some(c) = causal {
+        if extras.packed_cycles.is_none() && c.packed_cycles > 0 {
+            extras.packed_cycles = Some(c.packed_cycles);
+        }
+        if extras.winner_kind.is_none() {
+            extras.winner_kind = c
+                .winner_kind
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+    }
+    extras
 }
 
 #[derive(Default)]
@@ -1687,6 +1709,20 @@ impl UnifiedTelemetrySink {
         pending: PendingProfitableFrame,
         causal: Option<&CausalStageTelemetry>,
     ) -> Result<(), String> {
+        self.stage_profitable_frame_for_disposition_with_causal_and_shadow_extras(
+            pending, causal, None,
+        )
+    }
+
+    /// Additive `C13-2` variant of [`Self::stage_profitable_frame_for_disposition_with_causal`]
+    /// attaching optional flattened [`StateStreamShadowExtras`] (`packedCycles`, `winnerKind`,
+    /// `gasLimit`) persisted onto `state-stream-shadow.jsonl` upon disposition finalization.
+    pub fn stage_profitable_frame_for_disposition_with_causal_and_shadow_extras(
+        &self,
+        pending: PendingProfitableFrame,
+        causal: Option<&CausalStageTelemetry>,
+        shadow_extras: Option<&StateStreamShadowExtras>,
+    ) -> Result<(), String> {
         if pending.log_record.outcome != StateStreamEvalOutcome::ProfitableOpportunity {
             return Err(format!(
                 "stage_profitable_frame_for_disposition requires ProfitableOpportunity outcome, got '{}'",
@@ -1714,7 +1750,12 @@ impl UnifiedTelemetrySink {
             {
                 e.insert(pending.clone());
                 if let Some(c) = causal {
-                    guard.pending_causal.insert(key, c.clone());
+                    guard.pending_causal.insert(key.clone(), c.clone());
+                }
+                if let Some(ex) = shadow_extras {
+                    if !ex.is_empty() {
+                        guard.pending_shadow_extras.insert(key, ex.clone());
+                    }
                 }
                 true
             } else {
@@ -1870,7 +1911,12 @@ impl UnifiedTelemetrySink {
 
         // 4. Append shadow record when present
         if let Some(ref shadow) = rec.shadow_record {
-            self.write_shadow_record(shadow)?;
+            let extras = merge_shadow_extras_with_causal(None, causal);
+            if extras.is_empty() {
+                self.write_shadow_record(shadow)?;
+            } else {
+                self.append_state_stream_shadow_with_extras(shadow, &extras)?;
+            }
         }
 
         Ok(())
@@ -1926,6 +1972,23 @@ impl UnifiedTelemetrySink {
             .unwrap_or_else(|e| e.into_inner());
         if let Some(ref mut writer) = *guard {
             writer.append_state_stream_shadow(rec)?;
+        }
+        Ok(())
+    }
+
+    /// Writes a shadow submission line with flattened [`StateStreamShadowExtras`] (`packedCycles`,
+    /// `winnerKind`, `gasLimit`) into `state-stream-shadow.jsonl` (`C13-2`).
+    pub fn append_state_stream_shadow_with_extras(
+        &self,
+        rec: &StateStreamShadowRecord,
+        extras: &StateStreamShadowExtras,
+    ) -> Result<(), String> {
+        let mut guard = self
+            .shadow_writer
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(ref mut writer) = *guard {
+            writer.append_state_stream_shadow_with_extras(rec, extras)?;
         }
         Ok(())
     }
@@ -2475,7 +2538,7 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
             disposition.connection_epoch,
             disposition.seq,
         );
-        let (claimed, staged, staged_causal) = {
+        let (claimed, staged, staged_causal, staged_shadow_extras) = {
             let mut guard = self
                 .lifecycle_ownership
                 .lock()
@@ -2492,7 +2555,12 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
             } else {
                 None
             };
-            (first_owner, staged, staged_causal)
+            let staged_shadow_extras = if first_owner {
+                guard.pending_shadow_extras.remove(&key)
+            } else {
+                None
+            };
+            (first_owner, staged, staged_causal, staged_shadow_extras)
         };
         if !claimed {
             return Ok(());
@@ -2678,7 +2746,13 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
                 })?;
 
                 if let Some(ref shadow) = pending.shadow_record {
-                    self.write_shadow_record(shadow)?;
+                    let extras =
+                        merge_shadow_extras_with_causal(staged_shadow_extras, staged_causal.as_ref());
+                    if extras.is_empty() {
+                        self.write_shadow_record(shadow)?;
+                    } else {
+                        self.append_state_stream_shadow_with_extras(shadow, &extras)?;
+                    }
                 }
             } else {
                 // Honest rejected / unknown disposition: never write `frame_submitted_mark` or S9!
@@ -4839,5 +4913,360 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir_new);
         let _ = fs::remove_dir_all(&dir_legacy);
+    }
+
+    #[test]
+    fn c13_live_log_and_shadow_emit_packed_cycles_and_winner_kind() {
+        use std::process::Command;
+
+        let base_ms: u64 = 1_798_970_000_000;
+        let mk_log = |seq: u64| StateStreamLogRecord {
+            stream_name: "titan-eu".to_string(),
+            connection_epoch: 1,
+            target_block: 26_970_001,
+            seq,
+            outcome: StateStreamEvalOutcome::ProfitableOpportunity,
+            venues: 4,
+            slots: 18,
+            probed: 12,
+            cycles: 24,
+            r2_cap: 0,
+            r2_ms: 2.0,
+            enum_ms: 4.0,
+            r3a_ms: 6.5,
+            r3a_build_ms: 0.3,
+            r3a_rust_ms: 6.2,
+            total_ms: 13.0,
+            closure_fallback: false,
+            received_at_ms: base_ms + seq * 100,
+            queued_at_ms: base_ms + seq * 100,
+            eval_started_at_ms: base_ms + seq * 100 + 1,
+            first_wave_ready_at_ms: Some(base_ms + seq * 100 + 14),
+            r2_cache_hit: Some(4),
+            r2_wit_hit: Some(4),
+            r2_dirty: Some(8),
+            r2_loc_hit: None,
+            r2_loc_ms: None,
+            r3a_trials: Some(8),
+            best_gross_wei: Some("12000000000000000".to_string()),
+            gas_used: Some(412_345),
+            reason: None,
+        };
+
+        let mk_shadow = |seq: u64, gas_used: &str, net_profit_wei: &str, edges: Vec<&str>| {
+            StateStreamShadowRecord {
+                ts: format_utc_iso8601_ms((base_ms + seq * 100 + 14) as i64),
+                stream_name: "titan-eu".to_string(),
+                snapshot_seq: seq,
+                disposition: "submitted".to_string(),
+                accepted: true,
+                channel: "builderbundle".to_string(),
+                bundle_mode: "state-stream-atomic".to_string(),
+                mode: "live".to_string(),
+                submission_id: format!("sub-{seq}"),
+                arb_tx_hash: format!("0x{:064x}", seq),
+                revision: seq,
+                signal_id: format!("0x{:064x}", seq + 100),
+                target_block: 26_970_001,
+                replacement_uuid: "state-stream:titan-eu:26970001".to_string(),
+                wire_replacement_uuid: format!("wire-{seq}"),
+                wave: 1,
+                bundle_order: vec![format!("0x{:064x}", seq)],
+                tx_count: 1,
+                reverting_tx_hashes: Vec::new(),
+                builders: vec!["titan-eu".to_string()],
+                profit_token: "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2".to_string(),
+                bribe_mode: "coinbasetransfer".to_string(),
+                amount_in_weth: "500000000000000000".to_string(),
+                gross_profit_raw: "12000000000000000".to_string(),
+                gross_profit_weth: "12000000000000000".to_string(),
+                base_gas_cost_wei: "1000000000000000".to_string(),
+                coinbase_bid_wei: "6000000000000000".to_string(),
+                net_profit_wei: net_profit_wei.to_string(),
+                gas_used: gas_used.to_string(),
+                hops: edges.len() as u32,
+                edge_ids: edges.into_iter().map(str::to_string).collect(),
+                eval_ms: 13.0,
+            }
+        };
+
+        // 1. Live log formatting: packedCycles & winnerKind ("none" when None, exact values when Some)
+        let log_rec = mk_log(1);
+        let plain = log_rec.format_line().expect("format plain");
+        assert!(!plain.contains("packedCycles="));
+        assert!(!plain.contains("winnerKind="));
+        assert_eq!(
+            log_rec.format_line_with_causal(None).expect("causal None"),
+            plain
+        );
+
+        let default_causal_line = log_rec
+            .format_line_with_causal(Some(&CausalStageTelemetry::default()))
+            .expect("default causal");
+        assert!(default_causal_line.contains("packedCycles=0 winnerKind=none"));
+        let kv_def = parse_state_stream_log_kv(&default_causal_line);
+        assert_eq!(kv_def.get("packedCycles").map(String::as_str), Some("0"));
+        assert_eq!(kv_def.get("winnerKind").map(String::as_str), Some("none"));
+
+        let packed_causal = CausalStageTelemetry {
+            first_wave_hop: 3,
+            first_e2e_us: 14_000,
+            enum_max_hop_done: 3,
+            r3a_max_hop_done: 3,
+            r3a_entered: true,
+            packed_cycles: 2,
+            winner_kind: Some("packed_0x16".to_string()),
+            ..CausalStageTelemetry::default()
+        };
+        let packed_line = log_rec
+            .format_line_with_causal(Some(&packed_causal))
+            .expect("packed causal");
+        assert!(packed_line.contains("packedCycles=2 winnerKind=packed_0x16"));
+        assert!(packed_line.contains("preemptedAfterEmit=0 enumMaxHop=3 r3aMaxHop=3 r3aEntered=1"));
+        let kv_packed = parse_state_stream_log_kv(&packed_line);
+        assert_eq!(kv_packed.get("packedCycles").map(String::as_str), Some("2"));
+        assert_eq!(
+            kv_packed.get("winnerKind").map(String::as_str),
+            Some("packed_0x16")
+        );
+
+        // 2. Shadow JSONL flat serialization + clean round-tripping
+        let shadow_packed = mk_shadow(2, "412345", "5000000000000000", vec!["e1", "e2", "e3", "e4"]);
+        let extras_packed = StateStreamShadowExtras {
+            packed_cycles: Some(2),
+            winner_kind: Some("packed_0x16".to_string()),
+            gas_limit: Some("650000".to_string()),
+        };
+        let flat_json = serialize_shadow_record_with_extras(&shadow_packed, &extras_packed)
+            .expect("serialize flat shadow with extras");
+        assert!(flat_json.contains("\"packedCycles\":2"));
+        assert!(flat_json.contains("\"winnerKind\":\"packed_0x16\""));
+        assert!(flat_json.contains("\"gasUsed\":\"412345\""));
+        assert!(flat_json.contains("\"gasLimit\":\"650000\""));
+
+        let val: serde_json::Value = serde_json::from_str(&flat_json).expect("parse flat json");
+        assert_eq!(val["packedCycles"], 2);
+        assert_eq!(val["winnerKind"], "packed_0x16");
+        assert_eq!(val["gasUsed"], "412345");
+        assert_eq!(val["gasLimit"], "650000");
+
+        let rt_base: StateStreamShadowRecord =
+            serde_json::from_str(&flat_json).expect("round-trip StateStreamShadowRecord");
+        assert_eq!(rt_base, shadow_packed);
+        let rt_extras: StateStreamShadowExtras =
+            serde_json::from_str(&flat_json).expect("round-trip StateStreamShadowExtras");
+        assert_eq!(rt_extras, extras_packed);
+
+        // Empty extras omit all optional keys cleanly
+        let plain_shadow_json =
+            serialize_shadow_record_with_extras(&shadow_packed, &StateStreamShadowExtras::default())
+                .expect("serialize empty extras");
+        assert_eq!(
+            plain_shadow_json,
+            serde_json::to_string(&shadow_packed).expect("base json")
+        );
+        assert!(!plain_shadow_json.contains("packedCycles"));
+        assert!(!plain_shadow_json.contains("winnerKind"));
+        assert!(!plain_shadow_json.contains("gasLimit"));
+
+        // 3. End-to-end UnifiedTelemetrySink + `scripts/live-smoke-score.sh` `[Packing0x16]` + `[BuilderReceipts]`
+        let dir = std::env::temp_dir().join(format!(
+            "mev_c13_obs_0x16_e2e_{}_{}",
+            std::process::id(),
+            SystemClock.now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let contract = RunDirContract::from_run_dir(&dir);
+        let mut cfg = UnifiedTelemetryConfig::minimal(contract, Arc::new(SystemClock));
+        cfg.enable_shadow_jsonl = true;
+        let sink = UnifiedTelemetrySink::open_with_config(cfg).expect("open telemetry sink");
+
+        // Wave 1: single-cycle via staged disposition + shadow extras
+        let shadow_single = mk_shadow(1, "210000", "3000000000000000", vec!["e1", "e2"]);
+        let single_causal = CausalStageTelemetry {
+            first_wave_hop: 2,
+            first_e2e_us: 12_000,
+            enum_max_hop_done: 3,
+            r3a_max_hop_done: 3,
+            r3a_entered: true,
+            packed_cycles: 1,
+            winner_kind: Some("single".to_string()),
+            ..CausalStageTelemetry::default()
+        };
+        let single_extras = StateStreamShadowExtras {
+            packed_cycles: Some(1),
+            winner_kind: Some("single".to_string()),
+            gas_limit: Some("300000".to_string()),
+        };
+        sink.stage_profitable_frame_for_disposition_with_causal_and_shadow_extras(
+            PendingProfitableFrame {
+                trace_id: 1,
+                stream_name: "titan-eu".to_string(),
+                connection_epoch: 1,
+                seq: 1,
+                target_block: 26_970_001,
+                parent_block: 26_970_000,
+                parent_block_hash: format!("0x{}", "11".repeat(32)),
+                is_hot_frame: true,
+                used_frozen_closure: true,
+                log_record: mk_log(1),
+                recording_facts: RecordedEvaluationFacts {
+                    r2_quotes: Vec::new(),
+                    enum_table: None,
+                    enum_candidates: Vec::new(),
+                    cycle_executions: Vec::new(),
+                    compilation: None,
+                    self_heal: None,
+                },
+                callback_emit_to_ts_enter_ms: Some(0),
+                shadow_record: Some(shadow_single),
+            },
+            Some(&single_causal),
+            Some(&single_extras),
+        )
+        .expect("stage single wave");
+        sink.record_wave_disposition(&WaveDisposition {
+            kind: WaveDispositionKind::Submitted,
+            channel: mev_contracts::WaveChannelKind::BuilderBundle,
+            stream_name: "titan-eu".to_string(),
+            connection_epoch: 1,
+            seq: 1,
+            target_block: 26_970_001,
+            logical_replacement_uuid: "state-stream:titan-eu:26970001".to_string(),
+            cancel_gen: 0,
+            wave_index: 1,
+            revision: 1,
+            submission_id: Some("sub-1".to_string()),
+            signed_tx_hash: None,
+            first_wave_ready_at_ms: Some(base_ms + 114),
+            remote_order_unknown: false,
+            reason: None,
+        })
+        .expect("finalize single wave");
+
+        // Wave 2: 2-cycle packed 0x16 via staged disposition + shadow extras
+        sink.stage_profitable_frame_for_disposition_with_causal_and_shadow_extras(
+            PendingProfitableFrame {
+                trace_id: 2,
+                stream_name: "titan-eu".to_string(),
+                connection_epoch: 1,
+                seq: 2,
+                target_block: 26_970_001,
+                parent_block: 26_970_000,
+                parent_block_hash: format!("0x{}", "11".repeat(32)),
+                is_hot_frame: true,
+                used_frozen_closure: true,
+                log_record: mk_log(2),
+                recording_facts: RecordedEvaluationFacts {
+                    r2_quotes: Vec::new(),
+                    enum_table: None,
+                    enum_candidates: Vec::new(),
+                    cycle_executions: Vec::new(),
+                    compilation: None,
+                    self_heal: None,
+                },
+                callback_emit_to_ts_enter_ms: Some(0),
+                shadow_record: Some(shadow_packed),
+            },
+            Some(&packed_causal),
+            Some(&extras_packed),
+        )
+        .expect("stage packed 2-cycle wave");
+        sink.record_wave_disposition(&WaveDisposition {
+            kind: WaveDispositionKind::Submitted,
+            channel: mev_contracts::WaveChannelKind::BuilderBundle,
+            stream_name: "titan-eu".to_string(),
+            connection_epoch: 1,
+            seq: 2,
+            target_block: 26_970_001,
+            logical_replacement_uuid: "state-stream:titan-eu:26970001".to_string(),
+            cancel_gen: 0,
+            wave_index: 2,
+            revision: 2,
+            submission_id: Some("sub-2".to_string()),
+            signed_tx_hash: None,
+            first_wave_ready_at_ms: Some(base_ms + 214),
+            remote_order_unknown: false,
+            reason: None,
+        })
+        .expect("finalize packed 2-cycle wave");
+
+        // Wave 3: 3-cycle packed 0x16 appended directly via `append_state_stream_shadow_with_extras`
+        let shadow_3cyc = mk_shadow(3, "580000", "2000000000000000", vec!["e5", "e6", "e7", "e8", "e9", "e10"]);
+        let extras_3cyc = StateStreamShadowExtras {
+            packed_cycles: Some(3),
+            winner_kind: Some("packed_0x16".to_string()),
+            gas_limit: Some("800000".to_string()),
+        };
+        sink.append_state_stream_shadow_with_extras(&shadow_3cyc, &extras_3cyc)
+            .expect("append 3-cycle shadow directly");
+
+        // Emit builder receipt lines (accepted, rejected, HTTP 502 error)
+        sink.emit_live_log_line(
+            "[searcher/builder-receipt] target=26970001 stream=titan-eu channel=builderbundle builder=titan-eu httpStatus=200 accepted=true bundleHash=0xdeadbeef nonce=226 repSeq=1 elapsedMs=14 error=none",
+        )
+        .expect("emit accepted receipt");
+        sink.emit_live_log_line(
+            "[searcher/builder-receipt] target=26970001 stream=titan-eu channel=builderbundle builder=titan-eu httpStatus=200 accepted=false bundleHash=none nonce=226 repSeq=2 elapsedMs=19 error=bundle_sim_reverted",
+        )
+        .expect("emit rejected receipt");
+        sink.emit_live_log_line(
+            "[searcher/builder-receipt] target=26970001 stream=bombora channel=builderbundle builder=bombora httpStatus=502 accepted=false bundleHash=none nonce=226 repSeq=3 elapsedMs=45 error=http_502_bad_gateway",
+        )
+        .expect("emit error receipt");
+
+        let _ = sink.execute_ordered_shutdown(false).expect("shutdown sink");
+
+        let scorer_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/live-smoke-score.sh");
+        let json_out = dir.join("scorecard.json");
+        let out = Command::new("bash")
+            .arg(&scorer_path)
+            .arg(&dir)
+            .arg("--json-out")
+            .arg(&json_out)
+            .output()
+            .expect("run live-smoke-score.sh");
+        assert!(
+            out.status.success(),
+            "live-smoke-score.sh failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("[Packing0x16]"), "stdout missing [Packing0x16]: {stdout}");
+        assert!(
+            stdout.contains("[BuilderReceipts]"),
+            "stdout missing [BuilderReceipts]: {stdout}"
+        );
+        let sc: serde_json::Value =
+            serde_json::from_slice(&fs::read(&json_out).expect("read scorecard"))
+                .expect("parse scorecard");
+        let pk = &sc["packing0x16"];
+        assert_eq!(pk["available"], true);
+        assert_eq!(pk["totalProfitableWaves"], 3);
+        assert_eq!(pk["singleCycleWaves"], 1);
+        assert_eq!(pk["packed0x16Waves"], 2);
+        assert_eq!(pk["packedCyclesHistogram"]["1"], 1);
+        assert_eq!(pk["packedCyclesHistogram"]["2"], 1);
+        assert_eq!(pk["packedCyclesHistogram"]["3"], 1);
+        assert_eq!(pk["totalNetProfitWei"], "10000000000000000");
+        assert_eq!(pk["packedNetProfitWei"], "7000000000000000");
+        assert_eq!(pk["packedNetProfitSharePct"], 70.0);
+        assert_eq!(pk["shadowGasUsed"]["count"], 3);
+        assert_eq!(pk["shadowGasLimit"]["count"], 3);
+
+        let br = &sc["builderReceipts"];
+        assert_eq!(br["available"], true);
+        assert_eq!(br["totalReceipts"], 3);
+        assert_eq!(br["accepted"], 1);
+        assert_eq!(br["rejected"], 1);
+        assert_eq!(br["error"], 1);
+        assert_eq!(br["byBuilder"]["titan-eu"]["accepted"], 1);
+        assert_eq!(br["byBuilder"]["titan-eu"]["rejected"], 1);
+        assert_eq!(br["byBuilder"]["titan-eu"]["error"], 0);
+        assert_eq!(br["byBuilder"]["bombora"]["error"], 1);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

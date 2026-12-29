@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
-use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
+use alloy_primitives::{keccak256, Address, Bytes, B256, U256, U512};
 use indexmap::IndexMap;
 use mev_botvm::adapters::AdapterRegistry;
 use mev_botvm::claim_exit_planner::{
@@ -37,7 +37,7 @@ use mev_botvm::claim_exit_planner::{
     value_token_in_weth_from_block_snapshot, ClaimCompiledExitLeg,
 };
 use mev_botvm::execution_policy::{CompiledExecutionLeg, ExecutionLegSession};
-use mev_botvm::route_compiler::select_best_profit_tail_edge_u256;
+use mev_botvm::route_compiler::select_best_profit_tail_edge_net_u256;
 use mev_botvm::template_cache::{
     canonical_cycle_route_key, CachedCycleTemplate, CycleTemplateCache, SeatFlightClaim,
     SeatInFlightSlot, SeatSingleFlightGuard, SeatTemplateKey, SeatTemplateValue,
@@ -50,9 +50,10 @@ use mev_contracts::{
     HotPoolTier, OpportunitySource, OpportunityTask, OrderflowPayload,
     RecordedAmountExecutionStatus, RecordedAmountPhase, RecordedCycleAmountFact,
     RecordedCycleExecutionFact, RecordedCycleMode, RecordedEnumCandidateFact,
-    RecordedEvaluationFacts, RecordedR2QuoteFact, RuntimeClock, StreamFrameSnapshot,
-    StreamWeightConfig, SubmissionContext, WaveChannelKind, WaveDisposition, WaveDispositionKind,
-    DEFAULT_STREAM_WEIGHT, EXEC_LANE_DEEP_TAIL, EXEC_LANE_FAST_PATH,
+    RecordedEvaluationFacts, RecordedR2QuoteFact, RuntimeClock, SourceExecutionProfile,
+    SourceExecutionProfileTable, StreamFrameSnapshot, StreamWeightConfig, SubmissionContext,
+    WaveChannelKind, WaveDisposition, WaveDispositionKind, DEFAULT_STREAM_WEIGHT,
+    EXEC_LANE_DEEP_TAIL, EXEC_LANE_FAST_PATH,
 };
 use mev_graph_enum::closure::{default_pure_three_hop_floor, default_pure_two_hop_floor};
 use mev_graph_enum::econ_rules::{
@@ -130,7 +131,8 @@ use crate::sizing::{
 };
 use crate::telemetry::{
     format_utc_iso8601_ms, new_run_uuid, FrameCompletionRecord, PendingProfitableFrame,
-    StateStreamEvalOutcome, StateStreamLogRecord, StateStreamShadowRecord, UnifiedTelemetrySink,
+    StateStreamEvalOutcome, StateStreamLogRecord, StateStreamShadowExtras,
+    StateStreamShadowRecord, UnifiedTelemetrySink,
     WideCapMatchedFrame, WideCapNonAdaptedEntry, WideCapRecallOpportunity,
 };
 use crate::touch::refresh_index::{block_transfer_endpoints, RawEthLog, TouchIndex};
@@ -3003,6 +3005,14 @@ impl ClaimOpportunityProvider for ReadyClaimOpportunityProvider {
     }
 }
 
+/// Legacy default `UnifiedEvaluatorConfig::eval_budget_ms` sentinel (`280 ms`).
+pub const DEFAULT_UNIFIED_EVAL_BUDGET_MS: u64 = 280;
+/// Legacy default `UnifiedEvaluatorConfig::enum_budget_ms` sentinel (`150 ms`).
+pub const DEFAULT_UNIFIED_ENUM_BUDGET_MS: u64 = 150;
+/// Modest reference profit (`0.005 WETH` = `5e15 wei`) converted into flash-token units when
+/// ranking non-WETH profit-tail legs by exact net-output-minus-gas (`C13-2`).
+const REF_PROFIT_TAIL_WETH_WEI: u128 = 5_000_000_000_000_000;
+
 /// Configuration for [`UnifiedOpportunityEvaluator`].
 #[derive(Debug, Clone)]
 pub struct UnifiedEvaluatorConfig {
@@ -3020,6 +3030,9 @@ pub struct UnifiedEvaluatorConfig {
     pub block_scan_enum_budget_ms: Option<u64>,
     pub run_block_scan_sizing: bool,
     pub eval_budget_ms: u64,
+    /// Table-driven per-source execution profiles (`max_hops` + per-stage latency budgets +
+    /// queue deadline) applied uniformly across all 7 [`OpportunitySource`] variants (`C13-2`).
+    pub source_profiles: SourceExecutionProfileTable,
     pub max_r2_probe_edges: usize,
     pub bribe_bps: u64,
     pub min_net_profit_wei: U256,
@@ -3068,10 +3081,11 @@ impl Default for UnifiedEvaluatorConfig {
             scan_cap: DEFAULT_UNIFIED_SCAN_CAP,
             max_seats: DEFAULT_UNIFIED_MAX_SEATS,
             enum_threads: u32::try_from(hot_pool_threads()).unwrap_or(4).max(1),
-            enum_budget_ms: 150,
+            enum_budget_ms: DEFAULT_UNIFIED_ENUM_BUDGET_MS,
             block_scan_enum_budget_ms: None,
             run_block_scan_sizing: true,
-            eval_budget_ms: 280,
+            eval_budget_ms: DEFAULT_UNIFIED_EVAL_BUDGET_MS,
+            source_profiles: SourceExecutionProfileTable::default(),
             max_r2_probe_edges: DEFAULT_MAX_R2_PROBE_EDGES,
             bribe_bps: 9_900,
             min_net_profit_wei: U256::from(1_000_000_000_000u64),
@@ -4069,6 +4083,70 @@ pub trait ColdProbeCompiler: Send + Sync {
     );
 }
 
+/// Monotonically guarded incumbent route entry per `(block_hash, stream_name)` (`C10 P1-1`, `C13-2`).
+#[derive(Debug, Clone)]
+struct IncumbentRouteEntry {
+    block_number: u64,
+    seq: u64,
+    edge_ids: Vec<String>,
+}
+
+/// Populates `C13-1`/`C13-2` `0x16` multi-cycle packing telemetry fields on
+/// [`CausalStageTelemetry`] for a winning [`SettledWaveResult`].
+#[inline]
+fn populate_winner_packing_causal(c: &mut CausalStageTelemetry, winner: &SettledWaveResult) {
+    let packed_cycles = match winner.kind {
+        WaveSettlementWinnerKind::PackedMultiCycle0x16 => {
+            u16::try_from(winner.packed_cycle_count.max(2)).unwrap_or(u16::MAX)
+        }
+        WaveSettlementWinnerKind::SingleCycle => 1u16,
+    };
+    c.packed_cycles = packed_cycles;
+    c.winner_kind = if packed_cycles >= 2 {
+        Some("packed_0x16".to_string())
+    } else if packed_cycles == 1 {
+        Some("single".to_string())
+    } else {
+        None
+    };
+}
+
+fn winner_actual_evm_gas_used(winner: &SettledWaveResult) -> u64 {
+    winner
+        .final_sweep_verification
+        .as_ref()
+        .map(|v| v.gas_used)
+        .filter(|&g| g > 0)
+        .or_else(|| {
+            winner
+                .packed_verification
+                .as_ref()
+                .map(|v| v.gas_used)
+                .filter(|&g| g > 0)
+        })
+        .or_else(|| winner.packed_safe_raw_swap_gas.filter(|&g| g > 0))
+        .unwrap_or(winner.wave_candidate.gas_limit)
+}
+
+fn winner_shadow_extras(winner: &SettledWaveResult) -> StateStreamShadowExtras {
+    let packed_cycles = match winner.kind {
+        WaveSettlementWinnerKind::PackedMultiCycle0x16 => {
+            u16::try_from(winner.packed_cycle_count.max(2)).unwrap_or(u16::MAX)
+        }
+        WaveSettlementWinnerKind::SingleCycle => 1u16,
+    };
+    let winner_kind = if packed_cycles >= 2 {
+        Some("packed_0x16".to_string())
+    } else {
+        Some("single".to_string())
+    };
+    StateStreamShadowExtras {
+        packed_cycles: Some(packed_cycles),
+        winner_kind,
+        gas_limit: Some(winner.wave_candidate.gas_limit.to_string()),
+    }
+}
+
 /// Single canonical production [`OpportunityEvaluator`] wired identically for ALL 7 modes
 /// (`BlockScan`, `StateStream`, `PublicMempool`, `MevBlocker`, `Servo`, `MevShare`, `Claim`).
 pub struct UnifiedOpportunityEvaluator {
@@ -4079,7 +4157,7 @@ pub struct UnifiedOpportunityEvaluator {
     leg_session: Option<Arc<ReadySelectorExecutionLegSession>>,
     selector_catalog: Option<Arc<SelectorNativeCatalog>>,
     adapter_registry: Arc<AdapterRegistry>,
-    address_index: Option<Arc<StateStreamAddressIndex>>,
+    address_index: Option<Arc<RwLock<Arc<StateStreamAddressIndex>>>>,
     touch_index: Option<Arc<TouchIndex>>,
     victim_tx_simulator: Arc<dyn VictimTxR1Simulator>,
     telemetry_sink: Option<Arc<UnifiedTelemetrySink>>,
@@ -4103,9 +4181,10 @@ pub struct UnifiedOpportunityEvaluator {
     /// Held ACROSS check -> `compiler.replace_token_valuation_ratios(&ratios)` -> key update so
     /// concurrent older-block/generation tasks can NEVER regress newer valuation ratios in `compiler`.
     last_synced_marks_key: Mutex<Option<(u64, B256, u64)>>,
-    /// Bounded per-`(block_hash, stream_name)` winning incumbent route edge IDs (`C10 P1-1`).
+    /// Bounded per-`(block_hash, stream_name)` winning incumbent route edge IDs (`C10 P1-1`)
+    /// guarded monotonically by `(block_number, seq)` (`C13-2`).
     /// Pruned whenever `block_hash` changes so memory stays strictly bounded per block.
-    incumbent_routes: RwLock<HashMap<(B256, String), Vec<String>>>,
+    incumbent_routes: RwLock<HashMap<(B256, String), IncumbentRouteEntry>>,
     metrics: Arc<UnifiedEvaluatorMetrics>,
     next_trace_id: AtomicU64,
     next_revision: AtomicU64,
@@ -4185,8 +4264,26 @@ impl UnifiedOpportunityEvaluator {
     }
 
     pub fn with_address_index(mut self, index: Arc<StateStreamAddressIndex>) -> Self {
+        self.address_index = Some(Arc::new(RwLock::new(index)));
+        self
+    }
+
+    /// Attaches a live shared `StateStreamAddressIndex` handle updated atomically by
+    /// `ProductionBlockPricer::maybe_refresh_dynamic_readset_touch_index` (`C13-2` P0-3),
+    /// ensuring newly discovered L0 dynamic read-set contracts take effect immediately in R2.
+    pub fn with_shared_address_index(
+        mut self,
+        index: Arc<RwLock<Arc<StateStreamAddressIndex>>>,
+    ) -> Self {
         self.address_index = Some(index);
         self
+    }
+
+    #[inline]
+    pub fn current_address_index(&self) -> Option<Arc<StateStreamAddressIndex>> {
+        self.address_index
+            .as_ref()
+            .map(|lock| Arc::clone(&*lock.read().unwrap_or_else(|p| p.into_inner())))
     }
 
     pub fn with_touch_index(mut self, touch_index: Arc<TouchIndex>) -> Self {
@@ -4311,6 +4408,47 @@ impl UnifiedOpportunityEvaluator {
         &self.config
     }
 
+    /// Resolves the effective per-source execution profile (`max_hops`, per-stage budgets, and
+    /// queue deadline) strictly from `self.config.source_profiles` (`C13-2`), preserving backward
+    /// compatibility for legacy callers/tests that customize `max_hops`, `eval_budget_ms`,
+    /// `enum_budget_ms`, or `block_scan_enum_budget_ms` directly without touching
+    /// `source_profiles`.
+    pub fn effective_profile(&self, source: OpportunitySource) -> SourceExecutionProfile {
+        let mut profile = self.config.source_profiles.profile_for(source);
+        let profiles_is_default =
+            self.config.source_profiles == SourceExecutionProfileTable::default();
+
+        if source == OpportunitySource::BlockScan {
+            if let Some(bs_enum) = self.config.block_scan_enum_budget_ms {
+                profile.enum_budget_ms = bs_enum.max(1);
+            }
+            if profiles_is_default && self.config.max_hops != DEFAULT_UNIFIED_MAX_HOPS {
+                profile.max_hops = self.config.max_hops.clamp(2, 6);
+            }
+            return profile;
+        }
+
+        if profiles_is_default {
+            if self.config.max_hops != DEFAULT_UNIFIED_MAX_HOPS {
+                profile.max_hops = self.config.max_hops.clamp(2, 6);
+            }
+            if self.config.eval_budget_ms != DEFAULT_UNIFIED_EVAL_BUDGET_MS {
+                let orig_eval = profile.eval_budget_ms;
+                profile.eval_budget_ms = self.config.eval_budget_ms.max(1);
+                if profile.eval_budget_ms > orig_eval {
+                    if profile.r2_budget_ms > 0 {
+                        profile.r2_budget_ms = profile.r2_budget_ms.max(profile.eval_budget_ms);
+                    }
+                    profile.r3a_budget_ms = profile.r3a_budget_ms.max(profile.eval_budget_ms);
+                }
+            }
+            if self.config.enum_budget_ms != DEFAULT_UNIFIED_ENUM_BUDGET_MS {
+                profile.enum_budget_ms = self.config.enum_budget_ms.max(1);
+            }
+        }
+        profile
+    }
+
     pub fn metrics(&self) -> &Arc<UnifiedEvaluatorMetrics> {
         &self.metrics
     }
@@ -4410,27 +4548,56 @@ impl UnifiedOpportunityEvaluator {
         }
     }
 
-    /// Records the winning route edge IDs for `(block_hash, stream_name)` (`C10 P1-1`) so
-    /// subsequent frames on the same block & stream preserve the Seat #1 incumbent.
-    /// Automatically prunes stale `block_hash` entries to keep memory strictly bounded.
+    /// Records the winning route edge IDs for `(block_hash, stream_name)` (`C10 P1-1`, `C13-2`)
+    /// so subsequent frames on the same block & stream preserve the Seat #1 incumbent.
+    ///
+    /// Enforces a strict monotonic `(block_number, seq)` guard rejecting stale overwrites where
+    /// `block_number < prev_block || (block_number == prev_block && seq < prev_seq)` while
+    /// permitting same-`(block_number, seq)` monotonic wave upgrades and pruning stale
+    /// `block_hash` entries to keep memory strictly bounded.
     fn record_incumbent_route(
         &self,
+        block_number: u64,
         block_hash: B256,
         stream_name: &str,
+        seq: u64,
         edge_ids: Vec<String>,
-    ) {
+    ) -> bool {
         if edge_ids.is_empty() {
-            return;
+            return false;
         }
         let mut guard = self
             .incumbent_routes
             .write()
             .unwrap_or_else(|p| p.into_inner());
+        let max_recorded_block = guard
+            .values()
+            .map(|entry| entry.block_number)
+            .max()
+            .unwrap_or(0);
+        if block_number < max_recorded_block {
+            return false;
+        }
+        if let Some((_, existing)) = guard.iter().find(|((_, s), _)| s == stream_name) {
+            if block_number < existing.block_number
+                || (block_number == existing.block_number && seq < existing.seq)
+            {
+                return false;
+            }
+        }
         guard.retain(|(bh, _), _| *bh == block_hash);
         if guard.len() >= 64 {
             guard.clear();
         }
-        guard.insert((block_hash, stream_name.to_string()), edge_ids);
+        guard.insert(
+            (block_hash, stream_name.to_string()),
+            IncumbentRouteEntry {
+                block_number,
+                seq,
+                edge_ids,
+            },
+        );
+        true
     }
 
     /// Reads the recorded winning incumbent route edge IDs for `(block_hash, stream_name)` (`C10 P1-1`).
@@ -4439,7 +4606,7 @@ impl UnifiedOpportunityEvaluator {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .get(&(block_hash, stream_name.to_string()))
-            .cloned()
+            .map(|entry| entry.edge_ids.clone())
     }
 
     /// Strict `C10 P0-2` filter: returns `true` ONLY for pure static public base-graph edges that
@@ -4899,12 +5066,12 @@ impl UnifiedOpportunityEvaluator {
         deadline_ms: u64,
         cancel_flag: &Arc<std::sync::atomic::AtomicBool>,
     ) -> Result<FrameR2QuoteBundle, String> {
-        let Some(ref addr_idx) = self.address_index else {
+        let Some(addr_idx) = self.current_address_index() else {
             return Ok(FrameR2QuoteBundle::default());
         };
         let expanded = ctx.r2_overlay.expand_frame_edges(
             bundle,
-            addr_idx,
+            addr_idx.as_ref(),
             frame,
             table.base_quotes(),
             self.config.max_r2_probe_edges,
@@ -4956,6 +5123,8 @@ impl UnifiedOpportunityEvaluator {
             .trim()
             .parse::<B256>()
             .unwrap_or(B256::ZERO);
+        let is_det_parity = ctx.entry_mode != EntryMode::Live
+            && self.config.replay_discipline == ReplayDiscipline::DeterministicParity;
         let remaining_ms = deadline_ms
             .saturating_sub(ctx.clock.now_unix_ms())
             .max(1);
@@ -4978,7 +5147,7 @@ impl UnifiedOpportunityEvaluator {
             required_code_bundle_ids: &self.config.required_code_bundle_ids,
             default_recorder_code_bundle_id: self.config.default_recorder_code_bundle_id.clone(),
             harness_addresses: &self.config.forbidden_r2_harness_addresses,
-            deadline_ms_from_now: Some(remaining_ms),
+            deadline_ms_from_now: (!is_det_parity).then_some(remaining_ms),
             is_replay: ctx.entry_mode != EntryMode::Live,
         };
         let (r2_priority_tier, r2_stream_weight) = Self::resolve_stage_compute_context(
@@ -5109,6 +5278,8 @@ impl UnifiedOpportunityEvaluator {
         let r1_hint = mev_revm::FlatExecHint::r1()
             .with_tier(r1_priority_tier)
             .with_stream_weight(r1_stream_weight);
+        let is_det_parity_victim = ctx.entry_mode != EntryMode::Live
+            && self.config.replay_discipline == ReplayDiscipline::DeterministicParity;
         let r1 = match mev_revm::with_flat_exec_hint(r1_hint, || {
             self.victim_tx_simulator.simulate_victim_r1(&VictimTxR1Request {
                 source: task.source,
@@ -5120,7 +5291,7 @@ impl UnifiedOpportunityEvaluator {
                 base_overrides: &self.config.base_r3a_overrides,
                 hot_pool_tier: effective_tier,
                 permit_already_held: true,
-                deadline_ms_from_now: Some(remaining_ms),
+                deadline_ms_from_now: (!is_det_parity_victim).then_some(remaining_ms),
                 cancel_flag: &task.cancel_token,
             })
         }) {
@@ -5199,14 +5370,15 @@ impl UnifiedOpportunityEvaluator {
                 add_if_known(eid);
             }
         }
-        if let Some(ref addr_idx) = self.address_index {
+        let cur_addr_idx = self.current_address_index();
+        if let Some(ref addr_idx) = cur_addr_idx {
             for &addr in &touched_addr_vec {
                 for eid in addr_idx.edges_for_state_diff_address(addr) {
                     add_if_known(eid);
                 }
             }
         }
-        if self.touch_index.is_none() && self.address_index.is_none() {
+        if self.touch_index.is_none() && cur_addr_idx.is_none() {
             // Topology fallback when neither TouchIndex nor StateStreamAddressIndex is attached.
             for rec in &bundle.snapshot.static_topology.edges {
                 if !rec.is_standby
@@ -5361,7 +5533,7 @@ impl UnifiedOpportunityEvaluator {
                         .default_recorder_code_bundle_id
                         .clone(),
                     harness_addresses: &self.config.forbidden_r2_harness_addresses,
-                    deadline_ms_from_now: Some(rem_r2_ms),
+                    deadline_ms_from_now: (!is_det_parity_victim).then_some(rem_r2_ms),
                     is_replay: ctx.entry_mode != EntryMode::Live,
                 };
                 let (sched_priority_tier, r2_stream_weight) =
@@ -5462,17 +5634,41 @@ impl UnifiedOpportunityEvaluator {
     }
 
     /// Resolves `(received_at_ms, eval_started_at_ms, quote_expiry_ms, frame_deadline_ms)` or
-    /// returns `Err("quote_expired" | "invalid_quote_expiry")` (`P0-09`).
+    /// returns `Err("quote_expired" | "invalid_quote_expiry")` (`P0-09`, `C13-2`).
     ///
     /// Hard invariants (`P0-09`):
     /// - NEVER inflates a short TTL (`< 500 ms`) up to `500 ms`!
     /// - NEVER fabricates a replacement `+5,000 ms` expiry for invalid/zero/already-expired frames!
     /// - Original `earliest_expires_at_ms` may ONLY be tightened (`min` with frame deadline), NEVER extended!
     /// - Rejects immediately if already expired (`<= eval_started_at_ms`).
+    #[cfg(test)]
     fn effective_timestamps(
         &self,
         task_received_at_ms: u64,
         frame_opt: Option<&StreamFrameSnapshot>,
+        entry_mode: EntryMode,
+        clock: &dyn RuntimeClock,
+    ) -> Result<(u64, u64, u64, u64), &'static str> {
+        let source = if frame_opt.is_some() {
+            OpportunitySource::StateStream
+        } else {
+            OpportunitySource::BlockScan
+        };
+        let eval_budget_ms = self.effective_profile(source).eval_budget_ms;
+        self.effective_timestamps_for_budget(
+            task_received_at_ms,
+            frame_opt,
+            eval_budget_ms,
+            entry_mode,
+            clock,
+        )
+    }
+
+    fn effective_timestamps_for_budget(
+        &self,
+        task_received_at_ms: u64,
+        frame_opt: Option<&StreamFrameSnapshot>,
+        eval_budget_ms: u64,
         entry_mode: EntryMode,
         clock: &dyn RuntimeClock,
     ) -> Result<(u64, u64, u64, u64), &'static str> {
@@ -5485,7 +5681,7 @@ impl UnifiedOpportunityEvaluator {
         } else {
             eval_started_at_ms
         };
-        let raw_frame_deadline_ms = received_at_ms.saturating_add(self.config.eval_budget_ms);
+        let raw_frame_deadline_ms = received_at_ms.saturating_add(eval_budget_ms);
 
         let raw_quote_expiry_ms = if let Some(fr) = frame_opt {
             if !fr.earliest_expires_at_ms.is_finite() || fr.earliest_expires_at_ms <= 0.0 {
@@ -6165,13 +6361,14 @@ impl UnifiedOpportunityEvaluator {
                     base_gas_cost_wei: winner.economics.base_gas_cost_wei.to_string(),
                     coinbase_bid_wei: winner.wave_candidate.coinbase_bid_wei.to_string(),
                     net_profit_wei: winner.wave_candidate.net_profit_wei.to_string(),
-                    gas_used: winner.wave_candidate.gas_limit.to_string(),
+                    gas_used: winner_actual_evm_gas_used(winner).to_string(),
                     hops: u32::try_from(winner.wave_candidate.edge_ids.len()).unwrap_or(u32::MAX),
                     edge_ids: winner.wave_candidate.edge_ids.clone(),
                     eval_ms: total_ms,
                 };
                 let finalized_causal = causal.map(|base| {
                     let mut c = base.clone();
+                    populate_winner_packing_causal(&mut c, winner);
                     if let Some(t0) = eval_mono_start {
                         let wall_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
                         c.wall_time_us = wall_us;
@@ -6198,7 +6395,8 @@ impl UnifiedOpportunityEvaluator {
                     );
                     c
                 });
-                let _ = sink.stage_profitable_frame_for_disposition_with_causal(
+                let shadow_extras = winner_shadow_extras(winner);
+                let _ = sink.stage_profitable_frame_for_disposition_with_causal_and_shadow_extras(
                     PendingProfitableFrame {
                         trace_id,
                         stream_name: stream_name.to_string(),
@@ -6215,6 +6413,7 @@ impl UnifiedOpportunityEvaluator {
                         shadow_record: Some(shadow),
                     },
                     finalized_causal.as_ref(),
+                    Some(&shadow_extras),
                 );
             }
         }
@@ -6226,8 +6425,10 @@ impl UnifiedOpportunityEvaluator {
             WaveDispositionKind::Submitted | WaveDispositionKind::DryRunSignedReady
         ) {
             self.record_incumbent_route(
+                parent_block,
                 parent_block_hash,
                 stream_name,
+                seq,
                 winner.wave_candidate.edge_ids.clone(),
             );
         }
@@ -6250,8 +6451,10 @@ impl UnifiedOpportunityEvaluator {
         winner: &SettledWaveResult,
         submission_ctx: &SubmissionContext,
         task_id: u64,
+        parent_block: u64,
         parent_block_hash: B256,
         stream_name: &str,
+        seq: u64,
         is_state_stream: bool,
         require_non_empty_pinned_venues: bool,
     ) -> Result<WaveDisposition, String> {
@@ -6275,8 +6478,10 @@ impl UnifiedOpportunityEvaluator {
             WaveDispositionKind::Submitted | WaveDispositionKind::DryRunSignedReady
         ) {
             self.record_incumbent_route(
+                parent_block,
                 parent_block_hash,
                 stream_name,
+                seq,
                 winner.wave_candidate.edge_ids.clone(),
             );
             self.metrics.waves_submitted.fetch_add(1, Ordering::Relaxed);
@@ -6417,13 +6622,14 @@ impl UnifiedOpportunityEvaluator {
                     base_gas_cost_wei: winner.economics.base_gas_cost_wei.to_string(),
                     coinbase_bid_wei: winner.wave_candidate.coinbase_bid_wei.to_string(),
                     net_profit_wei: winner.wave_candidate.net_profit_wei.to_string(),
-                    gas_used: winner.wave_candidate.gas_limit.to_string(),
+                    gas_used: winner_actual_evm_gas_used(winner).to_string(),
                     hops: u32::try_from(winner.wave_candidate.edge_ids.len()).unwrap_or(u32::MAX),
                     edge_ids: winner.wave_candidate.edge_ids.clone(),
                     eval_ms: total_ms,
                 };
                 let finalized_causal = causal.map(|base| {
                     let mut c = base.clone();
+                    populate_winner_packing_causal(&mut c, winner);
                     if let Some(t0) = eval_mono_start {
                         let wall_us = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
                         c.wall_time_us = wall_us;
@@ -6450,7 +6656,8 @@ impl UnifiedOpportunityEvaluator {
                     );
                     c
                 });
-                let _ = sink.stage_profitable_frame_for_disposition_with_causal(
+                let shadow_extras = winner_shadow_extras(winner);
+                let _ = sink.stage_profitable_frame_for_disposition_with_causal_and_shadow_extras(
                     PendingProfitableFrame {
                         trace_id,
                         stream_name: stream_name.to_string(),
@@ -6467,6 +6674,7 @@ impl UnifiedOpportunityEvaluator {
                         shadow_record: Some(shadow),
                     },
                     finalized_causal.as_ref(),
+                    Some(&shadow_extras),
                 );
             }
         }
@@ -6533,6 +6741,11 @@ impl UnifiedOpportunityEvaluator {
         }
 
         if !uncached_positions.is_empty() && !cancel_token.load(Ordering::Acquire) {
+            let next_base_fee_wei = if bundle.snapshot.next_base_fee_wei > 0 {
+                bundle.snapshot.next_base_fee_wei
+            } else {
+                bundle.snapshot.base_fee_per_gas_wei
+            };
             let best_weth_tail_for = |flash_tok: Address, cycle_edges: &[String]| -> Option<String> {
                 if flash_tok == self.config.weth_address {
                     return None;
@@ -6543,7 +6756,7 @@ impl UnifiedOpportunityEvaluator {
                 let out_slots = cs.all_out().get(flash_tid)?;
                 let to_vec = cs.to_vec();
                 let cycle_set: HashSet<&str> = cycle_edges.iter().map(String::as_str).collect();
-                let candidates = out_slots.iter().filter_map(|&slot| {
+                let valid_quote_for = |slot: u32| -> Option<(&str, U256, U256, u64)> {
                     if *to_vec.get(slot as usize)? != weth_tid {
                         return None;
                     }
@@ -6558,9 +6771,55 @@ impl UnifiedOpportunityEvaluator {
                     let &(ai, ao) = active_quote_map
                         .get(edge_id)
                         .or_else(|| table.base_quotes().get(edge_id))?;
-                    (!ai.is_zero() && !ao.is_zero()).then_some((edge_id, ai, ao))
-                });
-                select_best_profit_tail_edge_u256(candidates).map(str::to_string)
+                    if ai.is_zero() || ao.is_zero() {
+                        return None;
+                    }
+                    let gas_used = bundle
+                        .snapshot
+                        .quote_overlay
+                        .edge_gas_used(edge_id)
+                        .unwrap_or(0);
+                    Some((edge_id, ai, ao, gas_used))
+                };
+                let ref_profit_flash_raw = bundle
+                    .snapshot
+                    .quote_overlay
+                    .token_to_weth_ratios
+                    .get(&flash_tok)
+                    .filter(|r| r.is_valid())
+                    .and_then(|r| {
+                        let ref_raw = (BigUint::from(REF_PROFIT_TAIL_WETH_WEI) * &r.den) / &r.num;
+                        let be = ref_raw.to_bytes_be();
+                        if be.len() <= 32 {
+                            let mut buf = [0u8; 32];
+                            buf[32 - be.len()..].copy_from_slice(&be);
+                            let v = U256::from_be_bytes(buf);
+                            (!v.is_zero()).then_some(v)
+                        } else {
+                            None
+                        }
+                    })
+                    .or_else(|| {
+                        let (_, ai, ao, _) =
+                            out_slots.iter().find_map(|&slot| valid_quote_for(slot))?;
+                        let q = (U512::from(REF_PROFIT_TAIL_WETH_WEI) * U512::from(ai))
+                            / U512::from(ao);
+                        let limbs = q.as_limbs();
+                        let v = if limbs[4..8].iter().all(|&l| l == 0) {
+                            U256::from_limbs([limbs[0], limbs[1], limbs[2], limbs[3]])
+                        } else {
+                            U256::MAX
+                        };
+                        (!v.is_zero()).then_some(v)
+                    })
+                    .unwrap_or(U256::ZERO);
+                let candidates = out_slots.iter().filter_map(|&slot| valid_quote_for(slot));
+                select_best_profit_tail_edge_net_u256(
+                    candidates,
+                    ref_profit_flash_raw,
+                    next_base_fee_wei,
+                )
+                .map(str::to_string)
             };
 
             let collect_seat_pack_resources =
@@ -6573,8 +6832,9 @@ impl UnifiedOpportunityEvaluator {
                     }
                     let mut prop_amm_edge_ids = HashSet::new();
                     if frame_opt.is_some() {
+                        let cur_addr_idx = self.current_address_index();
                         let is_fallback_mgr = |addr: Address| -> bool {
-                            self.address_index
+                            cur_addr_idx
                                 .as_ref()
                                 .is_some_and(|idx| idx.is_fallback_only_manager(addr))
                         };
@@ -7165,7 +7425,7 @@ impl UnifiedOpportunityEvaluator {
                     &settlement_tokens,
                     &exit_edges,
                     BotVmBribeMode::CoinbaseTransfer,
-                    self.config.max_hops.min(4),
+                    self.effective_profile(task.source).max_hops.clamp(2, 6).min(4),
                     |tok, amt| value_token_in_weth_from_block_snapshot(&bundle.snapshot, tok, amt),
                 );
             }
@@ -7615,10 +7875,17 @@ impl UnifiedOpportunityEvaluator {
         let target_block = task
             .target_block
             .unwrap_or_else(|| bundle.snapshot.block_number.saturating_add(1));
+        let profile = self.effective_profile(task.source);
+        let effective_max_hops = profile.max_hops.clamp(2, 6);
         let (frame_venues_count, frame_slots_count) = Self::frame_venue_and_slot_counts(frame_opt);
         let (received_at_ms, eval_started_at_ms, quote_expiry_ms, frame_deadline_ms) =
-            match self.effective_timestamps(task.received_at_ms, frame_opt, ctx.entry_mode, ctx.clock)
-            {
+            match self.effective_timestamps_for_budget(
+                task.received_at_ms,
+                frame_opt,
+                profile.eval_budget_ms,
+                ctx.entry_mode,
+                ctx.clock,
+            ) {
                 Ok(ts) => ts,
                 Err(exp_reason) => {
                     let now_ms = ctx.clock.now_unix_ms();
@@ -8020,6 +8287,13 @@ impl UnifiedOpportunityEvaluator {
         //   (NEVER falling back to cold BlockScan when victim reverts or touches 0 known edges!);
         // - BlockScan: full base-table scan.
         let r2_t0 = ctx.clock.now_unix_ms();
+        let r2_deadline_ms = if profile.r2_budget_ms > 0 {
+            r2_t0
+                .saturating_add(profile.r2_budget_ms)
+                .min(frame_deadline_ms)
+        } else {
+            frame_deadline_ms
+        };
         let r2_start_ns = Some(stage_now_ns());
         let r2_acc_before = self.revm_core.r2_accounting_totals();
         let r2_wait_before = self.revm_core.r2_worker_wait_us_total();
@@ -8053,7 +8327,7 @@ impl UnifiedOpportunityEvaluator {
                     &table,
                     frame_state_diff_arc.as_ref(),
                     ctx,
-                    frame_deadline_ms,
+                    r2_deadline_ms,
                     &task.cancel_token,
                 )?
             };
@@ -8077,7 +8351,7 @@ impl UnifiedOpportunityEvaluator {
                 &bundle,
                 &table,
                 ctx,
-                frame_deadline_ms,
+                r2_deadline_ms,
             )? {
                 Ok((b, sd)) => (b, sd),
                 Err(skip_reason) => {
@@ -8153,12 +8427,14 @@ impl UnifiedOpportunityEvaluator {
         causal.worker_wait_us = causal.worker_wait_us.saturating_add(r2_wait_us);
         causal.cpu_time_us = causal.r2_cpu_time_us;
         if r2_bundle.r2_cancelled {
-            let now_ms = ctx.clock.now_unix_ms();
-            let r2_cancel_ss_outcome = if now_ms < frame_deadline_ms {
-                StateStreamEvalOutcome::Preempted
-            } else {
-                StateStreamEvalOutcome::DeadlineOrAborted
-            };
+            let epoch_still_valid = ctx.r2_overlay.is_context_committed()
+                && ctx.r2_overlay.current_execution_epoch() == bundle.execution_epoch;
+            let r2_cancel_ss_outcome =
+                if task.cancel_token.load(Ordering::Acquire) || !epoch_still_valid {
+                    StateStreamEvalOutcome::Preempted
+                } else {
+                    StateStreamEvalOutcome::DeadlineOrAborted
+                };
             if is_state_stream {
                 let fin = finalize_causal(&causal, received_at_ms, r2_cancel_ss_outcome);
                 self.emit_non_profitable_state_stream_completion(
@@ -8259,15 +8535,8 @@ impl UnifiedOpportunityEvaluator {
         let enum_t0 = ctx.clock.now_unix_ms();
         let enum_mono_t0 = Instant::now();
         let enum_start_ns = Some(stage_now_ns());
-        let effective_enum_budget_ms = if task.source == OpportunitySource::BlockScan {
-            self.config
-                .block_scan_enum_budget_ms
-                .unwrap_or(self.config.enum_budget_ms)
-        } else {
-            self.config.enum_budget_ms
-        };
         let enum_deadline_ms = enum_t0
-            .saturating_add(effective_enum_budget_ms)
+            .saturating_add(profile.enum_budget_ms)
             .min(frame_deadline_ms);
         let funding_ids = table.funding_token_ids(&self.config.funding_tokens);
         let funding_empty = funding_ids.is_empty();
@@ -8394,8 +8663,9 @@ impl UnifiedOpportunityEvaluator {
         let target_env_for_heal = target_env.clone();
         let compiler_authority_epoch = bundle.execution_epoch.max(1);
         let priced_pool_addrs: HashSet<Address> = if let Some(frame) = frame_opt {
+            let cur_addr_idx = self.current_address_index();
             let is_fallback_mgr = |addr: Address| -> bool {
-                self.address_index
+                cur_addr_idx
                     .as_ref()
                     .is_some_and(|idx| idx.is_fallback_only_manager(addr))
             };
@@ -8702,8 +8972,10 @@ impl UnifiedOpportunityEvaluator {
                         &winner,
                         &sub_ctx,
                         task.task_id,
+                        bundle.snapshot.block_number,
                         bundle.snapshot.block_hash,
                         &stream_name,
+                        seq,
                         is_state_stream,
                         has_active_or_venue_provenance,
                     )?;
@@ -8767,7 +9039,7 @@ impl UnifiedOpportunityEvaluator {
                         let cancelled_or_deadline = task.cancel_token.load(Ordering::Acquire)
                             || (frame_deadline_ms > 0
                                 && ctx.clock.now_unix_ms() >= frame_deadline_ms);
-                        if usize::from(hop) < self.config.max_hops || !cancelled_or_deadline {
+                        if usize::from(hop) < effective_max_hops || !cancelled_or_deadline {
                             per_hop_state.enum_max_hop_done =
                                 per_hop_state.enum_max_hop_done.max(hop);
                         }
@@ -8777,12 +9049,12 @@ impl UnifiedOpportunityEvaluator {
                             }
                             return false;
                         }
-                        // Final hop (`max_hops`) is handled directly post-enum on `enum_res.cycles`
+                        // Final hop (`effective_max_hops`) is handled directly post-enum on `enum_res.cycles`
                         // with zero extra copy and exact `AuthoritativeFinal` 28-seat parity.
-                        // When `max_hops >= 4`, coalesce locked short-hop pure-floor fast-emit
+                        // When `effective_max_hops >= 4`, coalesce locked short-hop pure-floor fast-emit
                         // strictly at `hop == 3` (`h=2` waits `+0.8ms` for `h=3`, `h=4|5` skipped
                         // -> 0 displaced seats & <= 2 R3a batches/frame!).
-                        if usize::from(hop) >= self.config.max_hops || hop != 3 || !can_size {
+                        if usize::from(hop) >= effective_max_hops || hop != 3 || !can_size {
                             return true;
                         }
                         if cumulative_cycles.is_empty() && incumbent_route_edge_ids.is_none() {
@@ -8878,6 +9150,10 @@ impl UnifiedOpportunityEvaluator {
                         let Some(ovs) = per_hop_state.r3a_overrides.clone() else {
                             return true;
                         };
+                        let hop_r3a_t0 = ctx.clock.now_unix_ms();
+                        let hop_r3a_deadline_ms = hop_r3a_t0
+                            .saturating_add(profile.r3a_budget_ms)
+                            .min(frame_deadline_ms);
                         let hop_sizing_req = SizingRequest {
                             source: task.source,
                             chain_id: self.config.chain_id,
@@ -8894,7 +9170,7 @@ impl UnifiedOpportunityEvaluator {
                                 .clone(),
                             required_code_bundle_ids: self.config.required_code_bundle_ids.clone(),
                             cycles: hop_sizing_cycles,
-                            deadline_ms: frame_deadline_ms,
+                            deadline_ms: hop_r3a_deadline_ms,
                             cancel_flag: Arc::clone(&task.cancel_token),
                         };
                         let r3a_hop_t0 = Instant::now();
@@ -9088,7 +9364,7 @@ impl UnifiedOpportunityEvaluator {
                             funding_tokens: &funding_ids,
                             funding_empty,
                             min_spread_bps: self.config.min_spread_bps,
-                            max_hops: self.config.max_hops,
+                            max_hops: effective_max_hops,
                             allow_repeated_pools: false,
                             allow_repeated_tokens: false,
                             allow_protocol_repeats: true,
@@ -9116,7 +9392,7 @@ impl UnifiedOpportunityEvaluator {
                             funding_tokens: &funding_ids,
                             funding_empty,
                             min_spread_bps: self.config.min_spread_bps,
-                            max_hops: self.config.max_hops,
+                            max_hops: effective_max_hops,
                             allow_repeated_pools: false,
                             allow_repeated_tokens: false,
                             allow_protocol_repeats: true,
@@ -9140,7 +9416,7 @@ impl UnifiedOpportunityEvaluator {
                             funding_tokens: &funding_ids,
                             funding_empty,
                             min_spread_bps: self.config.min_spread_bps,
-                            max_hops: self.config.max_hops,
+                            max_hops: effective_max_hops,
                             allow_repeated_pools: false,
                             allow_repeated_tokens: false,
                             allow_protocol_repeats: true,
@@ -9191,7 +9467,7 @@ impl UnifiedOpportunityEvaluator {
         {
             per_hop_state.enum_max_hop_done = per_hop_state
                 .enum_max_hop_done
-                .max(u8::try_from(self.config.max_hops).unwrap_or(6));
+                .max(u8::try_from(effective_max_hops).unwrap_or(6));
         }
         causal.enum_max_hop_done = per_hop_state.enum_max_hop_done;
         causal.r3a_max_hop_done = per_hop_state.r3a_max_hop_done;
@@ -9372,6 +9648,7 @@ impl UnifiedOpportunityEvaluator {
             let r3a_ms = st.r3a_wall_us as f64 / 1_000.0;
             let seat_template_build_ms = st.seat_template_build_ms_total;
             populate_r3a_and_streaming_causal(&mut c, &st, reports, false);
+            populate_winner_packing_causal(&mut c, &best.winner);
             let recording_facts = RecordedEvaluationFacts {
                 r2_quotes: r2_quote_facts,
                 enum_table: None,
@@ -9953,6 +10230,12 @@ impl UnifiedOpportunityEvaluator {
             .r3a_overrides
             .clone()
             .ok_or_else(|| "internal: missing r3a_overrides".to_string())?;
+        let r3a_t0 = ctx.clock.now_unix_ms();
+        let r3a_spent_ms = per_hop_state.r3a_wall_us / 1_000;
+        let r3a_rem_budget_ms = profile.r3a_budget_ms.saturating_sub(r3a_spent_ms).max(1);
+        let r3a_deadline_ms = r3a_t0
+            .saturating_add(r3a_rem_budget_ms)
+            .min(frame_deadline_ms);
         let sizing_req = SizingRequest {
             source: task.source,
             chain_id: self.config.chain_id,
@@ -9966,13 +10249,13 @@ impl UnifiedOpportunityEvaluator {
             forbidden_r2_harness_addresses: self.config.forbidden_r2_harness_addresses.clone(),
             required_code_bundle_ids: self.config.required_code_bundle_ids.clone(),
             cycles: sizing_cycles,
-            deadline_ms: frame_deadline_ms,
+            deadline_ms: r3a_deadline_ms,
             cancel_flag: Arc::clone(&task.cancel_token),
         };
         let final_r3a_t0 = Instant::now();
         let final_r3a_exec_ctx = R3aExecutionContext::new(task_priority_tier, task_stream_weight)
             .with_exec_lane_priority(final_lane);
-        let final_hop_num = u8::try_from(self.config.max_hops).unwrap_or(6);
+        let final_hop_num = u8::try_from(effective_max_hops).unwrap_or(6);
         per_hop_state.r3a_entered = true;
         causal.r3a_entered = true;
         let mut final_sizing = self
@@ -10258,8 +10541,10 @@ impl UnifiedOpportunityEvaluator {
 
         if sizing_cancelled {
             self.metrics.cancelled_tasks.fetch_add(1, Ordering::Relaxed);
+            let now_ms = ctx.clock.now_unix_ms();
             let sizing_cancel_ss_outcome = if task.cancel_token.load(Ordering::Acquire)
-                && ctx.clock.now_unix_ms() < frame_deadline_ms
+                && now_ms < frame_deadline_ms
+                && now_ms < r3a_deadline_ms
             {
                 StateStreamEvalOutcome::Preempted
             } else {
@@ -10455,6 +10740,10 @@ impl OpportunityEvaluator for UnifiedOpportunityEvaluator {
     ) -> Result<OpportunityEvalOutcome, String> {
         let (outcome, _) = self.evaluate_opportunity_task_detailed(task, ctx)?;
         Ok(outcome)
+    }
+
+    fn source_execution_profiles(&self) -> Option<SourceExecutionProfileTable> {
+        Some(self.config.source_profiles.clone())
     }
 }
 
@@ -22730,6 +23019,7 @@ mod tests {
                 weth_address: WETH_ADDRESS,
                 funding_tokens: vec![WETH_ADDRESS],
                 max_hops: 6,
+                source_profiles: SourceExecutionProfileTable::default().with_uniform_max_hops(6),
                 max_seats: 28,
                 min_spread_bps: 0.0,
                 multi_cycle_packing_enabled: multi_cycle_packing,
@@ -23832,6 +24122,858 @@ mod tests {
         assert_eq!(sc["hopCompletion"]["byStream"]["titan-eu"]["validFrames"], 1);
 
         let _ = std::fs::remove_dir_all(&run_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn c13_evaluator_per_source_max_hops_and_stage_budgets() -> Result<(), String> {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+        let base_ms: u64 = 1_799_000_000_000;
+        let clock = Arc::new(VirtualClock::new(base_ms));
+        let shared_pool = address!("d4000000000000000000000000000000000000d1");
+        let specs = vec![
+            PerHopCycleSpec {
+                prefix: "h3",
+                hops: 3,
+                tag: 0x51,
+                profit_wei: U256::from(40_000_000_000_000_000u128), // 0.04 ETH (reachable at max_hops=3)
+                spread_out_wei: U256::from(1_060_000_000_000_000_000u128),
+                shared_first_pool: Some(shared_pool),
+            },
+            PerHopCycleSpec {
+                prefix: "h6",
+                hops: 6,
+                tag: 0x52,
+                profit_wei: U256::from(150_000_000_000_000_000u128), // 0.15 ETH (reachable only at max_hops=6)
+                spread_out_wei: U256::from(1_150_000_000_000_000_000u128),
+                shared_first_pool: Some(shared_pool),
+            },
+        ];
+        let harness =
+            build_c12_3c_per_hop_harness(B256::repeat_byte(0xc1), 26_728_000, &specs, None)?;
+
+        let run_dir = std::env::temp_dir().join(format!(
+            "mev_c13_per_source_profile_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&run_dir);
+        let sink = Arc::new(UnifiedTelemetrySink::open_with_config(
+            UnifiedTelemetryConfig::minimal(
+                RunDirContract::from_run_dir(&run_dir),
+                Arc::clone(&clock) as Arc<dyn RuntimeClock>,
+            ),
+        )?);
+
+        // Default production `UnifiedEvaluatorConfig` (no source_profiles override).
+        let evaluator = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                chain_id: 1,
+                executor_address: BOTVM_EXECUTOR,
+                owner_address: BOTVM_OWNER,
+                weth_address: WETH_ADDRESS,
+                funding_tokens: vec![WETH_ADDRESS],
+                min_spread_bps: 0.0,
+                multi_cycle_packing_enabled: false,
+                enable_whale_extrapolation: false,
+                require_trusted_metadata_for_wave: false,
+                verify_final_sweep_on_revm: false,
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&harness.revm),
+            Some(Arc::clone(&harness.compiler)),
+            None,
+            None,
+        )
+        .with_r2_quote_provider(make_c12_3c_static_r2_provider(harness.active_quotes.clone()))
+        .with_telemetry_sink(Arc::clone(&sink));
+
+        // 1. Verify exact canonical table profiles for all 7 OpportunitySources.
+        let p_ss = evaluator.effective_profile(OpportunitySource::StateStream);
+        assert_eq!(
+            p_ss,
+            SourceExecutionProfile {
+                max_hops: 3,
+                eval_budget_ms: 280,
+                r2_budget_ms: 80,
+                enum_budget_ms: 60,
+                r3a_budget_ms: 120,
+                queue_deadline_ms: 0,
+            }
+        );
+        for src in [
+            OpportunitySource::MevShare,
+            OpportunitySource::Servo,
+            OpportunitySource::MevBlocker,
+        ] {
+            assert_eq!(
+                evaluator.effective_profile(src),
+                SourceExecutionProfile {
+                    max_hops: 6,
+                    eval_budget_ms: 400,
+                    r2_budget_ms: 120,
+                    enum_budget_ms: 150,
+                    r3a_budget_ms: 150,
+                    queue_deadline_ms: 400,
+                },
+                "source={src:?}"
+            );
+        }
+        for src in [OpportunitySource::PublicMempool, OpportunitySource::Claim] {
+            assert_eq!(
+                evaluator.effective_profile(src),
+                SourceExecutionProfile {
+                    max_hops: 6,
+                    eval_budget_ms: 600,
+                    r2_budget_ms: 150,
+                    enum_budget_ms: 200,
+                    r3a_budget_ms: 250,
+                    queue_deadline_ms: 500,
+                },
+                "source={src:?}"
+            );
+        }
+        assert_eq!(
+            evaluator.effective_profile(OpportunitySource::BlockScan),
+            SourceExecutionProfile {
+                max_hops: 6,
+                eval_budget_ms: 3000,
+                r2_budget_ms: 0,
+                enum_budget_ms: 1500,
+                r3a_budget_ms: 1500,
+                queue_deadline_ms: 0,
+            }
+        );
+
+        // 2. Runtime proof: StateStream runs strictly `2..=3` hops (skips 4-6 hop enum!), while
+        //    BlockScan runs full `2..=6` hops on the exact same evaluator instance!
+        let wave_sink = NonceTrackingWaveSink::new(500);
+        let ctx = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: clock.as_ref(),
+            r2_overlay: &harness.r2_overlay,
+            wave_sink: &wave_sink,
+            telemetry: sink.as_ref(),
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+
+        let ss_task = make_c12_3c_state_stream_task(
+            &harness,
+            "bombora",
+            1,
+            base_ms,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (ss_out, ss_rec) = evaluator.evaluate_opportunity_task_detailed(&ss_task, &ctx)?;
+        assert_eq!(ss_out.waves_submitted, 1);
+        assert!(ss_rec.profitable && !ss_rec.cancelled);
+        assert_eq!(
+            ss_rec.winning_edge_ids.len(),
+            3,
+            "StateStream default max_hops=3 MUST stop at 3-hop cycle and skip 4-6 hop enum"
+        );
+        let live_log = std::fs::read_to_string(run_dir.join("live.log"))
+            .map_err(|e| format!("read live.log: {e}"))?;
+        let ss_line = live_log
+            .lines()
+            .find(|l| l.contains("[searcher/state-stream]"))
+            .ok_or_else(|| "missing state-stream line".to_string())?;
+        assert!(
+            ss_line.contains("enumMaxHop=3 r3aMaxHop=3 r3aEntered=1"),
+            "StateStream default max_hops=3 must record enumMaxHop=3 r3aMaxHop=3; got: {ss_line}"
+        );
+
+        // Commit a BlockScan-visible base snapshot (same topology & REVM, with leg 0 also in
+        // base `quote_overlay.quotes`) so BlockScan runs full 6-hop base-table enumeration.
+        let mut bs_overlay = (*harness.snapshot.quote_overlay).clone();
+        for q in &harness.active_quotes {
+            bs_overlay.quotes.insert(
+                q.edge_id.clone(),
+                EdgeQuoteEntry {
+                    amount_in_raw: q.amount_in,
+                    amount_out_raw: q.amount_out,
+                },
+            );
+        }
+        let bs_snap = Arc::new(BlockSnapshot {
+            graph_generation: 2,
+            quote_overlay: Arc::new(bs_overlay),
+            ..(*harness.snapshot).clone()
+        });
+        harness
+            .r2_overlay
+            .commit_block_snapshot(Arc::clone(&bs_snap), CommitSnapshotMeta::default())?;
+
+        let bs_task = OpportunityTask {
+            task_id: 2,
+            source: OpportunitySource::BlockScan,
+            stream_name: "block-scan".to_string(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&bs_snap),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: None,
+            channel_hint: None,
+            target_block: Some(bs_snap.block_number + 1),
+            received_at_ms: base_ms,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        let (bs_out, bs_rec) = evaluator.evaluate_opportunity_task_detailed(&bs_task, &ctx)?;
+        assert_eq!(bs_out.waves_submitted, 1);
+        assert!(bs_rec.profitable && !bs_rec.cancelled);
+        assert_eq!(
+            bs_rec.winning_edge_ids.len(),
+            6,
+            "BlockScan max_hops=6 MUST find and win with the 6-hop cycle"
+        );
+
+        // 3. Verify `CausalStageTelemetry` `packed_cycles` & `winner_kind` population for single
+        //    and `0x16` multi-cycle packed winners.
+        let mut c_none = CausalStageTelemetry::default();
+        assert_eq!(c_none.packed_cycles, 0);
+        assert_eq!(c_none.winner_kind, None);
+        let mk_dummy_winner = |kind: WaveSettlementWinnerKind, count: usize| SettledWaveResult {
+            kind,
+            economics: crate::settlement::SettledWaveEconomics {
+                gross_profit_wei: U256::from(10u64),
+                base_gas_cost_wei: U256::from(1u64),
+                coinbase_bid_wei: U256::from(8u64),
+                expected_net_profit_wei: U256::from(1u64),
+            },
+            optimal_amount_in_raw: U256::from(100u64),
+            wave_candidate: WaveCandidate {
+                stream_name: "bombora".into(),
+                connection_epoch: 1,
+                seq: 1,
+                target_block: 101,
+                parent_block: 100,
+                head_hash: B256::ZERO,
+                graph_generation: 1,
+                execution_epoch: 1,
+                logical_replacement_uuid: "uuid".into(),
+                cancel_gen: 0,
+                revision: 1,
+                wave_index: 1,
+                edge_ids: vec!["e1".into(), "e2".into()],
+                executor_address: BOTVM_EXECUTOR,
+                profit_token: WETH_ADDRESS,
+                gross_profit_wei: U256::from(10u64),
+                net_profit_wei: U256::from(1u64),
+                coinbase_bid_wei: U256::from(8u64),
+                gas_limit: 200_000,
+                max_fee_per_gas_wei: 1,
+                max_priority_fee_per_gas_wei: 0,
+                nonce: 0,
+                calldata: Bytes::from_static(&[0x17]),
+                pinned_venue_versions: Vec::new(),
+                shared_state_versions: Vec::new(),
+                quote_expiry_ms: base_ms + 1_000,
+                frame_deadline_ms: base_ms + 1_000,
+                received_at_ms: base_ms,
+                eval_started_at_ms: base_ms,
+            },
+            bribe_mode: crate::settlement::BribePaymentMode::CoinbaseTransfer,
+            sweep_mode: None,
+            selected_cycle_indices: vec![0],
+            packed_cycle_count: count,
+            packed_verification: None,
+            final_sweep_verification: None,
+            on_chain_floor_payout_wei: None,
+            packed_safe_raw_swap_gas: None,
+            secondary_evaporable_refund: None,
+        };
+        populate_winner_packing_causal(
+            &mut c_none,
+            &mk_dummy_winner(WaveSettlementWinnerKind::SingleCycle, 1),
+        );
+        assert_eq!(c_none.packed_cycles, 1);
+        assert_eq!(c_none.winner_kind.as_deref(), Some("single"));
+        populate_winner_packing_causal(
+            &mut c_none,
+            &mk_dummy_winner(WaveSettlementWinnerKind::PackedMultiCycle0x16, 3),
+        );
+        assert_eq!(c_none.packed_cycles, 3);
+        assert_eq!(c_none.winner_kind.as_deref(), Some("packed_0x16"));
+
+        let _ = std::fs::remove_dir_all(&run_dir);
+        Ok(())
+    }
+
+    #[test]
+    fn c13_block_scan_uses_wide_wall_budget_not_state_stream_timeout() -> Result<(), String> {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+        let base_ms: u64 = 1_799_010_000_000;
+        let clock = Arc::new(VirtualClock::new(base_ms));
+        let specs = vec![PerHopCycleSpec {
+            prefix: "bs6",
+            hops: 6,
+            tag: 0x61,
+            profit_wei: U256::from(120_000_000_000_000_000u128),
+            spread_out_wei: U256::from(1_120_000_000_000_000_000u128),
+            shared_first_pool: None,
+        }];
+        let harness =
+            build_c12_3c_per_hop_harness(B256::repeat_byte(0xc2), 26_728_100, &specs, None)?;
+
+        // Default config (`eval_budget_ms = 280`, `enum_budget_ms = 150`) AND explicit StateStream
+        // timeout override (`eval_budget_ms = 350`) MUST BOTH leave BlockScan with its wide table
+        // budget (`eval=3000ms, r2=0, enum=1500ms, r3a=1500ms`)!
+        let eval_default = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                chain_id: 1,
+                executor_address: BOTVM_EXECUTOR,
+                owner_address: BOTVM_OWNER,
+                weth_address: WETH_ADDRESS,
+                funding_tokens: vec![WETH_ADDRESS],
+                min_spread_bps: 0.0,
+                multi_cycle_packing_enabled: false,
+                enable_whale_extrapolation: false,
+                require_trusted_metadata_for_wave: false,
+                verify_final_sweep_on_revm: false,
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&harness.revm),
+            Some(Arc::clone(&harness.compiler)),
+            None,
+            None,
+        );
+        let bs_prof = eval_default.effective_profile(OpportunitySource::BlockScan);
+        assert_eq!(bs_prof.eval_budget_ms, 3_000);
+        assert_eq!(bs_prof.r2_budget_ms, 0);
+        assert_eq!(bs_prof.enum_budget_ms, 1_500);
+        assert_eq!(bs_prof.r3a_budget_ms, 1_500);
+        assert_eq!(bs_prof.max_hops, 6);
+
+        let eval_custom_ss_timeout = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                eval_budget_ms: 350,
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&harness.revm),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            eval_custom_ss_timeout
+                .effective_profile(OpportunitySource::StateStream)
+                .eval_budget_ms,
+            350
+        );
+        assert_eq!(
+            eval_custom_ss_timeout
+                .effective_profile(OpportunitySource::BlockScan)
+                .eval_budget_ms,
+            3_000,
+            "BlockScan MUST NOT inherit StateStream eval_budget_ms timeout!"
+        );
+        assert_eq!(
+            eval_custom_ss_timeout
+                .effective_profile(OpportunitySource::BlockScan)
+                .enum_budget_ms,
+            1_500
+        );
+
+        // Legacy `block_scan_enum_budget_ms: Some(1)` override MUST still be honored for backward compatibility.
+        let eval_legacy_bs = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                block_scan_enum_budget_ms: Some(1),
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&harness.revm),
+            None,
+            None,
+            None,
+        );
+        assert_eq!(
+            eval_legacy_bs
+                .effective_profile(OpportunitySource::BlockScan)
+                .enum_budget_ms,
+            1
+        );
+
+        // Runtime deadline proof: advance clock by 500ms past `received_at_ms = base_ms`
+        // (strictly beyond StateStream's 280ms timeout, well inside BlockScan's 3000ms budget).
+        clock.advance_ms(500);
+        let wave_sink = NonceTrackingWaveSink::new(600);
+        let telemetry = NoopTestTelemetry::new("c13_bs_wide_budget");
+        let ctx = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: clock.as_ref(),
+            r2_overlay: &harness.r2_overlay,
+            wave_sink: &wave_sink,
+            telemetry: &telemetry,
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+
+        // StateStream frame received at `base_ms` expires immediately at `base_ms + 500` (> 280ms).
+        let ss_task = make_c12_3c_state_stream_task(
+            &harness,
+            "bombora",
+            10,
+            base_ms,
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (ss_out, ss_rec) = eval_default.evaluate_opportunity_task_detailed(&ss_task, &ctx)?;
+        assert_eq!(ss_out.waves_submitted, 0);
+        assert_eq!(
+            ss_rec.outcome_label, "quote_expired",
+            "StateStream must expire once elapsed (500ms) exceeds its 280ms eval_budget_ms"
+        );
+
+        // BlockScan task received at `base_ms` evaluated at `base_ms + 500` SUCCEEDS within 3000ms!
+        let mut bs_overlay = (*harness.snapshot.quote_overlay).clone();
+        for q in &harness.active_quotes {
+            bs_overlay.quotes.insert(
+                q.edge_id.clone(),
+                EdgeQuoteEntry {
+                    amount_in_raw: q.amount_in,
+                    amount_out_raw: q.amount_out,
+                },
+            );
+        }
+        let bs_snap = Arc::new(BlockSnapshot {
+            graph_generation: 2,
+            quote_overlay: Arc::new(bs_overlay),
+            ..(*harness.snapshot).clone()
+        });
+        harness
+            .r2_overlay
+            .commit_block_snapshot(Arc::clone(&bs_snap), CommitSnapshotMeta::default())?;
+        let bs_task = OpportunityTask {
+            task_id: 11,
+            source: OpportunitySource::BlockScan,
+            stream_name: "block-scan".to_string(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&bs_snap),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: None,
+            channel_hint: None,
+            target_block: Some(bs_snap.block_number + 1),
+            received_at_ms: base_ms,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        let (bs_out, bs_rec) = eval_default.evaluate_opportunity_task_detailed(&bs_task, &ctx)?;
+        assert_eq!(bs_out.waves_submitted, 1);
+        assert!(bs_rec.profitable && !bs_rec.cancelled);
+        assert_eq!(bs_rec.winning_edge_ids.len(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn c13_best_weth_tail_uses_net_output_minus_gas() -> Result<(), String> {
+        let clock = VirtualClock::new(1_799_020_000_000);
+        // 6-decimal USDC-like flash token (`1e6 raw = 4e14 wei WETH`, i.e. 1 ETH = 2500 USDC).
+        let tok_usdc = address!("7700000000000000000000000000000000000011");
+        let tok_mid = address!("7700000000000000000000000000000000000012");
+        let pool_c1 = address!("7700000000000000000000000000000000000101");
+        let pool_c2 = address!("7700000000000000000000000000000000000102");
+        let pool_high_gas = address!("7700000000000000000000000000000000000103");
+        let pool_low_gas = address!("7700000000000000000000000000000000000104");
+
+        let mk_edge = |id: &str, pool: Address, tin: Address, tout: Address| StaticEdgeRecord {
+            edge_id: id.into(),
+            pool_address: pool,
+            instance_key: format!("v2:{pool:#x}"),
+            token_in: tin,
+            token_out: tout,
+            state_resource_key: format!("{pool:#x}"),
+            conflict_resources: vec![format!("{pool:#x}")],
+            is_standby: false,
+            is_protocol: false,
+            conversion: true,
+            leaves_standing_position: false,
+            slot_kind: "swap".into(),
+            protocol_action: None,
+            edge_kind: "swap".into(),
+        };
+
+        let topo = StaticTopology::build(
+            1,
+            "c13-net-tail",
+            B256::repeat_byte(0xc3),
+            vec![
+                mk_edge("cyc_1", pool_c1, tok_usdc, tok_mid),
+                mk_edge("cyc_2", pool_c2, tok_mid, tok_usdc),
+                mk_edge("tail_high_gas_rate", pool_high_gas, tok_usdc, WETH_ADDRESS),
+                mk_edge("tail_low_gas_rate", pool_low_gas, tok_usdc, WETH_ADDRESS),
+            ],
+        );
+
+        let build_snap = |hash: B256,
+                          gen: u64,
+                          high_gas: u64,
+                          low_gas: u64,
+                          next_bf: u128,
+                          base_bf: u128|
+         -> Arc<BlockSnapshot> {
+            let mut quotes = mev_contracts::ShardedQuoteMap::new();
+            // Profitable non-WETH cycle (`tok_usdc -> tok_mid -> tok_usdc`, +10% spread).
+            quotes.insert(
+                "cyc_1".into(),
+                EdgeQuoteEntry {
+                    amount_in_raw: U256::from(1_000_000_000u64),
+                    amount_out_raw: U256::from(1_100_000_000u64),
+                },
+            );
+            quotes.insert(
+                "cyc_2".into(),
+                EdgeQuoteEntry {
+                    amount_in_raw: U256::from(1_000_000_000u64),
+                    amount_out_raw: U256::from(1_000_000_000u64),
+                },
+            );
+            // Marginally higher raw rate (`0.000401 WETH / USDC`) but heavy L0 gas (400k gas).
+            // At ref profit = 0.005 WETH (12.5 USDC) & 2 gwei:
+            //   gross = 0.0050125 WETH, gas_cost = 400k * 2 gwei = 0.0008000 WETH -> net = 0.0042125 WETH.
+            quotes.insert(
+                "tail_high_gas_rate".into(),
+                EdgeQuoteEntry {
+                    amount_in_raw: U256::from(1_000_000_000u64),
+                    amount_out_raw: U256::from(401_000_000_000_000_000u128),
+                },
+            );
+            // Slightly lower raw rate (`0.000400 WETH / USDC`) with low L0 gas (70k gas).
+            // At ref profit = 0.005 WETH (12.5 USDC) & 2 gwei:
+            //   gross = 0.0050000 WETH, gas_cost = 70k * 2 gwei = 0.0001400 WETH -> net = 0.0048600 WETH!
+            quotes.insert(
+                "tail_low_gas_rate".into(),
+                EdgeQuoteEntry {
+                    amount_in_raw: U256::from(1_000_000_000u64),
+                    amount_out_raw: U256::from(400_000_000_000_000_000u128),
+                },
+            );
+            if high_gas > 0 {
+                quotes.set_gas_used("tail_high_gas_rate".to_string(), high_gas);
+            }
+            if low_gas > 0 {
+                quotes.set_gas_used("tail_low_gas_rate".to_string(), low_gas);
+            }
+            let mut ratios = BTreeMap::new();
+            ratios.insert(WETH_ADDRESS, TokenMarkRate::one());
+            ratios.insert(
+                tok_usdc,
+                TokenMarkRate::from_u128(400_000_000_000_000, 1_000_000).expect("valid mark"),
+            );
+            ratios.insert(
+                tok_mid,
+                TokenMarkRate::from_u128(400_000_000_000_000, 1_000_000).expect("valid mark"),
+            );
+            Arc::new(BlockSnapshot {
+                execution_epoch: gen,
+                graph_generation: gen,
+                block_number: 26_728_200,
+                block_hash: hash,
+                parent_hash: B256::repeat_byte(0xc0),
+                timestamp_sec: 1_799_020_000,
+                base_fee_per_gas_wei: base_bf,
+                next_base_fee_wei: next_bf,
+                gas_limit: 36_000_000,
+                gas_used: 18_000_000,
+                static_topology: Arc::clone(&topo),
+                quote_overlay: Arc::new(QuoteOverlay {
+                    block_number: 26_728_200,
+                    block_hash: hash,
+                    quotes,
+                    changed_edge_ids: BTreeSet::new(),
+                    removed_edge_ids: BTreeSet::new(),
+                    disabled_edge_ids: BTreeSet::new(),
+                    token_to_weth_ratios: ratios,
+                    force_refresh_edge_ids: BTreeSet::new(),
+                }),
+            })
+        };
+
+        let mut legs_map = HashMap::new();
+        for (eid, pool, tin, tout, sel) in [
+            ("cyc_1", pool_c1, tok_usdc, tok_mid, [0x11, 0x11, 0x11, 0x11]),
+            ("cyc_2", pool_c2, tok_mid, tok_usdc, [0x22, 0x22, 0x22, 0x22]),
+            (
+                "tail_high_gas_rate",
+                pool_high_gas,
+                tok_usdc,
+                WETH_ADDRESS,
+                [0x33, 0x33, 0x33, 0x33],
+            ),
+            (
+                "tail_low_gas_rate",
+                pool_low_gas,
+                tok_usdc,
+                WETH_ADDRESS,
+                [0x44, 0x44, 0x44, 0x44],
+            ),
+        ] {
+            let mut b = BotVmRuntimeAmountProgram::new();
+            b.direct_call(&format!("{pool:#x}"), &sel)?;
+            let prog = b.bytes()?;
+            legs_map.insert(
+                eid.to_string(),
+                CompiledExecutionLeg {
+                    token_in: format!("{tin:#x}"),
+                    token_out: format!("{tout:#x}"),
+                    program_hex: format!("0x{}", hex::encode(&prog)),
+                    program: prog,
+                    input_mode: None,
+                    is_dynamic_signed: false,
+                    used_rate_fallback: false,
+                    variant_id: None,
+                },
+            );
+        }
+        let leg_sess = Arc::new(StubLegSession {
+            executor: format!("{BOTVM_EXECUTOR:#x}"),
+            legs: legs_map,
+        });
+        let mut compiler = BackrunRouteCompiler::new(
+            format!("{BOTVM_EXECUTOR:#x}"),
+            format!("{BOTVM_OWNER:#x}"),
+            None,
+            true,
+            leg_sess,
+            Arc::new(CycleTemplateCache::new(32)),
+        );
+        for (eid, pool, tin, tout) in [
+            ("cyc_1", pool_c1, tok_usdc, tok_mid),
+            ("cyc_2", pool_c2, tok_mid, tok_usdc),
+            ("tail_high_gas_rate", pool_high_gas, tok_usdc, WETH_ADDRESS),
+            ("tail_low_gas_rate", pool_low_gas, tok_usdc, WETH_ADDRESS),
+        ] {
+            compiler.register_edge(RouteEdgeDescriptor {
+                edge_id: eid.into(),
+                pool_address: format!("{pool:#x}"),
+                token_in: format!("{tin:#x}"),
+                token_out: format!("{tout:#x}"),
+                instance_key: format!("{pool:#x}"),
+                resources: vec![format!("{pool:#x}")],
+                conflict_resources: vec![format!("{pool:#x}")],
+                leaves_standing_position: false,
+                is_dynamic_rfq: false,
+                is_credit: false,
+            });
+        }
+        compiler.register_funding(
+            &format!("{tok_usdc:#x}"),
+            FundingChoice::morpho_default(BigInt::from(10_000_000_000_000u128)),
+        );
+        let compiler = Arc::new(compiler);
+        let revm = Arc::new(RevmCoreInner::new_memory_only_inproc(hot_pool_threads())?);
+
+        let run_case = |hash: B256,
+                        gen: u64,
+                        high_gas: u64,
+                        low_gas: u64,
+                        next_bf: u128,
+                        base_bf: u128|
+         -> Result<Option<String>, String> {
+            let snap = build_snap(hash, gen, high_gas, low_gas, next_bf, base_bf);
+            let snapshots = Arc::new(BlockSnapshotStore::new(Arc::clone(&snap)));
+            let r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
+                Arc::clone(&snapshots),
+                Arc::clone(&revm),
+            ));
+            let evaluator = UnifiedOpportunityEvaluator::new(
+                UnifiedEvaluatorConfig {
+                    chain_id: 1,
+                    executor_address: BOTVM_EXECUTOR,
+                    owner_address: BOTVM_OWNER,
+                    weth_address: WETH_ADDRESS,
+                    funding_tokens: vec![WETH_ADDRESS, tok_usdc],
+                    ..UnifiedEvaluatorConfig::default()
+                },
+                Arc::clone(&revm),
+                Some(Arc::clone(&compiler)),
+                None,
+                None,
+            );
+            evaluator.seat_template_cache().clear();
+            let wave_sink = RecordingWaveSink::new();
+            let telemetry = NoopTestTelemetry::new("c13_net_tail");
+            let ctx = OpportunityEvalContext {
+                entry_mode: EntryMode::Replay,
+                clock: &clock,
+                r2_overlay: &r2_overlay,
+                wave_sink: &wave_sink,
+                telemetry: &telemetry,
+                admission_pre_verified: false,
+                admission_wait_us: 0,
+                tier_yield_count: 0,
+            };
+            let task = OpportunityTask {
+                task_id: 700 + gen,
+                source: OpportunitySource::BlockScan,
+                stream_name: "block-scan".into(),
+                tier: HotPoolTier::HighPriority,
+                block_snapshot: Arc::clone(&snap),
+                state_diff_overlay: None,
+                r2_targets: Vec::new(),
+                seed_edge_ids: Vec::new(),
+                victim_context: None,
+                channel_hint: None,
+                target_block: Some(26_728_201),
+                received_at_ms: clock.now_unix_ms(),
+                cancel_token: Arc::new(AtomicBool::new(false)),
+            };
+            let _ = evaluator.evaluate_opportunity_task_detailed(&task, &ctx)?;
+            let sc = evaluator.seat_template_cache();
+            Ok(sc
+                .seat_keys()
+                .iter()
+                .find_map(|k| sc.get_seat(k)?.template.tail_conversion_edge_id.clone()))
+        };
+
+        // Case 1: With L0 gas_used (400k vs 70k) & next_base_fee_wei = 2 gwei -> picks low-gas pool!
+        let picked_net = run_case(
+            B256::repeat_byte(0xd1),
+            1,
+            400_000,
+            70_000,
+            2_000_000_000,
+            2_000_000_000,
+        )?;
+        assert_eq!(
+            picked_net.as_deref(),
+            Some("tail_low_gas_rate"),
+            "C13-2: best_weth_tail_for MUST pick lower-gas pool over marginally higher-rate high-gas pool"
+        );
+
+        // Case 2: next_base_fee_wei == 0 falls back to base_fee_per_gas_wei -> STILL picks low-gas pool!
+        let picked_bf_fallback = run_case(
+            B256::repeat_byte(0xd2),
+            2,
+            400_000,
+            70_000,
+            0,
+            2_000_000_000,
+        )?;
+        assert_eq!(
+            picked_bf_fallback.as_deref(),
+            Some("tail_low_gas_rate"),
+            "C13-2: base_fee_per_gas_wei fallback when next_base_fee_wei == 0 must pick low-gas pool"
+        );
+
+        // Case 3: When all candidates have gas_used == 0, smoothly degrades to exact ao/ai rate!
+        let picked_raw = run_case(
+            B256::repeat_byte(0xd3),
+            3,
+            0,
+            0,
+            2_000_000_000,
+            2_000_000_000,
+        )?;
+        assert_eq!(
+            picked_raw.as_deref(),
+            Some("tail_high_gas_rate"),
+            "C13-2: when all candidates have gas_used == 0, must degrade cleanly to exact ao/ai rate"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn c13_incumbent_route_monotonic_block_seq_guard() -> Result<(), String> {
+        let revm = Arc::new(RevmCoreInner::new_memory_only_inproc(hot_pool_threads())?);
+        let evaluator = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig::default(),
+            revm,
+            None,
+            None,
+            None,
+        );
+        let bh100 = B256::repeat_byte(0x10);
+        let bh101 = B256::repeat_byte(0x11);
+
+        // 1. Initial record at (block=100, seq=10).
+        assert!(evaluator.record_incumbent_route(
+            100,
+            bh100,
+            "bombora",
+            10,
+            vec!["e_b100_s10".into()],
+        ));
+        assert_eq!(
+            evaluator.incumbent_route_for(bh100, "bombora"),
+            Some(vec!["e_b100_s10".into()])
+        );
+
+        // 2. Older seq on same block (block=100, seq=9) MUST be rejected!
+        assert!(!evaluator.record_incumbent_route(
+            100,
+            bh100,
+            "bombora",
+            9,
+            vec!["e_stale_s9".into()],
+        ));
+        assert_eq!(
+            evaluator.incumbent_route_for(bh100, "bombora"),
+            Some(vec!["e_b100_s10".into()])
+        );
+
+        // 3. Same (block=100, seq=10) monotonic Wave 2 upgrade MUST be accepted!
+        assert!(evaluator.record_incumbent_route(
+            100,
+            bh100,
+            "bombora",
+            10,
+            vec!["e_b100_s10_wave2".into()],
+        ));
+        assert_eq!(
+            evaluator.incumbent_route_for(bh100, "bombora"),
+            Some(vec!["e_b100_s10_wave2".into()])
+        );
+
+        // 4. Newer seq on same block (block=100, seq=11) succeeds.
+        assert!(evaluator.record_incumbent_route(
+            100,
+            bh100,
+            "bombora",
+            11,
+            vec!["e_b100_s11".into()],
+        ));
+        assert_eq!(
+            evaluator.incumbent_route_for(bh100, "bombora"),
+            Some(vec!["e_b100_s11".into()])
+        );
+
+        // 5. Newer block (block=101, seq=1) succeeds and prunes block 100.
+        assert!(evaluator.record_incumbent_route(
+            101,
+            bh101,
+            "bombora",
+            1,
+            vec!["e_b101_s1".into()],
+        ));
+        assert_eq!(
+            evaluator.incumbent_route_for(bh101, "bombora"),
+            Some(vec!["e_b101_s1".into()])
+        );
+        assert_eq!(evaluator.incumbent_route_for(bh100, "bombora"), None);
+
+        // 6. Stale older block (block=100, seq=99) MUST be rejected for BOTH same stream and
+        //    other streams, NEVER overwriting or pruning block 101's incumbent!
+        assert!(!evaluator.record_incumbent_route(
+            100,
+            bh100,
+            "bombora",
+            99,
+            vec!["e_old_block_bombora".into()],
+        ));
+        assert!(!evaluator.record_incumbent_route(
+            100,
+            bh100,
+            "titan-eu",
+            99,
+            vec!["e_old_block_titan".into()],
+        ));
+        assert_eq!(
+            evaluator.incumbent_route_for(bh101, "bombora"),
+            Some(vec!["e_b101_s1".into()])
+        );
+        assert_eq!(evaluator.incumbent_route_for(bh100, "titan-eu"), None);
         Ok(())
     }
 }

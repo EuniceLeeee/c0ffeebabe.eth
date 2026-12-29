@@ -17,8 +17,9 @@ use std::sync::Arc;
 
 use alloy_primitives::{Address, U256};
 use mev_contracts::{
-    EntryMode, LiveSafetyConfig, OrderflowStreamKind, RebasedWall1xClock, ReplayTimingMode,
-    RuntimeClock, SystemClock, VirtualClock, WaveChannelKind,
+    EntryMode, LiveSafetyConfig, OpportunitySource, OrderflowStreamKind, RebasedWall1xClock,
+    ReplayTimingMode, RuntimeClock, SourceExecutionProfileTable, SystemClock, VirtualClock,
+    WaveChannelKind,
 };
 use mev_core::evaluator::ReplayDiscipline;
 use mev_streams::orderflow::replay::{load_tape_manifest, DEFAULT_PERSISTENT_TAPE_DIR};
@@ -244,6 +245,7 @@ pub struct ResolvedRuntimeConfig {
     pub fresh_prices: bool,
     pub anchor_block: u64,
     pub max_hops: u32,
+    pub source_profiles: SourceExecutionProfileTable,
     pub bribe_bps: u32,
     pub bribe_gas_basis: BribeGasBasis,
     pub profit_mode: ProfitModeKind,
@@ -298,6 +300,7 @@ impl ResolvedRuntimeConfig {
             "hasRpcUrl": self.rpc_url.is_some(),
             "freshPrices": self.fresh_prices,
             "maxHops": self.max_hops,
+            "sourceProfiles": self.source_profiles,
             "bribeBps": self.bribe_bps,
             "bribeGasBasis": format!("{:?}", self.bribe_gas_basis),
             "profitMode": self.profit_mode.as_str(),
@@ -317,6 +320,7 @@ struct SharedResolvedFields {
     allow_unpinned_release: bool,
     safety_config: LiveSafetyConfig,
     max_hops: u32,
+    source_profiles: SourceExecutionProfileTable,
     bribe_bps: u32,
     bribe_gas_basis: BribeGasBasis,
     profit_mode: ProfitModeKind,
@@ -721,12 +725,43 @@ fn resolve_shared_fields(
         },
     };
 
-    let eval_timeout_ms = match non_empty(env.get("SEARCHER_STATE_STREAM_EVAL_TIMEOUT_MS")) {
-        Some(v) => parse_u64_strict("SEARCHER_STATE_STREAM_EVAL_TIMEOUT_MS", &v)?,
+    let explicit_ss_eval_timeout = non_empty(env.get("SEARCHER_STATE_STREAM_EVAL_TIMEOUT_MS"));
+    let mut eval_timeout_ms = match explicit_ss_eval_timeout.as_deref() {
+        Some(v) => parse_u64_strict("SEARCHER_STATE_STREAM_EVAL_TIMEOUT_MS", v)?,
         None => 280,
     };
     if eval_timeout_ms == 0 {
         return Err("SEARCHER_STATE_STREAM_EVAL_TIMEOUT_MS must be > 0".to_string());
+    }
+
+    // Unified table-driven per-source execution profiles (`C13-2`).
+    // Precedence:
+    // 1. Canonical defaults (`StateStream`: 3 hops; `BlockScan`/`PublicMempool`/`MevShare`/`Servo`/`MevBlocker`/`Claim`: 6 hops).
+    // 2. Legacy overrides: explicit CLI `--max-hops` sets uniform `max_hops` across all 7 sources;
+    //    `SEARCHER_BLOCKSCAN_MAX_HOPS` adjusts only `BlockScan`; `SEARCHER_STATE_STREAM_EVAL_TIMEOUT_MS`
+    //    adjusts `StateStream.eval_budget_ms`.
+    // 3. Explicit per-source `SEARCHER_<SRC>_*` env overrides (`apply_env_overrides`) win over defaults & legacy vars.
+    let mut source_profiles = SourceExecutionProfileTable::default();
+    if let Some(h) = common.max_hops {
+        source_profiles = source_profiles.with_uniform_max_hops(h as usize);
+    } else if let Some(v) = non_empty(env.get("SEARCHER_BLOCKSCAN_MAX_HOPS")) {
+        let parsed = parse_u32_strict("SEARCHER_BLOCKSCAN_MAX_HOPS", &v)?;
+        let mut block_scan_profile = source_profiles.profile_for(OpportunitySource::BlockScan);
+        block_scan_profile.max_hops = parsed as usize;
+        source_profiles.set_profile(OpportunitySource::BlockScan, block_scan_profile);
+    }
+    if explicit_ss_eval_timeout.is_some() {
+        let mut ss_profile = source_profiles.profile_for(OpportunitySource::StateStream);
+        ss_profile.eval_budget_ms = eval_timeout_ms;
+        source_profiles.set_profile(OpportunitySource::StateStream, ss_profile);
+    }
+    let searcher_env_map: BTreeMap<String, String> =
+        env.keys_with_prefix("SEARCHER_").into_iter().collect();
+    source_profiles.apply_env_overrides(&searcher_env_map)?;
+    if explicit_ss_eval_timeout.is_none() {
+        eval_timeout_ms = source_profiles
+            .profile_for(OpportunitySource::StateStream)
+            .eval_budget_ms;
     }
 
     let slot_cutoff_grace_ms = match non_empty(env.get("SEARCHER_STATE_STREAM_SLOT_CUTOFF_GRACE_MS")) {
@@ -887,6 +922,7 @@ fn resolve_shared_fields(
         allow_unpinned_release,
         safety_config,
         max_hops,
+        source_profiles,
         bribe_bps,
         bribe_gas_basis,
         profit_mode,
@@ -1113,7 +1149,8 @@ pub fn resolve_live_config(args: &LiveArgs, env: &dyn EnvSource) -> Result<Resol
     let mdbx_path = args
         .mdbx_path
         .clone()
-        .or_else(|| non_empty(env.get("SEARCHER_RETH_MDBX_PATH")).map(PathBuf::from));
+        .or_else(|| non_empty(env.get("SEARCHER_RETH_MDBX_PATH")).map(PathBuf::from))
+        .or_else(|| non_empty(env.get("RETH_MDBX_PATH")).map(PathBuf::from));
     let orderflow_journal_dir = args
         .orderflow_journal_dir
         .clone()
@@ -1189,6 +1226,7 @@ pub fn resolve_live_config(args: &LiveArgs, env: &dyn EnvSource) -> Result<Resol
         fresh_prices,
         anchor_block: 0,
         max_hops: shared.max_hops,
+        source_profiles: shared.source_profiles,
         bribe_bps: shared.bribe_bps,
         bribe_gas_basis: shared.bribe_gas_basis,
         profit_mode: shared.profit_mode,
@@ -1485,6 +1523,18 @@ pub fn resolve_replay_config(
         .or_else(|| non_empty(env.get("SEARCHER_LIVE_SESSION_ID")))
         .unwrap_or_else(|| format!("replay-{}", mev_core::telemetry::new_run_uuid()));
 
+    let replay_mdbx_path = if package_b_state_fixture.is_some() {
+        None
+    } else {
+        args.mdbx_path
+            .clone()
+            .or_else(|| {
+                non_empty(env.get("SEARCHER_RETH_MDBX_PATH"))
+                    .or_else(|| non_empty(env.get("RETH_MDBX_PATH")))
+                    .map(PathBuf::from)
+            })
+    };
+
     Ok(ResolvedRuntimeConfig {
         entry_mode: EntryMode::Replay,
         run_dir: shared.run_dir,
@@ -1514,7 +1564,7 @@ pub fn resolve_replay_config(
         seed_continuation_dir,
         package_b_state_fixture,
         recent_100b_logs_fixture,
-        mdbx_path: None,
+        mdbx_path: replay_mdbx_path,
         enabled_streams: ALL_ORDERFLOW_STREAMS.to_vec(),
         enabled_channels: vec![WaveChannelKind::DryRun],
         bounded_live_session_path: None,
@@ -1545,6 +1595,7 @@ pub fn resolve_replay_config(
         fresh_prices: false,
         anchor_block: args.target_block.or(args.from_block).unwrap_or(0),
         max_hops: shared.max_hops,
+        source_profiles: shared.source_profiles,
         bribe_bps: shared.bribe_bps,
         bribe_gas_basis: shared.bribe_gas_basis,
         profit_mode: shared.profit_mode,
@@ -1769,6 +1820,7 @@ pub fn resolve_accept_config(
         fresh_prices: false,
         anchor_block,
         max_hops: shared.max_hops,
+        source_profiles: shared.source_profiles,
         bribe_bps: shared.bribe_bps,
         bribe_gas_basis: shared.bribe_gas_basis,
         profit_mode: shared.profit_mode,
@@ -1834,5 +1886,179 @@ mod c61_defaults_tests {
             err.contains("SEARCHER_STATE_STREAM_MAX_PROBE_EDGES") && err.contains("> 0"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn c13_env_config_parses_per_source_execution_profiles() {
+        let cli = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            "/tmp/c13-profiles-test",
+            "--release-dir",
+            "/tmp/c13-release",
+            "--expected-release-sha256",
+            "f455f6fd8ae18fac99ca4966c14bc75ece73e6ac0275ad1bda9408ad5e0af291",
+            "--dry-run",
+        ])
+        .expect("parse live args");
+        let Command::Live(live_args) = cli.command else {
+            panic!("expected live command");
+        };
+
+        // 1. Canonical defaults: StateStream=3 hops; all other 6 sources=6 hops.
+        let resolved_default =
+            resolve_live_config(&live_args, &MapEnv::default()).expect("resolve defaults");
+        let ss = resolved_default
+            .source_profiles
+            .profile_for(OpportunitySource::StateStream);
+        assert_eq!(ss.max_hops, 3);
+        assert_eq!(ss.eval_budget_ms, 280);
+        assert_eq!(ss.r2_budget_ms, 80);
+        assert_eq!(ss.enum_budget_ms, 60);
+        assert_eq!(ss.r3a_budget_ms, 120);
+        assert_eq!(ss.queue_deadline_ms, 0);
+
+        for src in [
+            OpportunitySource::MevShare,
+            OpportunitySource::Servo,
+            OpportunitySource::MevBlocker,
+        ] {
+            let p = resolved_default.source_profiles.profile_for(src);
+            assert_eq!(p.max_hops, 6);
+            assert_eq!(p.eval_budget_ms, 400);
+            assert_eq!(p.r2_budget_ms, 120);
+            assert_eq!(p.enum_budget_ms, 150);
+            assert_eq!(p.r3a_budget_ms, 150);
+            assert_eq!(p.queue_deadline_ms, 400);
+        }
+        for src in [OpportunitySource::PublicMempool, OpportunitySource::Claim] {
+            let p = resolved_default.source_profiles.profile_for(src);
+            assert_eq!(p.max_hops, 6);
+            assert_eq!(p.eval_budget_ms, 600);
+            assert_eq!(p.r2_budget_ms, 150);
+            assert_eq!(p.enum_budget_ms, 200);
+            assert_eq!(p.r3a_budget_ms, 250);
+            assert_eq!(p.queue_deadline_ms, 500);
+        }
+        let bs = resolved_default
+            .source_profiles
+            .profile_for(OpportunitySource::BlockScan);
+        assert_eq!(bs.max_hops, 6);
+        assert_eq!(bs.eval_budget_ms, 3000);
+        assert_eq!(bs.r2_budget_ms, 0);
+        assert_eq!(bs.enum_budget_ms, 1500);
+        assert_eq!(bs.r3a_budget_ms, 1500);
+        assert_eq!(bs.queue_deadline_ms, 0);
+
+        // 2. Per-source env overrides + backward-compatible legacy eval timeout.
+        let custom_env = MapEnv::default()
+            .with("SEARCHER_STATE_STREAM_MAX_HOPS", "4")
+            .with("SEARCHER_STATE_STREAM_R2_BUDGET_MS", "95")
+            .with("SEARCHER_STATE_STREAM_EVAL_TIMEOUT_MS", "350")
+            .with("SEARCHER_BLOCK_SCAN_EVAL_BUDGET_MS", "4500")
+            .with("SEARCHER_PUBLIC_MEMPOOL_QUEUE_DEADLINE_MS", "750");
+        let resolved_custom =
+            resolve_live_config(&live_args, &custom_env).expect("resolve custom env");
+        let ss_c = resolved_custom
+            .source_profiles
+            .profile_for(OpportunitySource::StateStream);
+        assert_eq!(ss_c.max_hops, 4);
+        assert_eq!(ss_c.r2_budget_ms, 95);
+        assert_eq!(ss_c.eval_budget_ms, 350);
+        assert_eq!(resolved_custom.state_stream_eval_timeout_ms, 350);
+        assert_eq!(
+            resolved_custom
+                .source_profiles
+                .profile_for(OpportunitySource::BlockScan)
+                .eval_budget_ms,
+            4500
+        );
+        assert_eq!(
+            resolved_custom
+                .source_profiles
+                .profile_for(OpportunitySource::PublicMempool)
+                .queue_deadline_ms,
+            750
+        );
+
+        // 3. Explicit CLI `--max-hops` sets uniform max_hops across all sources unless per-source env overrides.
+        let cli_hops = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            "/tmp/c13-profiles-hops",
+            "--release-dir",
+            "/tmp/c13-release",
+            "--expected-release-sha256",
+            "f455f6fd8ae18fac99ca4966c14bc75ece73e6ac0275ad1bda9408ad5e0af291",
+            "--dry-run",
+            "--max-hops",
+            "5",
+        ])
+        .expect("parse live --max-hops 5");
+        let Command::Live(live_hops_args) = cli_hops.command else {
+            panic!("expected live");
+        };
+        let resolved_hops =
+            resolve_live_config(&live_hops_args, &MapEnv::default()).expect("resolve --max-hops");
+        assert_eq!(
+            resolved_hops
+                .source_profiles
+                .profile_for(OpportunitySource::StateStream)
+                .max_hops,
+            5
+        );
+        assert_eq!(
+            resolved_hops
+                .source_profiles
+                .profile_for(OpportunitySource::BlockScan)
+                .max_hops,
+            5
+        );
+
+        // 4. Invalid per-source profile env fails closed.
+        let bad_env = MapEnv::default().with("SEARCHER_STATE_STREAM_MAX_HOPS", "7");
+        let bad_err = resolve_live_config(&live_args, &bad_env)
+            .err()
+            .expect("invalid max_hops must fail closed");
+        assert!(bad_err.contains("SEARCHER_STATE_STREAM_MAX_HOPS"), "{bad_err}");
+
+        // 5. Replay `RETH_MDBX_PATH` resolution: honored when provided without offline SQLite fixture,
+        //    and `None` when omitted or when `--package-b-state-fixture` is set.
+        let replay_cli = Cli::try_parse_from([
+            "mev-searcher",
+            "replay",
+            "--run-dir",
+            "/tmp/c13-replay-mdbx",
+        ])
+        .expect("parse replay args");
+        let Command::Replay(replay_args) = replay_cli.command else {
+            panic!("expected replay command");
+        };
+        let r_none =
+            resolve_replay_config(&replay_args, &MapEnv::default()).expect("replay no mdbx");
+        assert!(r_none.mdbx_path.is_none());
+
+        let mdbx_env = MapEnv::default().with("RETH_MDBX_PATH", "/var/lib/reth/db");
+        let r_mdbx =
+            resolve_replay_config(&replay_args, &mdbx_env).expect("replay with RETH_MDBX_PATH");
+        assert_eq!(r_mdbx.mdbx_path, Some(PathBuf::from("/var/lib/reth/db")));
+
+        let replay_sqlite_cli = Cli::try_parse_from([
+            "mev-searcher",
+            "replay",
+            "--run-dir",
+            "/tmp/c13-replay-sqlite",
+            "--package-b-state-fixture",
+            "/tmp/offline-fixture",
+        ])
+        .expect("parse replay with sqlite fixture");
+        let Command::Replay(replay_sqlite_args) = replay_sqlite_cli.command else {
+            panic!("expected replay command");
+        };
+        let r_sqlite = resolve_replay_config(&replay_sqlite_args, &mdbx_env)
+            .expect("replay with sqlite fixture ignores RETH_MDBX_PATH");
+        assert!(r_sqlite.mdbx_path.is_none());
     }
 }

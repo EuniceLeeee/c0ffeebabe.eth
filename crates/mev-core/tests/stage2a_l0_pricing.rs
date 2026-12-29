@@ -901,6 +901,7 @@ fn stage2a_2_incremental_pricing_0_wei_reprobe_partial_fill_ratios_disabled_and_
                     evm_revert_observed: false,
                     unsupported: false,
                     disable_for_run: false,
+                    gas_used: 0,
                 })
             } else if req.edge_id == EDGE_CURVE_3POOL_DAI_USDC {
                 Ok(EdgeProbeResult {
@@ -910,6 +911,7 @@ fn stage2a_2_incremental_pricing_0_wei_reprobe_partial_fill_ratios_disabled_and_
                     evm_revert_observed: false,
                     unsupported: false,
                     disable_for_run: false,
+                    gas_used: 0,
                 })
             } else if req.edge_id == "edge-native-eth-wrap" {
                 Ok(EdgeProbeResult {
@@ -919,6 +921,7 @@ fn stage2a_2_incremental_pricing_0_wei_reprobe_partial_fill_ratios_disabled_and_
                     evm_revert_observed: false,
                     unsupported: false,
                     disable_for_run: false,
+                    gas_used: 0,
                 })
             } else if req.edge_id == "edge-partial-fill" {
                 // Only 98% spent -> MUST be rejected by <99% partial-fill filter!
@@ -929,6 +932,7 @@ fn stage2a_2_incremental_pricing_0_wei_reprobe_partial_fill_ratios_disabled_and_
                     evm_revert_observed: false,
                     unsupported: false,
                     disable_for_run: false,
+                    gas_used: 0,
                 })
             } else {
                 Ok(EdgeProbeResult {
@@ -938,6 +942,7 @@ fn stage2a_2_incremental_pricing_0_wei_reprobe_partial_fill_ratios_disabled_and_
                     evm_revert_observed: true,
                     unsupported: false,
                     disable_for_run: true,
+                    gas_used: 0,
                 })
             }
         }
@@ -1521,6 +1526,7 @@ fn stage2a_4_zero_copy_static_topology_and_cutover_under_20ms() {
                 evm_revert_observed: false,
                 unsupported: false,
                 disable_for_run: false,
+                gas_used: 0,
             })
         }
     }
@@ -2212,6 +2218,7 @@ fn e2e_1_two_block_incremental_pricing_to_unified_enum_table() {
                     evm_revert_observed: false,
                     unsupported: false,
                     disable_for_run: false,
+                    gas_used: 0,
                 }),
                 Some(Err(msg)) => Err(msg.clone()),
                 None => Ok(EdgeProbeResult {
@@ -2221,6 +2228,7 @@ fn e2e_1_two_block_incremental_pricing_to_unified_enum_table() {
                     evm_revert_observed: true,
                     unsupported: false,
                     disable_for_run: false,
+                    gas_used: 0,
                 }),
             }
         }
@@ -2487,6 +2495,7 @@ fn p0_03_unvalued_5hop_raw_quotes_preserved_without_weth_marks() {
                 evm_revert_observed: false,
                 unsupported: false,
                 disable_for_run: false,
+                gas_used: 0,
             })
         }
     }
@@ -2604,6 +2613,7 @@ fn e2e_6_l0_multi_block_fork_strict_parent_continuity_and_catchup() {
                 evm_revert_observed: false,
                 unsupported: false,
                 disable_for_run: false,
+                gas_used: 0,
             })
         }
     }
@@ -2971,6 +2981,7 @@ fn p0_09_passive_extra_address_and_invalidations_fallbacks_propagate_to_l0() {
                 evm_revert_observed: false,
                 unsupported: false,
                 disable_for_run: false,
+                gas_used: 0,
             })
         }
     }
@@ -3054,6 +3065,7 @@ fn p1_01_indeterminate_balance_of_read_and_missing_amount_spent_rejected() {
                 evm_revert_observed: false,
                 unsupported: false,
                 disable_for_run: false,
+                gas_used: 0,
             })
         }
     }
@@ -3355,6 +3367,7 @@ fn u1_g1_26697968_pass2_pejak_non_downgrade() {
                 evm_revert_observed: false,
                 unsupported: false,
                 disable_for_run: false,
+                gas_used: 0,
             })
         }
     }
@@ -3527,6 +3540,7 @@ fn u1_g2_26708589_large_amount_revert_non_fallback() {
                     evm_revert_observed: false,
                     unsupported: false,
                     disable_for_run: false,
+                    gas_used: 0,
                 }),
                 "aave-pejak-micro" => Ok(EdgeProbeResult {
                     amount_in_raw: req.amount_in_raw,
@@ -3535,6 +3549,7 @@ fn u1_g2_26708589_large_amount_revert_non_fallback() {
                     evm_revert_observed: false,
                     unsupported: false,
                     disable_for_run: false,
+                    gas_used: 0,
                 }),
                 "weth-usdc" | "usdc-mid" | "mid-usdt" => Ok(EdgeProbeResult {
                     amount_in_raw: req.amount_in_raw,
@@ -3543,6 +3558,7 @@ fn u1_g2_26708589_large_amount_revert_non_fallback() {
                     evm_revert_observed: false,
                     unsupported: false,
                     disable_for_run: false,
+                    gas_used: 0,
                 }),
                 "usdt-pejak-large" => Ok(EdgeProbeResult {
                     amount_in_raw: req.amount_in_raw,
@@ -3551,6 +3567,7 @@ fn u1_g2_26708589_large_amount_revert_non_fallback() {
                     evm_revert_observed: false,
                     unsupported: false,
                     disable_for_run: false,
+                    gas_used: 0,
                 }),
                 "pejak-usdt" => {
                     self.probed_pejak_usdt_amounts
@@ -3566,6 +3583,7 @@ fn u1_g2_26708589_large_amount_revert_non_fallback() {
                             evm_revert_observed: false,
                             unsupported: false,
                             disable_for_run: false,
+                            gas_used: 0,
                         })
                     } else if self.partial_fill_mode {
                         // 4.36% partial fill at 16,306,315 PEJAK -> MUST reject!
@@ -3577,6 +3595,7 @@ fn u1_g2_26708589_large_amount_revert_non_fallback() {
                             evm_revert_observed: false,
                             unsupported: false,
                             disable_for_run: false,
+                            gas_used: 0,
                         })
                     } else {
                         // Hard EVM revert (insufficient liquidity) at 16,306,315 PEJAK!
@@ -3587,6 +3606,7 @@ fn u1_g2_26708589_large_amount_revert_non_fallback() {
                             evm_revert_observed: true,
                             unsupported: false,
                             disable_for_run: false,
+                            gas_used: 0,
                         })
                     }
                 }
@@ -3766,6 +3786,7 @@ fn u1_g3_non_cascading_and_three_fact_integrity() {
                 evm_revert_observed: false,
                 unsupported: false,
                 disable_for_run: false,
+                gas_used: 0,
             })
         }
     }
@@ -3981,6 +4002,7 @@ fn u1_g4_stratified_same_pool_single_pool_token() {
                 evm_revert_observed: false,
                 unsupported: false,
                 disable_for_run: false,
+                gas_used: 0,
             })
         }
     }
@@ -4134,6 +4156,7 @@ fn u1_g5_default_0_02_weth_and_reorg_rollback_token_ref_amounts() {
                 evm_revert_observed: false,
                 unsupported: false,
                 disable_for_run: false,
+                gas_used: 0,
             })
         }
     }

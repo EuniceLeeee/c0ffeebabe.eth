@@ -151,6 +151,8 @@ struct EthSendBundleParam<'a> {
     block_number: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     replacement_uuid: Option<&'a str>,
+    #[serde(rename = "replacementSeqNumber", skip_serializing_if = "Option::is_none")]
+    pub replacement_seq_number: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reverting_tx_hashes: Option<&'a [String]>,
 }
@@ -198,15 +200,46 @@ pub fn shape_builder_bundle_json_rpc(
     supports_replacement_uuid: bool,
     supports_reverting_tx_hashes: bool,
 ) -> Result<Option<String>, String> {
+    shape_builder_bundle_json_rpc_with_seq(
+        txs,
+        block_number_hex,
+        replacement_uuid,
+        None,
+        reverting_tx_hashes,
+        supports_replacement_uuid,
+        supports_reverting_tx_hashes,
+    )
+}
+
+/// Shapes a builder `eth_sendBundle` JSON-RPC 2.0 wire payload with optional monotonic
+/// `replacementSeqNumber` (anti-reorder protection for builders supporting `replacementUuid`,
+/// such as Titan). Emits `"replacementSeqNumber"` only when `supports_replacement_uuid` is `true`,
+/// `replacement_uuid` is non-empty, and `replacement_seq_number` is `Some(seq)`.
+pub fn shape_builder_bundle_json_rpc_with_seq(
+    txs: &[String],
+    block_number_hex: &str,
+    replacement_uuid: Option<&str>,
+    replacement_seq_number: Option<u64>,
+    reverting_tx_hashes: Option<&[String]>,
+    supports_replacement_uuid: bool,
+    supports_reverting_tx_hashes: bool,
+) -> Result<Option<String>, String> {
     if !supports_reverting_tx_hashes && reverting_tx_hashes.is_some_and(|v| !v.is_empty()) {
         return Ok(None);
     }
     let omit_uuid = !supports_replacement_uuid;
     let omit_rev = !supports_reverting_tx_hashes;
+    let effective_uuid = if omit_uuid { None } else { replacement_uuid };
+    let effective_seq = if effective_uuid.is_some_and(|s| !s.is_empty()) {
+        replacement_seq_number
+    } else {
+        None
+    };
     let param = EthSendBundleParam {
         txs,
         block_number: block_number_hex,
-        replacement_uuid: if omit_uuid { None } else { replacement_uuid },
+        replacement_uuid: effective_uuid,
+        replacement_seq_number: effective_seq,
         reverting_tx_hashes: if omit_rev { None } else { reverting_tx_hashes },
     };
     let req = JsonRpcRequest {
@@ -288,6 +321,7 @@ pub fn encode_mev_blocker_send_bundle_json_rpc(
         txs,
         block_number: &block_hex,
         replacement_uuid: replacement_uuid.filter(|s| !s.is_empty()),
+        replacement_seq_number: None,
         reverting_tx_hashes: None,
     };
     let req = JsonRpcRequest {
@@ -336,6 +370,7 @@ pub fn encode_servo_send_bundle_json_rpc(
         txs: &txs,
         block_number: &block_hex,
         replacement_uuid: replacement_uuid.filter(|s| !s.is_empty()),
+        replacement_seq_number: None,
         reverting_tx_hashes: None,
     };
     let req = JsonRpcRequest {
@@ -354,6 +389,22 @@ pub fn build_safe_state_stream_bundle_json_rpc(
     target_block: u64,
     replacement_uuid: Option<&str>,
 ) -> Result<String, String> {
+    build_safe_state_stream_bundle_json_rpc_with_seq(
+        signed_arb_raw_tx,
+        target_block,
+        replacement_uuid,
+        None,
+    )
+}
+
+/// Encodes atomic 1-tx State-Stream `eth_sendBundle` (strictly forbidding `revertingTxHashes`)
+/// with optional monotonic `replacementSeqNumber` when `replacement_uuid` is present.
+pub fn build_safe_state_stream_bundle_json_rpc_with_seq(
+    signed_arb_raw_tx: &str,
+    target_block: u64,
+    replacement_uuid: Option<&str>,
+    replacement_seq_number: Option<u64>,
+) -> Result<String, String> {
     if !is_raw_tx_hex(signed_arb_raw_tx) {
         return Err("state-stream bundle requires signedArbRawTx".to_string());
     }
@@ -367,10 +418,17 @@ pub fn build_safe_state_stream_bundle_json_rpc(
     }
     let txs = [signed_arb_raw_tx.to_string()];
     let block_hex = format!("0x{target_block:x}");
+    let effective_uuid = replacement_uuid.filter(|s| !s.is_empty());
+    let effective_seq = if effective_uuid.is_some() {
+        replacement_seq_number
+    } else {
+        None
+    };
     let param = EthSendBundleParam {
         txs: &txs,
         block_number: &block_hex,
-        replacement_uuid: replacement_uuid.filter(|s| !s.is_empty()),
+        replacement_uuid: effective_uuid,
+        replacement_seq_number: effective_seq,
         reverting_tx_hashes: None,
     };
     let req = JsonRpcRequest {
@@ -1316,4 +1374,122 @@ pub fn sign_eip1559_and_flashbots_header(
 /// Parses an address string strictly (0x + 40 hex chars).
 pub fn parse_address_hex(raw: &str) -> Result<Address, String> {
     Address::from_str(raw.trim()).map_err(|e| format!("invalid address '{raw}': {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn c13_titan_wire_bundle_emits_monotonic_replacement_seq_number() {
+        let raw_tx = "0x02f8700181e2843b9aca008504a817c800830493e09411111111111111111111111111111111111111118084deadbeefc080a01111111111111111111111111111111111111111111111111111111111111111a02222222222222222222222222222222222222222222222222222222222222222";
+        let target_block = 26_733_421u64;
+        let wire_uuid =
+            encode_builder_wire_replacement_uuid("state-stream:titan-eu:26733421", "state-stream");
+
+        // 1. Backward-compatible encoders (seq = None) MUST omit `replacementSeqNumber`.
+        let legacy_ss = build_safe_state_stream_bundle_json_rpc(raw_tx, target_block, Some(&wire_uuid))
+            .expect("legacy state-stream json");
+        assert!(
+            !legacy_ss.contains("replacementSeqNumber"),
+            "None seq must omit replacementSeqNumber: {legacy_ss}"
+        );
+        assert!(legacy_ss.contains(&format!(r#""replacementUuid":"{wire_uuid}""#)));
+
+        let txs = vec![raw_tx.to_string()];
+        let block_hex = format!("0x{target_block:x}");
+        let legacy_builder = shape_builder_bundle_json_rpc(
+            &txs,
+            &block_hex,
+            Some(&wire_uuid),
+            None,
+            true,
+            true,
+        )
+        .expect("legacy builder json")
+        .expect("some payload");
+        assert!(
+            !legacy_builder.contains("replacementSeqNumber"),
+            "legacy shape_builder_bundle_json_rpc must omit replacementSeqNumber: {legacy_builder}"
+        );
+
+        // 2. Monotonic replacementSeqNumber on Titan State-Stream atomic bundles (1 < 2 < 3).
+        let mut prev_seq = 0u64;
+        for seq in [1u64, 2, 3] {
+            let body = build_safe_state_stream_bundle_json_rpc_with_seq(
+                raw_tx,
+                target_block,
+                Some(&wire_uuid),
+                Some(seq),
+            )
+            .expect("state-stream json with seq");
+            let parsed: serde_json::Value =
+                serde_json::from_str(&body).expect("valid JSON-RPC payload");
+            let param = &parsed["params"][0];
+            assert_eq!(param["replacementUuid"].as_str(), Some(wire_uuid.as_str()));
+            let got_seq = param["replacementSeqNumber"]
+                .as_u64()
+                .expect("replacementSeqNumber u64 must be present");
+            assert_eq!(got_seq, seq);
+            assert!(got_seq > prev_seq, "replacementSeqNumber must strictly increase");
+            prev_seq = got_seq;
+        }
+
+        // 3. Monotonic replacementSeqNumber on shaped builder bundles when uuid & support present.
+        let shaped_with_seq = shape_builder_bundle_json_rpc_with_seq(
+            &txs,
+            &block_hex,
+            Some(&wire_uuid),
+            Some(42),
+            None,
+            true,
+            true,
+        )
+        .expect("shaped with seq")
+        .expect("some payload");
+        let parsed_shaped: serde_json::Value =
+            serde_json::from_str(&shaped_with_seq).expect("valid JSON-RPC");
+        assert_eq!(
+            parsed_shaped["params"][0]["replacementSeqNumber"].as_u64(),
+            Some(42)
+        );
+        assert_eq!(
+            parsed_shaped["params"][0]["replacementUuid"].as_str(),
+            Some(wire_uuid.as_str())
+        );
+
+        // 4. Omit `replacementSeqNumber` when `replacement_uuid` is None/empty or unsupported!
+        let no_uuid_ss =
+            build_safe_state_stream_bundle_json_rpc_with_seq(raw_tx, target_block, None, Some(99))
+                .expect("no uuid ss");
+        assert!(
+            !no_uuid_ss.contains("replacementSeqNumber"),
+            "missing replacementUuid must omit replacementSeqNumber: {no_uuid_ss}"
+        );
+        let empty_uuid_ss = build_safe_state_stream_bundle_json_rpc_with_seq(
+            raw_tx,
+            target_block,
+            Some(""),
+            Some(99),
+        )
+        .expect("empty uuid ss");
+        assert!(!empty_uuid_ss.contains("replacementSeqNumber"));
+
+        let unsupported_builder = shape_builder_bundle_json_rpc_with_seq(
+            &txs,
+            &block_hex,
+            Some(&wire_uuid),
+            Some(99),
+            None,
+            false,
+            true,
+        )
+        .expect("unsupported builder")
+        .expect("some payload");
+        assert!(
+            !unsupported_builder.contains("replacementUuid")
+                && !unsupported_builder.contains("replacementSeqNumber"),
+            "builder without replacementUuid support must omit both fields: {unsupported_builder}"
+        );
+    }
 }

@@ -1129,6 +1129,7 @@ fn e2e_2_ready_static_topology_to_block_snapshot_erc4626_protocol_repeat() -> Re
                 evm_revert_observed: false,
                 unsupported: false,
                 disable_for_run: false,
+                gas_used: 0,
             })
         }
     }

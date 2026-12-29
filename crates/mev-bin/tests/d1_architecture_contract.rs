@@ -1812,6 +1812,7 @@ fn g05_production_assembly_l0_002weth_r2_revm_multihop_coldstart_and_fail_closed
                     evm_revert_observed: false,
                     unsupported: false,
                     disable_for_run: false,
+                    gas_used: 0,
                 });
             }
             Ok(EdgeProbeResult {
@@ -1821,6 +1822,7 @@ fn g05_production_assembly_l0_002weth_r2_revm_multihop_coldstart_and_fail_closed
                 evm_revert_observed: false,
                 unsupported: false,
                 disable_for_run: false,
+                gas_used: 0,
             })
         }
     }
