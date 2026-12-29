@@ -89,7 +89,7 @@ use mev_selector_vm::declarative_execution::{
     DeclarativeExecutionOptions, RuntimeAmountProgram, RuntimeCallOptions, RuntimeMathOp,
 };
 use mev_selector_vm::declarative_values::DeclVal;
-use mev_selector_vm::definition::SelectorNativeCatalog;
+use mev_selector_vm::definition::{LoadedSelectorProgram, SelectorNativeCatalog};
 use mev_selector_vm::domains::{build_declarative_claim_proof_request, ClaimProofRequestInput};
 use mev_selector_vm::read_flow::{
     evaluate_read_flow_step, finalize_read_flow, validate_declarative_read_flow,
@@ -279,6 +279,58 @@ fn insert_nested_decl_val(
     }
 }
 
+/// Returns `true` iff `candidate` ends with `target` separated by a namespace delimiter (`/` or `:`),
+/// strictly rejecting hyphen-prefixed distinct protocol names (e.g., `"pancake-v3-swap"` vs `"v3-swap"`).
+fn is_delimited_program_suffix_match(candidate: &str, target: &str) -> bool {
+    !target.is_empty()
+        && candidate
+            .strip_suffix(target)
+            .is_some_and(|head| head.ends_with('/') || head.ends_with(':'))
+}
+
+fn matches_preferred_program_id(program_id: &str, pref: &str) -> bool {
+    program_id == pref
+        || is_delimited_program_suffix_match(pref, program_id)
+        || is_delimited_program_suffix_match(program_id, pref)
+}
+
+/// Orders execution programs by strict preference tiers:
+/// 1. Tier 1: Exact `program_id == pref` match FIRST;
+/// 2. Tier 2: Delimiter-bounded namespace suffix ONLY (`/` or `:`);
+/// 3. Tier 3: Remaining programs in deterministic original order.
+fn order_preferred_execution_programs<'a>(
+    exec_progs: &[&'a LoadedSelectorProgram],
+    preferred_program_id: Option<&str>,
+) -> Vec<&'a LoadedSelectorProgram> {
+    let mut ordered = Vec::with_capacity(exec_progs.len());
+    if let Some(pref) = preferred_program_id.map(str::trim).filter(|s| !s.is_empty()) {
+        for &p in exec_progs {
+            if p.program_id == pref {
+                ordered.push(p);
+            }
+        }
+        for &p in exec_progs {
+            if !ordered
+                .iter()
+                .any(|existing| existing.program_id == p.program_id)
+                && (is_delimited_program_suffix_match(pref, &p.program_id)
+                    || is_delimited_program_suffix_match(&p.program_id, pref))
+            {
+                ordered.push(p);
+            }
+        }
+    }
+    for &p in exec_progs {
+        if !ordered
+            .iter()
+            .any(|existing| existing.program_id == p.program_id)
+        {
+            ordered.push(p);
+        }
+    }
+    ordered
+}
+
 /// Compiles a single declarative selector-native execution leg for any Ready edge using
 /// `SelectorNativeCatalog`, `ReadyEdgeMeta` (`observed_params`, `pool_id`, `hook_data`), and
 /// learned `program_bindings`.
@@ -418,22 +470,7 @@ pub fn compile_ready_edge_runtime_program(
         insert_nested_decl_path(&mut input, k, v);
     }
 
-    let mut ordered = Vec::with_capacity(exec_progs.len());
-    if let Some(pref) = preferred_program_id {
-        for p in &exec_progs {
-            if p.program_id == pref
-                || pref.ends_with(&p.program_id)
-                || p.program_id.ends_with(pref)
-            {
-                ordered.push(*p);
-            }
-        }
-    }
-    for p in &exec_progs {
-        if !ordered.iter().any(|existing| existing.program_id == p.program_id) {
-            ordered.push(*p);
-        }
-    }
+    let ordered = order_preferred_execution_programs(&exec_progs, preferred_program_id);
 
     let opts = DeclarativeExecutionOptions {
         streamline_exact_clear_approval: true,
@@ -1946,25 +1983,7 @@ pub fn compile_claim_runtime_program(
         metadata_json,
     );
 
-    let mut ordered = Vec::with_capacity(exec_progs.len());
-    if let Some(pref) = preferred_program_id {
-        for p in &exec_progs {
-            if p.program_id == pref
-                || pref.ends_with(&p.program_id)
-                || p.program_id.ends_with(pref)
-            {
-                ordered.push(*p);
-            }
-        }
-    }
-    for p in &exec_progs {
-        if !ordered
-            .iter()
-            .any(|existing| existing.program_id == p.program_id)
-        {
-            ordered.push(*p);
-        }
-    }
+    let ordered = order_preferred_execution_programs(&exec_progs, preferred_program_id);
 
     let opts = DeclarativeExecutionOptions {
         streamline_exact_clear_approval: true,
@@ -2459,12 +2478,13 @@ impl ReadyClaimOpportunityProvider {
             .ok_or_else(|| format!("claim selector family not found: {sel_lower}"))?;
         let exec_progs = family.execution_programs();
         let prog = matched_program_id
+            .map(str::trim)
+            .filter(|pid| !pid.is_empty())
             .and_then(|pid| {
-                exec_progs.iter().copied().find(|p| {
-                    p.program_id == pid
-                        || pid.ends_with(&p.program_id)
-                        || p.program_id.ends_with(pid)
-                })
+                order_preferred_execution_programs(&exec_progs, Some(pid))
+                    .into_iter()
+                    .next()
+                    .filter(|p| matches_preferred_program_id(&p.program_id, pid))
             })
             .or_else(|| {
                 exec_progs.iter().copied().find(|p| {
@@ -4013,7 +4033,7 @@ fn build_frame_overlay_for_bundle(
         return Ok(BuiltOverlayArtifacts {
             built: BuiltFrameOverlay::BlockScan,
             active_quote_map: HashMap::new(),
-            effective_disabled: BTreeSet::new(),
+            effective_disabled: self_heal_disabled_set.clone(),
             frame_extra_marks: BTreeMap::new(),
             enum_overlay_us: 0,
         });
@@ -5562,15 +5582,24 @@ impl UnifiedOpportunityEvaluator {
 
         // Map emitted logs & touched addresses -> candidate edges via `TouchIndex` and/or `StateStreamAddressIndex`.
         let standby_edges = &bundle.snapshot.static_topology.standby_edge_ids;
+        let static_topology = &bundle.snapshot.static_topology;
+        let weth_address = self.config.weth_address;
         let mut candidate_edges: BTreeSet<String> = BTreeSet::new();
         let mut add_if_known = |eid: &str| {
             if !standby_edges.contains(eid) && table.edge_slot(eid).is_some() {
+                if let Some(&eidx) = static_topology.edge_index_by_id.get(eid) {
+                    // Constant 1:1 native wrap/unwrap pool (`WETH.deposit` / `WETH.withdraw`) is
+                    // never repriced by a victim tx and must never become a victim-touched candidate.
+                    if static_topology.edges[eidx].pool_address == weth_address {
+                        return;
+                    }
+                }
                 candidate_edges.insert(eid.to_string());
             }
         };
 
         if let Some(ref tidx) = self.touch_index {
-            let matched = tidx.match_block_logs(&r1.logs, Some(&touched_addr_vec));
+            let matched = tidx.match_block_logs_canonical_l0(&r1.logs, None);
             for eid in matched
                 .direct_public_legs
                 .iter()
@@ -5583,6 +5612,9 @@ impl UnifiedOpportunityEvaluator {
         let cur_addr_idx = self.current_address_index();
         if let Some(ref addr_idx) = cur_addr_idx {
             for &addr in &touched_addr_vec {
+                if addr == weth_address {
+                    continue;
+                }
                 for eid in addr_idx.edges_for_state_diff_address(addr) {
                     add_if_known(eid);
                 }
@@ -5590,8 +5622,9 @@ impl UnifiedOpportunityEvaluator {
         }
         if self.touch_index.is_none() && cur_addr_idx.is_none() {
             // Topology fallback when neither TouchIndex nor StateStreamAddressIndex is attached.
-            for rec in &bundle.snapshot.static_topology.edges {
+            for rec in &static_topology.edges {
                 if !rec.is_standby
+                    && rec.pool_address != weth_address
                     && !is_excluded_expansion_address(rec.pool_address)
                     && all_touched_addrs.contains(&rec.pool_address)
                 {
@@ -8364,17 +8397,41 @@ impl UnifiedOpportunityEvaluator {
                 let out_slots = cs.all_out().get(flash_tid)?;
                 let to_vec = cs.to_vec();
                 let cycle_set: HashSet<&str> = cycle_edges.iter().map(String::as_str).collect();
+                let mut cycle_venues: HashSet<&str> = HashSet::new();
+                for eid in cycle_edges {
+                    if let Some(vks) = r2_bundle.ownership.venue_keys_by_edge.get(eid) {
+                        for vk in vks {
+                            cycle_venues.insert(vk.as_str());
+                        }
+                    }
+                }
                 let valid_quote_for = |slot: u32| -> Option<(&str, U256, U256, u64)> {
                     if *to_vec.get(slot as usize)? != weth_tid {
                         return None;
                     }
                     let edge_id = cs.slot_edge_id(slot)?;
-                    if cycle_set.contains(edge_id)
-                        || effective_disabled.contains(edge_id)
-                        || (table.is_base_disabled_or_standby(edge_id)
-                            && !active_quote_map.contains_key(edge_id))
-                    {
+                    if cycle_set.contains(edge_id) || effective_disabled.contains(edge_id) {
                         return None;
+                    }
+                    let tail_venues = r2_bundle
+                        .ownership
+                        .venue_keys_by_edge
+                        .get(edge_id)
+                        .filter(|vks| !vks.is_empty());
+                    if table.is_base_disabled_or_standby(edge_id) {
+                        // Profit-conversion tails must use committed base-chain liquidity; never
+                        // attach speculative standby / foreign-maker PropAMM edges unless every
+                        // owning venue is already required by `cycle_edges` itself.
+                        let same_cycle_venue_owned = tail_venues.is_some_and(|vks| {
+                            vks.iter().all(|vk| cycle_venues.contains(vk.as_str()))
+                        });
+                        if !active_quote_map.contains_key(edge_id) || !same_cycle_venue_owned {
+                            return None;
+                        }
+                    } else if let Some(vks) = tail_venues {
+                        if !vks.iter().all(|vk| cycle_venues.contains(vk.as_str())) {
+                            return None;
+                        }
                     }
                     let &(ai, ao) = active_quote_map
                         .get(edge_id)
@@ -10131,15 +10188,19 @@ impl UnifiedOpportunityEvaluator {
             ));
         }
 
+        let is_block_scan = task.source == OpportunitySource::BlockScan;
         let sh_epoch = bundle.self_heal_epoch;
         let self_heal_disabled_set = ctx
             .r2_overlay
             .self_healer()
             .current_disabled_edges(sh_epoch);
-        let sh_passive_refreshed = ctx
-            .r2_overlay
-            .self_healer()
-            .current_passive_refreshed_quotes(sh_epoch);
+        let sh_passive_refreshed = if is_block_scan {
+            HashMap::new()
+        } else {
+            ctx.r2_overlay
+                .self_healer()
+                .current_passive_refreshed_quotes(sh_epoch)
+        };
         if !sh_passive_refreshed.is_empty() {
             let existing: HashSet<String> = r2_bundle
                 .active_quotes
@@ -10172,10 +10233,11 @@ impl UnifiedOpportunityEvaluator {
             .min(frame_deadline_ms);
         let funding_ids = table.funding_token_ids(&self.config.funding_tokens);
         let funding_empty = funding_ids.is_empty();
-        let has_overlay = is_state_stream
-            || is_victim_backrun
-            || !r2_bundle.active_quotes.is_empty()
-            || !r2_bundle.passive_quotes.is_empty();
+        let has_overlay = !is_block_scan
+            && (is_state_stream
+                || is_victim_backrun
+                || !r2_bundle.active_quotes.is_empty()
+                || !r2_bundle.passive_quotes.is_empty());
 
         let BuiltOverlayArtifacts {
             built: built_overlay,
@@ -11066,7 +11128,10 @@ impl UnifiedOpportunityEvaluator {
         causal.r3a_max_hop_done = per_hop_state.r3a_max_hop_done;
         causal.r3a_entered = per_hop_state.r3a_entered;
 
-        let cycles = enum_res.cycles;
+        let mut cycles = enum_res.cycles;
+        if matches!(built_overlay, BuiltFrameOverlay::BlockScan) && !effective_disabled.is_empty() {
+            cycles.retain(|c| !c.edge_ids.iter().any(|eid| effective_disabled.contains(eid)));
+        }
         let enum_cycles_found = cycles.len();
 
         let populate_r3a_and_streaming_causal =
@@ -19710,7 +19775,29 @@ mod tests {
             cancel_token: Arc::new(AtomicBool::new(false)),
         };
 
-        // Frame 1 (Bombora): wakes standby `tail_bombora_propamm` at 1.20 WETH/tok_x (beats 1.05 public!).
+        // Frame 1 (Bombora): wakes standby `tail_bombora_propamm` at 1.20 WETH/tok_x (beats 1.05 public!)
+        // under the same Bombora venue key already owned by `cyc_e1` (same atomic maker quote update).
+        let bombora_same_vk = format!("quote:{pool_tail_bombora:#x}");
+        let mut bombora_ownership = FrameEdgeOwnership {
+            venue_keys_by_edge: BTreeMap::new(),
+            priced_edge_ids: BTreeSet::from([
+                "cyc_e1".to_string(),
+                "tail_bombora_propamm".to_string(),
+            ]),
+            diff_only_edge_ids: Vec::new(),
+            ever_priced_edge_ids: BTreeSet::from([
+                "cyc_e1".to_string(),
+                "tail_bombora_propamm".to_string(),
+            ]),
+            suppressed_ever_priced_diff_edge_ids: BTreeSet::new(),
+        };
+        bombora_ownership
+            .venue_keys_by_edge
+            .insert("cyc_e1".to_string(), BTreeSet::from([bombora_same_vk.clone()]));
+        bombora_ownership.venue_keys_by_edge.insert(
+            "tail_bombora_propamm".to_string(),
+            BTreeSet::from([bombora_same_vk]),
+        );
         *r2_prov.next_bundle.lock().unwrap() = FrameR2QuoteBundle {
             active_quotes: vec![
                 EdgeQuote::new("cyc_e1", one_eth, one_eth),
@@ -19720,6 +19807,7 @@ mod tests {
                     U256::from(1_200_000_000_000_000_000u128),
                 ),
             ],
+            ownership: bombora_ownership,
             ..FrameR2QuoteBundle::default()
         };
         let (_, rec_bombora) =
@@ -30206,6 +30294,1233 @@ mod tests {
             &BTreeSet::new(),
             &ov_diff,
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn c14_0_order_preferred_execution_programs_blocks_pancake_v3_suffix_hijack()
+    -> Result<(), String> {
+        let mk_prog = |id: &str| LoadedSelectorProgram {
+            program_id: id.to_string(),
+            program_file: None,
+            program_type: Some("execution".to_string()),
+            program_key: format!("key:{id}"),
+            program_hash: None,
+            raw: DeclVal::Null,
+        };
+
+        // 1. Lexicographic family order places `pancake-v3-swap` before `v3-swap`.
+        let p_pancake = mk_prog("pancake-v3-swap");
+        let p_v3 = mk_prog("v3-swap");
+        let v3_progs = vec![&p_pancake, &p_v3];
+
+        let ord_v3 = order_preferred_execution_programs(&v3_progs, Some("v3-swap"));
+        assert_eq!(
+            ord_v3.iter().map(|p| p.program_id.as_str()).collect::<Vec<_>>(),
+            vec!["v3-swap", "pancake-v3-swap"],
+            "exact `v3-swap` MUST beat hyphen-prefixed `pancake-v3-swap`"
+        );
+        assert!(
+            !matches_preferred_program_id("pancake-v3-swap", "v3-swap"),
+            "hyphen-prefixed `pancake-v3-swap` must NEVER match preferred `v3-swap`"
+        );
+        assert!(
+            !matches_preferred_program_id("v3-swap", "pancake-v3-swap"),
+            "`v3-swap` must NEVER match preferred `pancake-v3-swap`"
+        );
+
+        let ord_pancake = order_preferred_execution_programs(&v3_progs, Some("pancake-v3-swap"));
+        assert_eq!(
+            ord_pancake
+                .iter()
+                .map(|p| p.program_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["pancake-v3-swap", "v3-swap"],
+            "exact `pancake-v3-swap` MUST select `pancake-v3-swap` first"
+        );
+
+        // 2. Delimiter-bounded namespace suffixes (`/` and `:`) select `v3-swap`, NOT `pancake-v3-swap`.
+        for ns_pref in ["family/v3-swap", "family:v3-swap", "selector-128acb08/v3-swap"] {
+            let ord_ns = order_preferred_execution_programs(&v3_progs, Some(ns_pref));
+            assert_eq!(
+                ord_ns[0].program_id, "v3-swap",
+                "delimited namespace `{ns_pref}` MUST select `v3-swap` over `pancake-v3-swap`"
+            );
+            assert!(matches_preferred_program_id("v3-swap", ns_pref));
+            assert!(!matches_preferred_program_id("pancake-v3-swap", ns_pref));
+        }
+
+        // Exact match (Tier 1) strictly beats delimiter-bounded namespace suffix (Tier 2).
+        let p_ns_v3 = mk_prog("family/v3-swap");
+        let tier_progs = vec![&p_pancake, &p_ns_v3, &p_v3];
+        let ord_tiers = order_preferred_execution_programs(&tier_progs, Some("v3-swap"));
+        assert_eq!(
+            ord_tiers
+                .iter()
+                .map(|p| p.program_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["v3-swap", "family/v3-swap", "pancake-v3-swap"],
+            "Tier 1 exact -> Tier 2 delimited suffix -> Tier 3 fallback"
+        );
+
+        // 3. `0xdb006a75` (`redeem` vs `reservoir-psm-redeem` / `superstate-redeem`).
+        let p_res = mk_prog("reservoir-psm-redeem");
+        let p_sup = mk_prog("superstate-redeem");
+        let p_red = mk_prog("redeem");
+        let redeem_progs = vec![&p_res, &p_sup, &p_red];
+        assert_eq!(
+            order_preferred_execution_programs(&redeem_progs, Some("redeem"))[0].program_id,
+            "redeem"
+        );
+        assert_eq!(
+            order_preferred_execution_programs(&redeem_progs, Some("superstate-redeem"))[0]
+                .program_id,
+            "superstate-redeem"
+        );
+        assert_eq!(
+            order_preferred_execution_programs(&redeem_progs, Some("reservoir-psm-redeem"))[0]
+                .program_id,
+            "reservoir-psm-redeem"
+        );
+        assert!(!matches_preferred_program_id("superstate-redeem", "redeem"));
+        assert!(!matches_preferred_program_id("reservoir-psm-redeem", "redeem"));
+
+        // 4. Real catalog compilation check (when release selector-native dir is present locally):
+        //    proves `0x128acb08` with `v3-swap` compiles UniV3 callback `0xfa461e33`, NOT PancakeV3 `0x23a69e75`!
+        let catalog_dir = PathBuf::from(
+            "/opt/mev-cloud/work/releases/c13.3-100b-single-titan/venues/selector-native",
+        );
+        if catalog_dir.is_dir() {
+            let catalog = SelectorNativeCatalog::load_from_dir(&catalog_dir)?;
+            let fam = catalog
+                .families
+                .get("0x128acb08")
+                .ok_or_else(|| "expected 0x128acb08 family in catalog".to_string())?;
+            let exec_ids: Vec<&str> = fam
+                .execution_programs()
+                .iter()
+                .map(|p| p.program_id.as_str())
+                .collect();
+            assert!(
+                exec_ids.contains(&"pancake-v3-swap") && exec_ids.contains(&"v3-swap"),
+                "expected both pancake-v3-swap and v3-swap in 0x128acb08 family, got {exec_ids:?}"
+            );
+            let pool = address!("88e6a0c2ddd26feeb64f039a2c41296fcb3f5640");
+            let usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+            let meta = ReadyEdgeMeta {
+                edge_id: "univ3-usdc-weth".to_string(),
+                selector: "0x128acb08".to_string(),
+                adapter_id: "selector-128acb08-family".to_string(),
+                pool_address: pool,
+                pool_id: None,
+                pool_namespace: None,
+                token_in: WETH_ADDRESS,
+                token_out: usdc,
+                slot_kind: "swap".to_string(),
+                protocol_action: None,
+                edge_kind: "swap".to_string(),
+                leaves_standing_position: false,
+                conversion: true,
+                state_resource_key: format!("{pool:#x}"),
+                resources: vec![format!("{pool:#x}")],
+                instance_key: format!("{pool:#x}"),
+                conflict_key: format!("{pool:#x}"),
+                conflict_resources: vec![format!("{pool:#x}")],
+                is_standby: false,
+                hook_data: None,
+                observed_params: vec![
+                    ("descriptor.token0".to_string(), format!("{usdc:#x}")),
+                    ("descriptor.token1".to_string(), format!("{WETH_ADDRESS:#x}")),
+                ],
+            };
+            let univ3_cb = [0xfa, 0x46, 0x1e, 0x33];
+            let pancake_cb = [0x23, 0xa6, 0x9e, 0x75];
+
+            let (v3_bytes, v3_pid) = compile_ready_edge_runtime_program(
+                &catalog,
+                &meta,
+                BOTVM_EXECUTOR,
+                26_735_269,
+                B256::repeat_byte(0x14),
+                1,
+                Some("v3-swap"),
+            )?;
+            assert_eq!(v3_pid.as_deref(), Some("v3-swap"));
+            assert!(
+                v3_bytes.windows(4).any(|w| w == univ3_cb),
+                "v3-swap bytecode MUST embed UniV3 callback 0xfa461e33"
+            );
+            assert!(
+                !v3_bytes.windows(4).any(|w| w == pancake_cb),
+                "v3-swap bytecode MUST NOT embed PancakeV3 callback 0x23a69e75"
+            );
+
+            let (pk_bytes, pk_pid) = compile_ready_edge_runtime_program(
+                &catalog,
+                &meta,
+                BOTVM_EXECUTOR,
+                26_735_269,
+                B256::repeat_byte(0x14),
+                1,
+                Some("pancake-v3-swap"),
+            )?;
+            assert_eq!(pk_pid.as_deref(), Some("pancake-v3-swap"));
+            assert!(
+                pk_bytes.windows(4).any(|w| w == pancake_cb),
+                "pancake-v3-swap bytecode MUST embed PancakeV3 callback 0x23a69e75"
+            );
+            assert!(
+                !pk_bytes.windows(4).any(|w| w == univ3_cb),
+                "pancake-v3-swap bytecode MUST NOT embed UniV3 callback 0xfa461e33"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn c14_0_victim_touch_canonical_l0_prevents_cap400_and_weth_hijack() -> Result<(), String> {
+        use crate::touch::bindings::{ActivityKind, PoolActivityRule};
+        use crate::touch::log_scopes::{
+            CompiledContractScope, CompiledTopicAction, LogScopeKind, UnknownTopicBehavior,
+        };
+
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+        let clock = VirtualClock::new(1_799_140_000_000);
+        let block_number = 26_735_286u64;
+        let target_block = block_number + 1;
+        let bh = B256::repeat_byte(0xc4);
+
+        let pool_manager = address!("000000000004444c5dc75cb358380d2e3de08a90");
+        let tok_out = address!("c1400000000000000000000000000000000000aa");
+        let oracle_addr = address!("c140000000000000000000000000000000000199");
+        let eoa_a = address!("c140000000000000000000000000000000000e01");
+        let eoa_b = address!("c140000000000000000000000000000000000e02");
+        let direct_rec = l0_single_leg_recorder_address(BOTVM_EXECUTOR);
+
+        let target_pool_id_b256 = B256::repeat_byte(0x42);
+        let target_pool_id_hex = format!("{target_pool_id_b256:#x}");
+        let univ4_swap_topic =
+            b256!("40e9cecb9f5f1f1c5b9c97dec2917b7ee92e57ba5563708daca94dd84ad7112f");
+        let weth_withdraw_topic =
+            b256!("7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b65");
+        let erc20_transfer_topic =
+            b256!("ddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef");
+
+        // Build 450 unrelated UniV4 pools sorted lexicographically BEFORE `zzz_v4_swapped`
+        // (so Cap-400 alphabetical truncation under the old `match_block_logs` bug would kill it!)
+        // PLUS `weth_withdraw` / `weth_deposit` with `pool_address == WETH_ADDRESS`.
+        let mut topo_edges = Vec::with_capacity(453);
+        let mut bindings = Vec::with_capacity(453);
+        for i in 0u32..450 {
+            let eid = format!("aaa_v4_pool_{i:04}");
+            let mut pid_bytes = [0u8; 32];
+            pid_bytes[28..32].copy_from_slice(&(i + 1).to_be_bytes());
+            let pid_hex = format!("{:#x}", B256::from(pid_bytes));
+            let mut rec = mk_static_edge(&eid, pool_manager, WETH_ADDRESS, tok_out);
+            rec.instance_key = format!("v4:{pool_manager:#x}:{pid_hex}");
+            rec.state_resource_key = format!("1:{pool_manager:#x}:{pid_hex}");
+            rec.conflict_resources = vec![rec.state_resource_key.clone()];
+            topo_edges.push(rec);
+            bindings.push(PoolLegBinding {
+                pool_address: pool_manager,
+                pool_id: Some(pid_hex.clone()),
+                pool_namespace: None,
+                leg_id: eid,
+                state_key: format!("1:{pool_manager:#x}:{pid_hex}"),
+                activity: Some(PoolActivityRule {
+                    on: vec![ActivityKind::PoolIdEvent],
+                    assets: Vec::new(),
+                }),
+            });
+        }
+        let mut target_rec =
+            mk_static_edge("zzz_v4_swapped", pool_manager, WETH_ADDRESS, tok_out);
+        target_rec.instance_key = format!("v4:{pool_manager:#x}:{target_pool_id_hex}");
+        target_rec.state_resource_key = format!("1:{pool_manager:#x}:{target_pool_id_hex}");
+        target_rec.conflict_resources = vec![target_rec.state_resource_key.clone()];
+        topo_edges.push(target_rec);
+        bindings.push(PoolLegBinding {
+            pool_address: pool_manager,
+            pool_id: Some(target_pool_id_hex.clone()),
+            pool_namespace: None,
+            leg_id: "zzz_v4_swapped".to_string(),
+            state_key: format!("1:{pool_manager:#x}:{target_pool_id_hex}"),
+            activity: Some(PoolActivityRule {
+                on: vec![ActivityKind::PoolIdEvent],
+                assets: Vec::new(),
+            }),
+        });
+        // Add WETH wrap/unwrap edges with `pool_address == WETH_ADDRESS` bound to LogEmitter.
+        for (eid, tin, tout) in [
+            ("weth_withdraw", WETH_ADDRESS, Address::ZERO),
+            ("weth_deposit", Address::ZERO, WETH_ADDRESS),
+        ] {
+            topo_edges.push(mk_static_edge(eid, WETH_ADDRESS, tin, tout));
+            bindings.push(PoolLegBinding {
+                pool_address: WETH_ADDRESS,
+                pool_id: None,
+                pool_namespace: None,
+                leg_id: eid.to_string(),
+                state_key: format!("1:{WETH_ADDRESS:#x}"),
+                activity: Some(PoolActivityRule {
+                    on: vec![ActivityKind::LogEmitter],
+                    assets: Vec::new(),
+                }),
+            });
+        }
+
+        let topo = StaticTopology::build(1, "c14-0-victim-touch", bh, topo_edges);
+        let one_eth = U256::from(1_000_000_000_000_000_000u128);
+        let mut overlay = QuoteOverlay {
+            block_number,
+            block_hash: bh,
+            ..QuoteOverlay::default()
+        };
+        overlay.quotes.insert(
+            "zzz_v4_swapped".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: one_eth,
+                amount_out_raw: one_eth,
+            },
+        );
+        overlay.quotes.insert(
+            "weth_withdraw".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: one_eth,
+                amount_out_raw: one_eth,
+            },
+        );
+        overlay
+            .token_to_weth_ratios
+            .insert(WETH_ADDRESS, TokenMarkRate::one());
+        overlay
+            .token_to_weth_ratios
+            .insert(tok_out, TokenMarkRate::one());
+        let snapshot = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number,
+            block_hash: bh,
+            parent_hash: B256::ZERO,
+            timestamp_sec: 1_799_140_000,
+            base_fee_per_gas_wei: 1_000_000_000,
+            next_base_fee_wei: 1_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: Arc::clone(&topo),
+            quote_overlay: Arc::new(overlay),
+        });
+
+        let pool_leg_idx = PoolLegRefreshIndex::build_published(&bindings)?;
+        let mut scopes = CompiledPoolLogScopes::default();
+        scopes.contracts_by_addr.insert(
+            pool_manager,
+            CompiledContractScope {
+                address: pool_manager,
+                scope_kind: LogScopeKind::PoolIdBytes32,
+                id_format: Some("bytes32".to_string()),
+                settlement_balance_only: false,
+                unknown_topic_behavior: UnknownTopicBehavior::Ignore,
+                ignore_pool_id_calldata_selectors: HashSet::new(),
+                binding_check_lookup_selector: None,
+                topic_rules: HashMap::from([(
+                    univ4_swap_topic,
+                    CompiledTopicAction::TopicBytes32 { topic_index: 1 },
+                )]),
+                anonymous_rules: Vec::new(),
+            },
+        );
+        scopes.known_scoped_singletons.insert(pool_manager);
+        let scopes = Arc::new(scopes);
+        let touch_index = Arc::new(TouchIndex::from_dispatchers(
+            ScopedPoolLegDispatcher::new(vec![ScopedPoolLegSlice {
+                scope_id: "univ4-and-weth".to_string(),
+                index: pool_leg_idx,
+                pool_log_scopes: Arc::clone(&scopes),
+            }]),
+            None,
+            scopes,
+        ));
+        let addr_index = Arc::new(StateStreamAddressIndex::from_static_topology(
+            Arc::clone(&topo),
+            BTreeSet::from([pool_manager]),
+            None,
+        ));
+
+        let exec_code = build_c13_3_direct_single_leg_executor_code(
+            WETH_ADDRESS,
+            Address::ZERO,
+            oracle_addr,
+            direct_rec,
+            None,
+        );
+        let weth_code = build_c13_3_weth_slot3_balance_code(BOTVM_EXECUTOR);
+        let oracle_code = build_c13_3_mock_slot_oracle_code();
+        let revm = seed_memory_revm(
+            bh,
+            block_number,
+            &[
+                (BOTVM_EXECUTOR, 1, U256::ZERO, Some(&exec_code), Vec::new()),
+                (WETH_ADDRESS, 1, U256::ZERO, Some(&weth_code), Vec::new()),
+                (oracle_addr, 1, U256::ZERO, Some(&oracle_code), Vec::new()),
+                (BOTVM_OWNER, 0, U256::ZERO, None, Vec::new()),
+            ],
+        )?;
+        revm.register_code_bundle_bytes_inproc(
+            "batch_probe_owner",
+            &build_batch_probe_owner_code(BOTVM_EXECUTOR)?,
+        )?;
+        revm.register_code_bundle_bytes_inproc(
+            "default_recorder",
+            &build_batch_recorder_code(BOTVM_EXECUTOR, BOTVM_OWNER)?,
+        )?;
+
+        let snapshots = Arc::new(BlockSnapshotStore::new(Arc::clone(&snapshot)));
+        let r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
+            Arc::clone(&snapshots),
+            Arc::clone(&revm),
+        ));
+        r2_overlay.commit_block_snapshot(Arc::clone(&snapshot), CommitSnapshotMeta::default())?;
+        let bundle = r2_overlay.current_committed_bundle();
+        let table = UnifiedEnumTable::from_block_snapshot(&bundle.snapshot, WETH_ADDRESS, false)?;
+
+        let leg_session = build_c13_3_direct_leg_session(
+            BOTVM_EXECUTOR,
+            &[(
+                "zzz_v4_swapped",
+                pool_manager,
+                WETH_ADDRESS,
+                tok_out,
+                [0xca, 0xfe, 0x01, 0x01],
+            )],
+        );
+        let shared_slots: SharedErc20BalanceSlotMap = Arc::new(RwLock::new(HashMap::new()));
+
+        let post_swap_out = U256::from(24_000_000_000_000_000u128);
+        let mut victim_diff = CanonicalStateDiff::default();
+        victim_diff.accounts.insert(
+            oracle_addr,
+            StateDiffAccountOverride {
+                slots: BTreeMap::from([(
+                    B256::from(U256::from(1u64).to_be_bytes::<32>()),
+                    B256::from(post_swap_out.to_be_bytes::<32>()),
+                )]),
+                ..StateDiffAccountOverride::default()
+            },
+        );
+        let swap_log = RawEthLog {
+            address: pool_manager,
+            topics: vec![univ4_swap_topic, target_pool_id_b256],
+            data: Bytes::from(vec![0u8; 64]),
+        };
+        let mut from_topic = [0u8; 32];
+        from_topic[12..32].copy_from_slice(eoa_a.as_slice());
+        let mut to_topic = [0u8; 32];
+        to_topic[12..32].copy_from_slice(eoa_b.as_slice());
+        let weth_transfer_log = RawEthLog {
+            address: WETH_ADDRESS,
+            topics: vec![
+                erc20_transfer_topic,
+                B256::from(from_topic),
+                B256::from(to_topic),
+            ],
+            data: Bytes::from(vec![0u8; 32]),
+        };
+        let weth_withdraw_log = RawEthLog {
+            address: WETH_ADDRESS,
+            topics: vec![weth_withdraw_topic, B256::from(from_topic)],
+            data: Bytes::from(vec![0u8; 32]),
+        };
+
+        // Precondition check: old `match_block_logs` with `Some(&[pool_manager, WETH_ADDRESS])`
+        // WOULD have exploded passive_edge_ids to > 450 edges (Cap-400 death + WETH hijack)!
+        let legacy_explosion = touch_index.match_block_logs(
+            std::slice::from_ref(&swap_log),
+            Some(&[pool_manager, WETH_ADDRESS]),
+        );
+        assert!(
+            legacy_explosion.passive_edge_ids.len() > 400,
+            "test precondition: legacy match_block_logs must reproduce >400 singleton fanout"
+        );
+
+        // --- Part A: UniV4 Swap log matches ONLY `zzz_v4_swapped` (no 450-edge Cap-400 explosion, no WETH) ---
+        let v4_sim = Arc::new(MockVictimSim {
+            outcome: VictimTxR1Outcome {
+                ok: true,
+                status: true,
+                r1_executed: true,
+                victim_provenance: VictimR1Provenance::SignedRawTx,
+                gas_used: 120_000,
+                state_diff: victim_diff,
+                touched_addresses: vec![pool_manager, WETH_ADDRESS, eoa_a],
+                logs: vec![swap_log, weth_transfer_log.clone()],
+                reason: None,
+            },
+        });
+        let eval_v4 = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                chain_id: 1,
+                executor_address: BOTVM_EXECUTOR,
+                owner_address: BOTVM_OWNER,
+                weth_address: WETH_ADDRESS,
+                max_r2_probe_edges: 400,
+                forbidden_r2_harness_addresses: vec![direct_rec],
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&revm),
+            None,
+            Some(Arc::clone(&leg_session)),
+            None,
+        )
+        .with_erc20_balance_slots(Arc::clone(&shared_slots))
+        .with_touch_index(Arc::clone(&touch_index))
+        .with_address_index(Arc::clone(&addr_index))
+        .with_victim_tx_simulator(v4_sim as Arc<dyn VictimTxR1Simulator>);
+
+        let sink = RecordingWaveSink::new();
+        let telemetry = NoopTestTelemetry::new("c14_0_victim_touch");
+        let ctx = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: &clock,
+            r2_overlay: &r2_overlay,
+            wave_sink: &sink,
+            telemetry: &telemetry,
+            admission_pre_verified: true,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+        let v4_task = OpportunityTask {
+            task_id: 14_001,
+            source: OpportunitySource::PublicMempool,
+            stream_name: "public-mempool".into(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&snapshot),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::PublicMempool {
+                tx_hash: B256::repeat_byte(0xaa),
+                from: eoa_a,
+                to: Some(pool_manager),
+                raw_tx: Bytes::from_static(&[0x02, 0x01]),
+            }),
+            channel_hint: None,
+            target_block: Some(target_block),
+            received_at_ms: clock.now_unix_ms(),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        let res_v4 = eval_v4.resolve_victim_backrun_r2_bundle(
+            &v4_task,
+            target_block,
+            "public-mempool",
+            &bundle,
+            &table,
+            &ctx,
+            clock.now_unix_ms() + 5_000,
+        )?;
+        let (r2_v4, _) =
+            res_v4.map_err(|r| format!("expected UniV4 victim swap to probe cleanly, got {r}"))?;
+        assert_eq!(
+            r2_v4.victim_touched_edge_ids,
+            BTreeSet::from(["zzz_v4_swapped".to_string()]),
+            "UniV4 victim swap MUST match ONLY the exact swapped pool (no 450-edge Cap-400 fanout, no WETH)"
+        );
+        assert!(
+            r2_v4
+                .active_quotes
+                .iter()
+                .any(|q| q.edge_id == "zzz_v4_swapped" && q.amount_out == post_swap_out),
+            "target UniV4 pool `zzz_v4_swapped` must be probed and quoted cleanly"
+        );
+        assert_eq!(
+            r2_v4.r2_cap_hits, 0,
+            "canonical L0 victim touch must not hit Cap-400"
+        );
+
+        // --- Part B: Pure WETH Transfer + WETH.withdraw tx -> `victim_no_touched_edges` (0 Pass B!) ---
+        let weth_only_sim = Arc::new(MockVictimSim {
+            outcome: VictimTxR1Outcome {
+                ok: true,
+                status: true,
+                r1_executed: true,
+                victim_provenance: VictimR1Provenance::SignedRawTx,
+                gas_used: 45_000,
+                state_diff: CanonicalStateDiff::default(),
+                touched_addresses: vec![WETH_ADDRESS, eoa_a, eoa_b],
+                logs: vec![weth_withdraw_log, weth_transfer_log],
+                reason: None,
+            },
+        });
+        let eval_weth = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                chain_id: 1,
+                executor_address: BOTVM_EXECUTOR,
+                owner_address: BOTVM_OWNER,
+                weth_address: WETH_ADDRESS,
+                max_r2_probe_edges: 400,
+                forbidden_r2_harness_addresses: vec![direct_rec],
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&revm),
+            None,
+            Some(Arc::clone(&leg_session)),
+            None,
+        )
+        .with_erc20_balance_slots(Arc::clone(&shared_slots))
+        .with_touch_index(Arc::clone(&touch_index))
+        .with_address_index(Arc::clone(&addr_index))
+        .with_victim_tx_simulator(weth_only_sim as Arc<dyn VictimTxR1Simulator>);
+
+        let weth_task = OpportunityTask {
+            task_id: 14_002,
+            ..v4_task
+        };
+        let res_weth = eval_weth.resolve_victim_backrun_r2_bundle(
+            &weth_task,
+            target_block,
+            "public-mempool",
+            &bundle,
+            &table,
+            &ctx,
+            clock.now_unix_ms() + 5_000,
+        )?;
+        assert_eq!(
+            res_weth.err().as_deref(),
+            Some("victim_no_touched_edges"),
+            "pure WETH.withdraw + WETH.Transfer victim MUST return victim_no_touched_edges"
+        );
+        let (out_weth, rec_weth) = eval_weth.evaluate_opportunity_task_detailed(&weth_task, &ctx)?;
+        assert_eq!(rec_weth.outcome_label, "victim_no_touched_edges");
+        assert_eq!(
+            out_weth.waves_submitted, 0,
+            "pure WETH tx must emit 0 waves (zero spurious Pass B hijacks)"
+        );
+        assert_eq!(sink.count(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn c14_0_best_weth_tail_rejects_standby_speculative_propamm() -> Result<(), String> {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+        let clock = VirtualClock::new(1_799_141_000_000);
+        let tok_wbtc = address!("2260fac5e5542a773aa44fbcfedf7c193bc2c599");
+        let tok_usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let pool_goliath = address!("c140000000000000000000000000000000000201");
+        let pool_pub_mid = address!("c140000000000000000000000000000000000202");
+        let pool_metric_standby = address!("18cfc70f00000000000000000000000000000001");
+        let pool_foreign_active = address!("18cfc70f00000000000000000000000000000002");
+        let pool_univ3_public = address!("4585fe77225b41b697c938b018e2ac67ac5a20c0");
+
+        let mut e_goliath = mk_static_edge("cyc_goliath", pool_goliath, tok_wbtc, tok_usdc);
+        e_goliath.is_standby = false;
+        let e_pub_mid = mk_static_edge("cyc_pub_mid", pool_pub_mid, tok_usdc, tok_wbtc);
+        let mut e_metric_standby = mk_static_edge(
+            "tail_metric_standby_propamm",
+            pool_metric_standby,
+            tok_wbtc,
+            WETH_ADDRESS,
+        );
+        e_metric_standby.is_standby = true;
+        let e_foreign_active = mk_static_edge(
+            "tail_foreign_maker_active",
+            pool_foreign_active,
+            tok_wbtc,
+            WETH_ADDRESS,
+        );
+        let e_univ3_public = mk_static_edge(
+            "tail_univ3_wbtc_weth",
+            pool_univ3_public,
+            tok_wbtc,
+            WETH_ADDRESS,
+        );
+
+        let bh = B256::repeat_byte(0xe4);
+        let topo = StaticTopology::build(
+            1,
+            "c14-0-profit-tail-guard",
+            bh,
+            vec![
+                e_goliath,
+                e_pub_mid,
+                e_metric_standby,
+                e_foreign_active,
+                e_univ3_public,
+            ],
+        );
+
+        let one_wbtc = U256::from(100_000_000u64);
+        let weth_30 = U256::from(30_000_000_000_000_000_000u128);
+        let weth_31 = U256::from(31_000_000_000_000_000_000u128);
+        let weth_32 = U256::from(32_000_000_000_000_000_000u128);
+        let mut ov = QuoteOverlay {
+            block_number: 26_735_295,
+            block_hash: bh,
+            ..QuoteOverlay::default()
+        };
+        ov.quotes.insert(
+            "cyc_goliath".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: one_wbtc,
+                amount_out_raw: U256::from(100_000_000_000u64),
+            },
+        );
+        ov.quotes.insert(
+            "cyc_pub_mid".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: U256::from(100_000_000_000u64),
+                amount_out_raw: U256::from(110_000_000u64),
+            },
+        );
+        ov.quotes.insert(
+            "tail_univ3_wbtc_weth".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: one_wbtc,
+                amount_out_raw: weth_30,
+            },
+        );
+        ov.quotes.insert(
+            "tail_foreign_maker_active".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: one_wbtc,
+                amount_out_raw: U256::from(25_000_000_000_000_000_000u128),
+            },
+        );
+        ov.token_to_weth_ratios
+            .insert(WETH_ADDRESS, TokenMarkRate::one());
+        ov.token_to_weth_ratios.insert(
+            tok_wbtc,
+            TokenMarkRate::from_u128(30_000_000_000_000_000_000, 100_000_000)
+                .ok_or_else(|| "invalid wbtc mark".to_string())?,
+        );
+        ov.token_to_weth_ratios.insert(
+            tok_usdc,
+            TokenMarkRate::from_u128(300_000_000_000_000, 1_000_000)
+                .ok_or_else(|| "invalid usdc mark".to_string())?,
+        );
+
+        let mut legs_map = HashMap::new();
+        let mut compiler_descs = Vec::new();
+        for (idx, &(eid, pool, tin, tout)) in [
+            ("cyc_goliath", pool_goliath, tok_wbtc, tok_usdc),
+            ("cyc_pub_mid", pool_pub_mid, tok_usdc, tok_wbtc),
+            (
+                "tail_metric_standby_propamm",
+                pool_metric_standby,
+                tok_wbtc,
+                WETH_ADDRESS,
+            ),
+            (
+                "tail_foreign_maker_active",
+                pool_foreign_active,
+                tok_wbtc,
+                WETH_ADDRESS,
+            ),
+            (
+                "tail_univ3_wbtc_weth",
+                pool_univ3_public,
+                tok_wbtc,
+                WETH_ADDRESS,
+            ),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut b = BotVmRuntimeAmountProgram::new();
+            b.direct_call(&format!("{pool:#x}"), &[0x50 + idx as u8, 0xaa, 0xbb, 0xcc])?;
+            let prog = b.bytes()?;
+            legs_map.insert(
+                eid.to_string(),
+                CompiledExecutionLeg {
+                    token_in: format!("{tin:#x}"),
+                    token_out: format!("{tout:#x}"),
+                    program_hex: format!("0x{}", hex::encode(&prog)),
+                    program: prog,
+                    input_mode: None,
+                    is_dynamic_signed: false,
+                    used_rate_fallback: false,
+                    variant_id: None,
+                },
+            );
+            compiler_descs.push(RouteEdgeDescriptor {
+                edge_id: eid.into(),
+                pool_address: format!("{pool:#x}"),
+                token_in: format!("{tin:#x}"),
+                token_out: format!("{tout:#x}"),
+                instance_key: format!("{pool:#x}"),
+                resources: vec![format!("{pool:#x}")],
+                conflict_resources: vec![format!("{pool:#x}")],
+                leaves_standing_position: false,
+                is_dynamic_rfq: false,
+                is_credit: false,
+            });
+        }
+        let leg_sess = Arc::new(StubLegSession {
+            executor: format!("{BOTVM_EXECUTOR:#x}"),
+            legs: legs_map,
+        });
+        let mut compiler = BackrunRouteCompiler::new(
+            format!("{BOTVM_EXECUTOR:#x}"),
+            format!("{BOTVM_OWNER:#x}"),
+            None,
+            true,
+            leg_sess,
+            Arc::new(CycleTemplateCache::new(64)),
+        );
+        for d in compiler_descs {
+            compiler.register_edge(d);
+        }
+        compiler.register_funding(
+            &format!("{tok_wbtc:#x}"),
+            FundingChoice::morpho_default(BigInt::from(10_000_000_000u64)),
+        );
+        let compiler = Arc::new(compiler);
+
+        let revm = seed_memory_revm(
+            bh,
+            26_735_295,
+            &[
+                (
+                    BOTVM_OWNER,
+                    1,
+                    U256::from(10_000_000_000_000_000_000u128),
+                    None,
+                    Vec::new(),
+                ),
+                (BOTVM_EXECUTOR, 1, U256::ZERO, Some(&[0x00]), Vec::new()),
+            ],
+        )?;
+
+        struct FixedR2Provider(FrameR2QuoteBundle);
+        impl FrameR2QuoteProvider for FixedR2Provider {
+            fn resolve_frame_r2_quotes(
+                &self,
+                _bundle: &CommittedBlockBundle,
+                _frame: &StreamFrameSnapshot,
+                _table: &UnifiedEnumTable,
+                _ctx: &OpportunityEvalContext<'_>,
+            ) -> Result<FrameR2QuoteBundle, String> {
+                Ok(self.0.clone())
+            }
+        }
+
+        let run_tail_case = |gen: u64, r2_bundle: FrameR2QuoteBundle| -> Result<Option<String>, String> {
+            let snap = Arc::new(BlockSnapshot {
+                execution_epoch: gen,
+                graph_generation: gen,
+                block_number: 26_735_295,
+                block_hash: bh,
+                parent_hash: B256::ZERO,
+                timestamp_sec: 1_799_141_000,
+                base_fee_per_gas_wei: 1_000_000_000,
+                next_base_fee_wei: 1_000_000_000,
+                gas_limit: 36_000_000,
+                gas_used: 18_000_000,
+                static_topology: Arc::clone(&topo),
+                quote_overlay: Arc::new(ov.clone()),
+            });
+            let snapshots = Arc::new(BlockSnapshotStore::new(Arc::clone(&snap)));
+            let r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
+                Arc::clone(&snapshots),
+                Arc::clone(&revm),
+            ));
+            let evaluator = UnifiedOpportunityEvaluator::new(
+                UnifiedEvaluatorConfig {
+                    chain_id: 1,
+                    executor_address: BOTVM_EXECUTOR,
+                    owner_address: BOTVM_OWNER,
+                    weth_address: WETH_ADDRESS,
+                    funding_tokens: vec![WETH_ADDRESS, tok_wbtc],
+                    require_trusted_metadata_for_wave: false,
+                    ..UnifiedEvaluatorConfig::default()
+                },
+                Arc::clone(&revm),
+                Some(Arc::clone(&compiler)),
+                None,
+                None,
+            )
+            .with_r2_quote_provider(Arc::new(FixedR2Provider(r2_bundle)));
+            evaluator.seat_template_cache().clear();
+
+            let sink = RecordingWaveSink::new();
+            let telemetry = NoopTestTelemetry::new("c14_0_tail");
+            let ctx = OpportunityEvalContext {
+                entry_mode: EntryMode::Replay,
+                clock: &clock,
+                r2_overlay: &r2_overlay,
+                wave_sink: &sink,
+                telemetry: &telemetry,
+                admission_pre_verified: false,
+                admission_wait_us: 0,
+                tier_yield_count: 0,
+            };
+            let now_ms = clock.now_unix_ms();
+            let task = OpportunityTask {
+                task_id: 14_100 + gen,
+                source: OpportunitySource::StateStream,
+                stream_name: "titan-eu".to_string(),
+                tier: HotPoolTier::HighPriority,
+                block_snapshot: Arc::clone(&snap),
+                state_diff_overlay: None,
+                r2_targets: Vec::new(),
+                seed_edge_ids: Vec::new(),
+                victim_context: Some(OrderflowPayload::StateStream(Box::new(
+                    StreamFrameSnapshot {
+                        stream_name: "titan-eu".to_string(),
+                        ws_url: "wss://titan.invalid".to_string(),
+                        connection_epoch: 1,
+                        seq: gen,
+                        target_block: Some(26_735_296),
+                        target_slot: None,
+                        fee_recipient: None,
+                        has_trusted_metadata: true,
+                        received_at_ms: now_ms as f64,
+                        earliest_expires_at_ms: (now_ms + 30_000) as f64,
+                        active_venue_count: 2,
+                        venues: Vec::new(),
+                        priced_addresses: Vec::new(),
+                        state_diff_addresses: Vec::new(),
+                        withdrawn_addresses: Vec::new(),
+                        conflicting_addresses: Vec::new(),
+                        merged_state_diff: BTreeMap::new(),
+                        state_diff_digest: format!("{:#x}", B256::ZERO),
+                        slot_count: 1,
+                        venue_input_digests: None,
+                    },
+                ))),
+                channel_hint: None,
+                target_block: Some(26_735_296),
+                received_at_ms: now_ms,
+                cancel_token: Arc::new(AtomicBool::new(false)),
+            };
+            let _ = evaluator.evaluate_opportunity_task_detailed(&task, &ctx)?;
+            let sc = evaluator.seat_template_cache();
+            Ok(sc
+                .seat_keys()
+                .iter()
+                .find_map(|k| sc.get_seat(k)?.template.tail_conversion_edge_id.clone()))
+        };
+
+        let vk_goliath = format!("quote:{pool_goliath:#x}");
+        let vk_metric = format!("quote:{pool_metric_standby:#x}");
+
+        // Case 1: Foreign-maker standby PropAMM (`Metric` 31 WETH/WBTC) + foreign-maker non-standby
+        // (`32 WETH/WBTC`) on a `Goliath` cycle MUST BOTH be rejected in favor of committed base-chain
+        // `tail_univ3_wbtc_weth` (30 WETH/WBTC)!
+        let mut own_foreign = FrameEdgeOwnership {
+            venue_keys_by_edge: BTreeMap::new(),
+            priced_edge_ids: BTreeSet::from([
+                "cyc_goliath".to_string(),
+                "tail_metric_standby_propamm".to_string(),
+                "tail_foreign_maker_active".to_string(),
+            ]),
+            diff_only_edge_ids: Vec::new(),
+            ever_priced_edge_ids: BTreeSet::new(),
+            suppressed_ever_priced_diff_edge_ids: BTreeSet::new(),
+        };
+        own_foreign
+            .venue_keys_by_edge
+            .insert("cyc_goliath".to_string(), BTreeSet::from([vk_goliath.clone()]));
+        own_foreign.venue_keys_by_edge.insert(
+            "tail_metric_standby_propamm".to_string(),
+            BTreeSet::from([vk_metric.clone()]),
+        );
+        own_foreign.venue_keys_by_edge.insert(
+            "tail_foreign_maker_active".to_string(),
+            BTreeSet::from([vk_metric]),
+        );
+        let picked_foreign = run_tail_case(
+            1,
+            FrameR2QuoteBundle {
+                active_quotes: vec![
+                    EdgeQuote::new("cyc_goliath", one_wbtc, U256::from(100_000_000_000u64)),
+                    EdgeQuote::new("tail_metric_standby_propamm", one_wbtc, weth_31),
+                    EdgeQuote::new("tail_foreign_maker_active", one_wbtc, weth_32),
+                ],
+                ownership: own_foreign,
+                ..FrameR2QuoteBundle::default()
+            },
+        )?;
+        assert_eq!(
+            picked_foreign.as_deref(),
+            Some("tail_univ3_wbtc_weth"),
+            "foreign-maker standby & non-standby PropAMM tails MUST be rejected in favor of committed UniV3 WETH pool"
+        );
+
+        // Case 2: Unowned standby PropAMM (`Metric` 31 WETH/WBTC, empty ownership) MUST be rejected!
+        let picked_unowned_standby = run_tail_case(
+            2,
+            FrameR2QuoteBundle {
+                active_quotes: vec![
+                    EdgeQuote::new("cyc_goliath", one_wbtc, U256::from(100_000_000_000u64)),
+                    EdgeQuote::new("tail_metric_standby_propamm", one_wbtc, weth_31),
+                ],
+                ..FrameR2QuoteBundle::default()
+            },
+        )?;
+        assert_eq!(
+            picked_unowned_standby.as_deref(),
+            Some("tail_univ3_wbtc_weth"),
+            "unowned standby PropAMM tail MUST be rejected in favor of committed UniV3 WETH pool"
+        );
+
+        // Case 3: Standby PropAMM strictly owned by the SAME venue ALREADY used by `cycle_edges`
+        // (`vk_goliath`) adds zero extra speculative maker dependency and IS permitted.
+        let mut own_same = FrameEdgeOwnership {
+            venue_keys_by_edge: BTreeMap::new(),
+            priced_edge_ids: BTreeSet::from([
+                "cyc_goliath".to_string(),
+                "tail_metric_standby_propamm".to_string(),
+            ]),
+            diff_only_edge_ids: Vec::new(),
+            ever_priced_edge_ids: BTreeSet::new(),
+            suppressed_ever_priced_diff_edge_ids: BTreeSet::new(),
+        };
+        own_same
+            .venue_keys_by_edge
+            .insert("cyc_goliath".to_string(), BTreeSet::from([vk_goliath.clone()]));
+        own_same.venue_keys_by_edge.insert(
+            "tail_metric_standby_propamm".to_string(),
+            BTreeSet::from([vk_goliath]),
+        );
+        let picked_same = run_tail_case(
+            3,
+            FrameR2QuoteBundle {
+                active_quotes: vec![
+                    EdgeQuote::new("cyc_goliath", one_wbtc, U256::from(100_000_000_000u64)),
+                    EdgeQuote::new("tail_metric_standby_propamm", one_wbtc, weth_31),
+                ],
+                ownership: own_same,
+                ..FrameR2QuoteBundle::default()
+            },
+        )?;
+        assert_eq!(
+            picked_same.as_deref(),
+            Some("tail_metric_standby_propamm"),
+            "same-venue PropAMM tail (subset of cycle venues) remains permitted"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn c14_0_block_scan_keeps_full_graph_even_with_self_heal_passive() -> Result<(), String> {
+        use crate::r2_overlay::SingleLegProbeOutcome;
+
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+        let clock = VirtualClock::new(1_799_142_000_000);
+        let bh = B256::repeat_byte(0xf4);
+        let block_number = 26_735_300u64;
+
+        let tok_a = address!("c140000000000000000000000000000000000301");
+        let tok_b = address!("c140000000000000000000000000000000000302");
+        let tok_c = address!("c140000000000000000000000000000000000303");
+        let pool_a1 = address!("c140000000000000000000000000000000000311");
+        let pool_a2 = address!("c140000000000000000000000000000000000312");
+        let pool_b1 = address!("c140000000000000000000000000000000000321");
+        let pool_b2 = address!("c140000000000000000000000000000000000322");
+        let pool_c1 = address!("c140000000000000000000000000000000000331");
+        let pool_c2 = address!("c140000000000000000000000000000000000332");
+
+        let topo = StaticTopology::build(
+            1,
+            "c14-0-block-scan-sh",
+            bh,
+            vec![
+                mk_static_edge("cyc_a1", pool_a1, WETH_ADDRESS, tok_a),
+                mk_static_edge("cyc_a2", pool_a2, tok_a, WETH_ADDRESS),
+                mk_static_edge("cyc_b1", pool_b1, WETH_ADDRESS, tok_b),
+                mk_static_edge("cyc_b2", pool_b2, tok_b, WETH_ADDRESS),
+                mk_static_edge("cyc_c1", pool_c1, WETH_ADDRESS, tok_c),
+                mk_static_edge("cyc_c2", pool_c2, tok_c, WETH_ADDRESS),
+            ],
+        );
+
+        let one_eth = U256::from(1_000_000_000_000_000_000u128);
+        let mut ov = QuoteOverlay {
+            block_number,
+            block_hash: bh,
+            ..QuoteOverlay::default()
+        };
+        // Cycle A: +10% (completely untouched by self-heal; MUST be found by full-graph BlockScan!).
+        ov.quotes.insert(
+            "cyc_a1".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: one_eth,
+                amount_out_raw: U256::from(1_100_000_000_000_000_000u128),
+            },
+        );
+        ov.quotes.insert(
+            "cyc_a2".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: one_eth,
+                amount_out_raw: one_eth,
+            },
+        );
+        // Cycle B: flat 1:1 (only `cyc_b1` receives `LiveDrifted` passive self-heal quote).
+        ov.quotes.insert(
+            "cyc_b1".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: one_eth,
+                amount_out_raw: one_eth,
+            },
+        );
+        ov.quotes.insert(
+            "cyc_b2".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: one_eth,
+                amount_out_raw: one_eth,
+            },
+        );
+        // Cycle C: +15% in base quotes, BUT `cyc_c1` is disabled by `self_heal_disabled_set`!
+        ov.quotes.insert(
+            "cyc_c1".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: one_eth,
+                amount_out_raw: U256::from(1_150_000_000_000_000_000u128),
+            },
+        );
+        ov.quotes.insert(
+            "cyc_c2".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: one_eth,
+                amount_out_raw: one_eth,
+            },
+        );
+        ov.token_to_weth_ratios
+            .insert(WETH_ADDRESS, TokenMarkRate::one());
+        ov.token_to_weth_ratios.insert(tok_a, TokenMarkRate::one());
+        ov.token_to_weth_ratios.insert(tok_b, TokenMarkRate::one());
+        ov.token_to_weth_ratios.insert(tok_c, TokenMarkRate::one());
+
+        let snapshot = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number,
+            block_hash: bh,
+            parent_hash: B256::ZERO,
+            timestamp_sec: 1_799_142_000,
+            base_fee_per_gas_wei: 1_000_000_000,
+            next_base_fee_wei: 1_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: Arc::clone(&topo),
+            quote_overlay: Arc::new(ov),
+        });
+
+        let revm = Arc::new(RevmCoreInner::new_memory_only_inproc(hot_pool_threads())?);
+        let snapshots = Arc::new(BlockSnapshotStore::new(Arc::clone(&snapshot)));
+        let r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
+            Arc::clone(&snapshots),
+            Arc::clone(&revm),
+        ));
+        let commit_out =
+            r2_overlay.commit_block_snapshot(Arc::clone(&snapshot), CommitSnapshotMeta::default())?;
+        let sh_epoch = commit_out.self_heal_epoch;
+
+        // Seed BOTH a `LiveDrifted` passive refreshed quote (`cyc_b1`) AND a `ConfirmedSelfRevert`
+        // disabled edge (`cyc_c1`) in `SingleLegSelfHealer`!
+        let _ = r2_overlay.self_healer().record_single_leg_outcome(
+            "cyc_b1",
+            sh_epoch,
+            Some((one_eth, one_eth)),
+            SingleLegProbeOutcome::LiveDrifted {
+                amount_in: one_eth,
+                amount_out: U256::from(990_000_000_000_000_000u128),
+                deviation_bps: 100,
+            },
+        );
+        let _ = r2_overlay.self_healer().record_single_leg_outcome(
+            "cyc_c1",
+            sh_epoch,
+            Some((one_eth, U256::from(1_150_000_000_000_000_000u128))),
+            SingleLegProbeOutcome::ConfirmedSelfRevert {
+                reason: "reverted".to_string(),
+            },
+        );
+        assert!(
+            r2_overlay
+                .self_healer()
+                .current_passive_refreshed_quotes(sh_epoch)
+                .contains_key("cyc_b1"),
+            "test precondition: sh_passive_refreshed must be non-empty"
+        );
+        let sh_disabled = r2_overlay.self_healer().current_disabled_edges(sh_epoch);
+        assert!(
+            sh_disabled.contains("cyc_c1"),
+            "test precondition: self_heal_disabled_set must contain cyc_c1"
+        );
+
+        // Verify `build_frame_overlay_for_bundle` with `has_overlay = false` produces
+        // `BuiltFrameOverlay::BlockScan` AND preserves `self_heal_disabled_set`!
+        let table = UnifiedEnumTable::from_block_snapshot(&snapshot, WETH_ADDRESS, false)?;
+        let built = build_frame_overlay_for_bundle(
+            &table,
+            &FrameR2QuoteBundle::default(),
+            &sh_disabled,
+            false,
+        )?;
+        assert!(matches!(built.built, BuiltFrameOverlay::BlockScan));
+        assert!(
+            built.effective_disabled.contains("cyc_c1"),
+            "BlockScan must still honor self_heal_disabled_set"
+        );
+
+        // Evaluate `OpportunitySource::BlockScan`: previously `sh_passive_refreshed` flipped
+        // `has_overlay = true` and diverted BlockScan into OverlayAnchored with 0 active edges
+        // (`enum_cycles_found == 0`)! Now BlockScan runs full-graph and discovers Cycle A while
+        // seat selection filters out self-heal-disabled Cycle C (`selected_seat_count == 1`).
+        let evaluator = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                chain_id: 1,
+                executor_address: BOTVM_EXECUTOR,
+                owner_address: BOTVM_OWNER,
+                weth_address: WETH_ADDRESS,
+                funding_tokens: vec![WETH_ADDRESS],
+                run_block_scan_sizing: false,
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&revm),
+            None,
+            None,
+            None,
+        );
+        let sink = RecordingWaveSink::new();
+        let telemetry = NoopTestTelemetry::new("c14_0_block_scan");
+        let ctx = OpportunityEvalContext {
+            entry_mode: EntryMode::Replay,
+            clock: &clock,
+            r2_overlay: &r2_overlay,
+            wave_sink: &sink,
+            telemetry: &telemetry,
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+        let bs_task = OpportunityTask {
+            task_id: 14_200,
+            source: OpportunitySource::BlockScan,
+            stream_name: "block-scan".into(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&snapshot),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: None,
+            channel_hint: None,
+            target_block: Some(block_number + 1),
+            received_at_ms: clock.now_unix_ms(),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        let (_, rec) = evaluator.evaluate_opportunity_task_detailed(&bs_task, &ctx)?;
+        assert!(
+            rec.enum_cycles_found >= 1,
+            "BlockScan MUST NOT be diverted by sh_passive_refreshed; expected full-graph cycles >= 1, got {}",
+            rec.enum_cycles_found
+        );
+        assert_eq!(
+            rec.selected_seat_count, 1,
+            "BlockScan must select healthy Cycle A while excluding self-heal-disabled Cycle C; got {}",
+            rec.selected_seat_count
+        );
         Ok(())
     }
 }
