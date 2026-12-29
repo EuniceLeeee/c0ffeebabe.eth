@@ -79,6 +79,28 @@ impl LogScopeKind {
             other => Err(format!("unknown DeclarativeLogScopeKind: {other}")),
         }
     }
+
+    /// Returns `true` if this scope kind represents a non-price / peripheral / router /
+    /// constant-rate contract rather than a dynamic price-bearing pool contract (`C14.3`).
+    #[inline]
+    pub fn is_non_price_or_peripheral(self) -> bool {
+        matches!(
+            self,
+            Self::NonPriceExternal
+                | Self::StatelessRouter
+                | Self::ImmutableZeroLogAdapter
+                | Self::ConstantRateRail
+        )
+    }
+
+    /// Returns `true` if this scope kind represents a price-bearing pool contract (`C14.3`).
+    #[inline]
+    pub fn is_price_bearing(self) -> bool {
+        matches!(
+            self,
+            Self::PoolIdBytes32 | Self::PoolIdAddress | Self::AssetScoped
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -359,6 +381,40 @@ pub struct CompiledPoolLogScopes {
 }
 
 impl CompiledPoolLogScopes {
+    /// Removes misclassified `LogScopeKind::NonPriceExternal` contract-scope overrides (and their
+    /// `"ignore"` topic rules) for contracts that are themselves active non-singleton priced swap
+    /// pools (`priced_pool_addresses`), while preserving `ConstantRateRail`, `StatelessRouter`,
+    /// `ImmutableZeroLogAdapter`, and genuine non-pool `NonPriceExternal` peripherals (`C14.3`
+    /// R2-P0-1).
+    pub fn strip_non_price_external_for_priced_pools(
+        &mut self,
+        priced_pool_addresses: &HashSet<Address>,
+    ) -> usize {
+        let mut stripped = 0usize;
+        for &addr in priced_pool_addresses {
+            if self
+                .contracts_by_addr
+                .get(&addr)
+                .is_some_and(|c| c.scope_kind == LogScopeKind::NonPriceExternal)
+            {
+                self.contracts_by_addr.remove(&addr);
+                stripped = stripped.saturating_add(1);
+            }
+        }
+        stripped
+    }
+
+    /// Returns a cloned [`CompiledPoolLogScopes`] with misclassified `NonPriceExternal` overrides
+    /// stripped for any address in `priced_pool_addresses` (`C14.3` R2-P0-1).
+    pub fn without_non_price_external_for_priced_pools(
+        &self,
+        priced_pool_addresses: &HashSet<Address>,
+    ) -> Self {
+        let mut cloned = self.clone();
+        cloned.strip_non_price_external_for_priced_pools(priced_pool_addresses);
+        cloned
+    }
+
     pub fn settlement_balance_only(&self, owner: Address) -> bool {
         if self
             .contracts_by_addr
@@ -632,8 +688,58 @@ fn merge_family_into_aggregate(
 }
 
 fn merge_contract_into(existing: &mut CompiledContractScope, incoming: CompiledContractScope) {
-    for (t, act) in incoming.topic_rules {
-        existing.topic_rules.entry(t).or_insert(act);
+    // C14.3 R2-P0-1: A `non-price-external` / peripheral declaration from one selector family MUST
+    // NEVER overwrite or suppress a real price-bearing contract scope (or inject `"ignore"` rules
+    // that mask a price-bearing topic action!) from another selector family, regardless of merge
+    // order.
+    if existing.scope_kind.is_non_price_or_peripheral() && incoming.scope_kind.is_price_bearing() {
+        let prev_non_ignore: HashMap<B256, CompiledTopicAction> = existing
+            .topic_rules
+            .drain()
+            .filter(|(_, act)| *act != CompiledTopicAction::Ignore)
+            .collect();
+        existing.topic_rules = incoming.topic_rules;
+        for (t, act) in prev_non_ignore {
+            existing.topic_rules.entry(t).or_insert(act);
+        }
+        existing.scope_kind = incoming.scope_kind;
+        existing.unknown_topic_behavior = incoming.unknown_topic_behavior;
+    } else if existing.scope_kind.is_price_bearing()
+        && incoming.scope_kind.is_non_price_or_peripheral()
+    {
+        for (t, act) in incoming.topic_rules {
+            if act == CompiledTopicAction::Ignore {
+                continue;
+            }
+            match existing.topic_rules.get_mut(&t) {
+                Some(prior) => {
+                    if *prior == CompiledTopicAction::Ignore {
+                        *prior = act;
+                    }
+                }
+                None => {
+                    existing.topic_rules.insert(t, act);
+                }
+            }
+        }
+    } else {
+        for (t, act) in incoming.topic_rules {
+            match existing.topic_rules.get_mut(&t) {
+                Some(prior) => {
+                    if *prior == CompiledTopicAction::Ignore && act != CompiledTopicAction::Ignore {
+                        *prior = act;
+                    }
+                }
+                None => {
+                    existing.topic_rules.insert(t, act);
+                }
+            }
+        }
+        if existing.unknown_topic_behavior == UnknownTopicBehavior::FailClosed
+            || incoming.unknown_topic_behavior == UnknownTopicBehavior::FailClosed
+        {
+            existing.unknown_topic_behavior = UnknownTopicBehavior::FailClosed;
+        }
     }
     for anon in incoming.anonymous_rules {
         if !existing.anonymous_rules.contains(&anon) {
@@ -648,11 +754,6 @@ fn merge_contract_into(existing: &mut CompiledContractScope, incoming: CompiledC
     }
     existing.settlement_balance_only =
         existing.settlement_balance_only || incoming.settlement_balance_only;
-    if existing.unknown_topic_behavior == UnknownTopicBehavior::FailClosed
-        || incoming.unknown_topic_behavior == UnknownTopicBehavior::FailClosed
-    {
-        existing.unknown_topic_behavior = UnknownTopicBehavior::FailClosed;
-    }
     if existing.binding_check_lookup_selector.is_none() {
         existing.binding_check_lookup_selector = incoming.binding_check_lookup_selector;
     }
@@ -992,4 +1093,182 @@ fn slice_hex_word_from_bytes(data: &[u8], start_hex: usize, end_hex: usize) -> O
     // General fallback for odd nibble offsets.
     let full = hex::encode(data);
     Some(format!("0x{}", &full[hex_start..hex_end]))
+}
+
+#[cfg(test)]
+mod c14_3_log_scope_tests {
+    use super::*;
+    use alloy_primitives::{address, b256};
+
+    #[test]
+    fn c14_3_non_price_external_never_masks_priced_scope_in_either_merge_order() {
+        let pool_addr = address!("88e6a0c2ddd26feeb64f039a2c41296fcb3f5640");
+        let swap_topic =
+            b256!("c42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67");
+        let extra_topic =
+            b256!("70935338e69775456a85ddef226c395fb668b63fa0115f5f20610b388e6ca9c0");
+        let pool_id_word = B256::repeat_byte(0x42);
+
+        let mk_non_price = || CompiledContractScope {
+            address: pool_addr,
+            scope_kind: LogScopeKind::NonPriceExternal,
+            id_format: None,
+            settlement_balance_only: false,
+            unknown_topic_behavior: UnknownTopicBehavior::Ignore,
+            ignore_pool_id_calldata_selectors: HashSet::new(),
+            binding_check_lookup_selector: None,
+            topic_rules: HashMap::from([
+                (swap_topic, CompiledTopicAction::Ignore),
+                (extra_topic, CompiledTopicAction::Ignore),
+            ]),
+            anonymous_rules: Vec::new(),
+        };
+        let mk_priced = || CompiledContractScope {
+            address: pool_addr,
+            scope_kind: LogScopeKind::PoolIdBytes32,
+            id_format: Some("keccak-bytes32".to_string()),
+            settlement_balance_only: false,
+            unknown_topic_behavior: UnknownTopicBehavior::FailClosed,
+            ignore_pool_id_calldata_selectors: HashSet::new(),
+            binding_check_lookup_selector: None,
+            topic_rules: HashMap::from([(
+                swap_topic,
+                CompiledTopicAction::TopicBytes32 { topic_index: 1 },
+            )]),
+            anonymous_rules: Vec::new(),
+        };
+
+        // Order A: `non-price-external` appears first (e.g. selector `0x48c89491`), then price-bearing!
+        let mut merged_a = mk_non_price();
+        merge_contract_into(&mut merged_a, mk_priced());
+        assert_eq!(merged_a.scope_kind, LogScopeKind::PoolIdBytes32);
+        assert_eq!(
+            merged_a.topic_rules.get(&swap_topic),
+            Some(&CompiledTopicAction::TopicBytes32 { topic_index: 1 }),
+            "price-bearing Swap rule MUST override prior NonPriceExternal Ignore"
+        );
+        assert!(
+            !merged_a.topic_rules.contains_key(&extra_topic),
+            "stale NonPriceExternal Ignore rules must not linger on promoted price-bearing contract"
+        );
+        assert_eq!(
+            merged_a.unknown_topic_behavior,
+            UnknownTopicBehavior::FailClosed
+        );
+
+        // Order B: price-bearing appears first, then `non-price-external`!
+        let mut merged_b = mk_priced();
+        merge_contract_into(&mut merged_b, mk_non_price());
+        assert_eq!(merged_b.scope_kind, LogScopeKind::PoolIdBytes32);
+        assert_eq!(
+            merged_b.topic_rules.get(&swap_topic),
+            Some(&CompiledTopicAction::TopicBytes32 { topic_index: 1 })
+        );
+        assert!(
+            !merged_b.topic_rules.contains_key(&extra_topic),
+            "incoming NonPriceExternal Ignore MUST NOT be injected into price-bearing contract"
+        );
+
+        // Verify `CompiledPoolLogScopes::read_pool_ids` decodes the Swap event (never ignored!).
+        let scopes = finalize_pool_log_scopes(
+            HashMap::from([(pool_addr, merged_a)]),
+            HashMap::new(),
+            HashSet::new(),
+            HashSet::new(),
+            HashSet::new(),
+            BaseSqlEdgePriceLogScopes::default(),
+        );
+        let swap_log = LogView {
+            address: pool_addr,
+            topics: &[swap_topic, pool_id_word],
+            data: &[],
+        };
+        assert_eq!(
+            scopes.read_pool_ids(swap_log),
+            Some(vec![format_b256_lower(pool_id_word)])
+        );
+    }
+
+    #[test]
+    fn c14_3_strip_non_price_external_for_priced_pools_preserves_rails_and_true_peripherals() {
+        let univ3_0x88e6 = address!("88e6a0c2ddd26feeb64f039a2c41296fcb3f5640");
+        let true_non_price = address!("35d1b3f3d7966a1dfe207aa4514c12a259a0492b");
+        let constant_rail = address!("3225737a9bbb6473cb4a45b7244aca2befdb276a");
+        let swap_topic =
+            b256!("c42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67");
+
+        let mk_scope = |addr: Address, kind: LogScopeKind| CompiledContractScope {
+            address: addr,
+            scope_kind: kind,
+            id_format: None,
+            settlement_balance_only: false,
+            unknown_topic_behavior: UnknownTopicBehavior::FailClosed,
+            ignore_pool_id_calldata_selectors: HashSet::new(),
+            binding_check_lookup_selector: None,
+            topic_rules: HashMap::from([(swap_topic, CompiledTopicAction::Ignore)]),
+            anonymous_rules: Vec::new(),
+        };
+
+        let mut scopes = finalize_pool_log_scopes(
+            HashMap::from([
+                (
+                    univ3_0x88e6,
+                    mk_scope(univ3_0x88e6, LogScopeKind::NonPriceExternal),
+                ),
+                (
+                    true_non_price,
+                    mk_scope(true_non_price, LogScopeKind::NonPriceExternal),
+                ),
+                (
+                    constant_rail,
+                    mk_scope(constant_rail, LogScopeKind::ConstantRateRail),
+                ),
+            ]),
+            HashMap::new(),
+            HashSet::new(),
+            HashSet::new(),
+            HashSet::new(),
+            BaseSqlEdgePriceLogScopes::default(),
+        );
+
+        // Before stripping, `0x88e6` Swap is erroneously ignored (`Some(vec![])`).
+        assert_eq!(
+            scopes.read_pool_ids(LogView {
+                address: univ3_0x88e6,
+                topics: &[swap_topic],
+                data: &[],
+            }),
+            Some(Vec::new())
+        );
+
+        let priced_pools = HashSet::from([univ3_0x88e6, constant_rail]);
+        let stripped = scopes.strip_non_price_external_for_priced_pools(&priced_pools);
+        assert_eq!(stripped, 1);
+
+        // `0x88e6` is stripped -> `read_pool_ids` returns `None` (no Ignore override!).
+        assert!(!scopes.contracts_by_addr.contains_key(&univ3_0x88e6));
+        assert_eq!(
+            scopes.read_pool_ids(LogView {
+                address: univ3_0x88e6,
+                topics: &[swap_topic],
+                data: &[],
+            }),
+            None
+        );
+        // True non-pool `NonPriceExternal` and `ConstantRateRail` remain intact!
+        assert_eq!(
+            scopes
+                .contracts_by_addr
+                .get(&true_non_price)
+                .map(|c| c.scope_kind),
+            Some(LogScopeKind::NonPriceExternal)
+        );
+        assert_eq!(
+            scopes
+                .contracts_by_addr
+                .get(&constant_rail)
+                .map(|c| c.scope_kind),
+            Some(LogScopeKind::ConstantRateRail)
+        );
+    }
 }

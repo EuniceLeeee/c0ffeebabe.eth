@@ -1567,6 +1567,39 @@ pub struct TouchIndex {
     pub aggregate_scopes: Arc<CompiledPoolLogScopes>,
 }
 
+fn sanitize_aggregate_scopes_for_primary_pools(
+    primary_dispatcher: &ScopedPoolLegDispatcher,
+    extra_manager_addrs: &HashSet<Address>,
+    aggregate_scopes: Arc<CompiledPoolLogScopes>,
+) -> Arc<CompiledPoolLogScopes> {
+    let mut manager_addrs: HashSet<Address> = extra_manager_addrs.clone();
+    manager_addrs.extend(aggregate_scopes.known_scoped_singletons.iter().copied());
+    manager_addrs.extend(aggregate_scopes.pair_scoped_singletons.iter().copied());
+    for slice in &primary_dispatcher.slices {
+        manager_addrs.extend(slice.index.managers.iter().copied());
+    }
+    let mut primary_single_pools: HashSet<Address> = HashSet::new();
+    for slice in &primary_dispatcher.slices {
+        for (&addr, sel) in &slice.index.single_addr_entries {
+            if !sel.is_empty() && !manager_addrs.contains(&addr) {
+                primary_single_pools.insert(addr);
+            }
+        }
+    }
+    let needs_strip = primary_single_pools.iter().any(|addr| {
+        aggregate_scopes
+            .contracts_by_addr
+            .get(addr)
+            .is_some_and(|c| c.scope_kind == LogScopeKind::NonPriceExternal)
+    });
+    if !needs_strip {
+        return aggregate_scopes;
+    }
+    let mut sanitized = (*aggregate_scopes).clone();
+    sanitized.strip_non_price_external_for_priced_pools(&primary_single_pools);
+    Arc::new(sanitized)
+}
+
 impl TouchIndex {
     /// Constructs a [`TouchIndex`] directly from prebuilt primary/extra dispatchers and scopes.
     pub fn from_dispatchers(
@@ -1582,6 +1615,11 @@ impl TouchIndex {
                 }
             }
         }
+        let aggregate_scopes = sanitize_aggregate_scopes_for_primary_pools(
+            &primary_dispatcher,
+            &extra_manager_addrs,
+            aggregate_scopes,
+        );
         Self {
             primary_dispatcher,
             extra_dispatcher,
@@ -1728,6 +1766,23 @@ impl TouchIndex {
         let primary_dispatcher = ScopedPoolLegDispatcher::new(primary_slices?);
 
         let mut extra_manager_addrs = HashSet::new();
+        for rows in extra_by_sel.values() {
+            for row in rows {
+                if row.pool_id.is_some() {
+                    extra_manager_addrs.insert(row.pool_address);
+                }
+            }
+        }
+        // C14.3 R2-P0-1: Strip misclassified `LogScopeKind::NonPriceExternal` entries from
+        // `aggregate_scopes` for any contract that is itself an active non-manager single-pool
+        // swap pool in `primary_dispatcher` (e.g. UniV3 `0x88e6...` tagged `non-price-external`
+        // inside UniV4's `touched.json`).
+        let aggregate_scopes = sanitize_aggregate_scopes_for_primary_pools(
+            &primary_dispatcher,
+            &extra_manager_addrs,
+            aggregate_scopes,
+        );
+
         let extra_dispatcher = if extra_by_sel.is_empty() {
             None
         } else {
@@ -1844,9 +1899,42 @@ impl TouchIndex {
         false
     }
 
-    /// Returns `true` iff `addr` is declared as a stateless router or non-price / constant-rate
-    /// external peripheral in `aggregate_scopes` (`C12.3C`).
-    pub fn is_stateless_or_non_price_address(&self, addr: Address) -> bool {
+    /// Collects all active non-manager single-pool contract addresses registered in
+    /// `primary_dispatcher` (`C14.3` R2-P0-1).
+    pub fn primary_single_pool_addresses(&self) -> HashSet<Address> {
+        let mut out = HashSet::new();
+        for slice in &self.primary_dispatcher.slices {
+            for (&addr, sel) in &slice.index.single_addr_entries {
+                if !sel.is_empty() && !self.is_known_manager(addr) {
+                    out.insert(addr);
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns `true` iff `addr` is registered as a non-manager single-pool contract in
+    /// `primary_dispatcher` (`C14.3` R2-P0-1).
+    pub fn is_primary_single_pool(&self, addr: Address) -> bool {
+        if self.is_known_manager(addr) {
+            return false;
+        }
+        self.primary_dispatcher
+            .slices_by_addr
+            .get(&addr)
+            .is_some_and(|idxs| {
+                idxs.iter().any(|&i| {
+                    let idx = &self.primary_dispatcher.slices[i].index;
+                    !idx.is_manager(addr)
+                        && idx.for_single_pool(addr).is_some_and(|s| !s.is_empty())
+                })
+            })
+    }
+
+    /// Returns `true` iff `addr` is declared as a stateless router, immutable zero-log adapter,
+    /// or constant-rate rail in `aggregate_scopes` (excluding `NonPriceExternal`, which must
+    /// never mask an active priced swap pool — `C14.3` R2-P0-1).
+    pub fn is_strictly_stateless_or_constant_rate_address(&self, addr: Address) -> bool {
         self.aggregate_scopes.stateless_routers.contains(&addr)
             || self
                 .aggregate_scopes
@@ -1856,23 +1944,41 @@ impl TouchIndex {
                     matches!(
                         c.scope_kind,
                         LogScopeKind::StatelessRouter
-                            | LogScopeKind::NonPriceExternal
                             | LogScopeKind::ImmutableZeroLogAdapter
                             | LogScopeKind::ConstantRateRail
                     )
                 })
     }
 
+    /// Returns `true` iff `addr` is declared as a stateless router or non-price / constant-rate
+    /// external peripheral in `aggregate_scopes` (`C12.3C`, `C14.3`).
+    ///
+    /// A contract that is itself an active non-manager single-pool contract in
+    /// `primary_dispatcher` is NEVER treated as `LogScopeKind::NonPriceExternal`.
+    pub fn is_stateless_or_non_price_address(&self, addr: Address) -> bool {
+        if self.is_strictly_stateless_or_constant_rate_address(addr) {
+            return true;
+        }
+        self.aggregate_scopes
+            .contracts_by_addr
+            .get(&addr)
+            .is_some_and(|c| {
+                c.scope_kind == LogScopeKind::NonPriceExternal && !self.is_primary_single_pool(addr)
+            })
+    }
+
     /// Registers discovered third-party state-contract read-set bindings
     /// (`discovered_contract_addr -> dependent_edge_ids`) into `extra_dispatcher` using
     /// `pool_id = None` and `activity = None` so any price-moving log emitted by a discovered
     /// third-party pool (for example, a UniV3 pool `SLOAD`ed internally by a UniV4 wrapper hook)
-    /// triggers L0 cutover refresh of the dependent edges (`C12.3B`).
+    /// triggers L0 cutover refresh of the dependent edges (`C12.3B`, `C14.3`).
     ///
     /// Guarantees:
     /// - Strictly skips `Address::ZERO`, EVM precompiles, known singleton managers
-    ///   (`is_known_manager(addr)`), stateless routers / non-price scopes, and an edge's own
-    ///   primary `pool_address`;
+    ///   (`is_known_manager(addr)`), stateless routers / constant-rate rails / genuine non-pool
+    ///   `NonPriceExternal` scopes, and an edge's own primary `pool_address`;
+    /// - NEVER lets a misclassified `NonPriceExternal` / `Ignore` entry mask an active priced
+    ///   pool (`primary_single_pool_addresses` or caller-provided `priced_pool_addresses`);
     /// - Deduplicates cleanly against all existing primary and extra non-manager bindings without
     ///   widening existing declared `PoolActivityRule`s;
     /// - Pure sequential construction (zero Rayon).
@@ -1880,6 +1986,20 @@ impl TouchIndex {
         &self,
         bindings: &BTreeMap<Address, BTreeSet<String>>,
         edges: &[SqlPriceEdge],
+    ) -> Result<Self, String> {
+        self.with_discovered_extra_touches_and_priced_pools(bindings, edges, None)
+    }
+
+    /// Same as [`Self::with_discovered_extra_touches`], additionally accepting an explicit
+    /// `priced_pool_addresses` set (non-singleton priced swap pools from
+    /// `static_topology.edges_by_pool`) so a misclassified `NonPriceExternal` / `Ignore` entry
+    /// in `aggregate_scopes` can never block binding or log matching for a real priced pool
+    /// (`C14.3` R2-P0-1).
+    pub fn with_discovered_extra_touches_and_priced_pools(
+        &self,
+        bindings: &BTreeMap<Address, BTreeSet<String>>,
+        edges: &[SqlPriceEdge],
+        priced_pool_addresses: Option<&HashSet<Address>>,
     ) -> Result<Self, String> {
         if bindings.is_empty() || edges.is_empty() {
             return Ok(self.clone());
@@ -1893,6 +2013,27 @@ impl TouchIndex {
         }
         if referenced_edge_ids.is_empty() {
             return Ok(self.clone());
+        }
+
+        let mut effective_priced_pools = self.primary_single_pool_addresses();
+        if let Some(extra_priced) = priced_pool_addresses {
+            for &addr in extra_priced {
+                if addr != Address::ZERO
+                    && !is_evm_precompile_address(addr)
+                    && !self.is_known_manager(addr)
+                {
+                    effective_priced_pools.insert(addr);
+                }
+            }
+        }
+        for edge in edges {
+            if edge.pool_id.is_none()
+                && edge.pool_address != Address::ZERO
+                && !is_evm_precompile_address(edge.pool_address)
+                && !self.is_known_manager(edge.pool_address)
+            {
+                effective_priced_pools.insert(edge.pool_address);
+            }
         }
 
         let mut edge_info: HashMap<&str, (Address, String)> =
@@ -1925,7 +2066,9 @@ impl TouchIndex {
             if addr == Address::ZERO
                 || is_evm_precompile_address(addr)
                 || self.is_known_manager(addr)
-                || self.is_stateless_or_non_price_address(addr)
+                || self.is_strictly_stateless_or_constant_rate_address(addr)
+                || (!effective_priced_pools.contains(&addr)
+                    && self.is_stateless_or_non_price_address(addr))
             {
                 continue;
             }
@@ -1951,11 +2094,26 @@ impl TouchIndex {
             return Ok(self.clone());
         }
 
+        let needs_scope_strip = effective_priced_pools.iter().any(|addr| {
+            self.aggregate_scopes
+                .contracts_by_addr
+                .get(addr)
+                .is_some_and(|c| c.scope_kind == LogScopeKind::NonPriceExternal)
+        });
+        let effective_aggregate_scopes = if needs_scope_strip {
+            Arc::new(
+                self.aggregate_scopes
+                    .without_non_price_external_for_priced_pools(&effective_priced_pools),
+            )
+        } else {
+            Arc::clone(&self.aggregate_scopes)
+        };
+
         let discovered_index = PoolLegRefreshIndex::build(&new_rows, false)?;
         let discovered_slice = ScopedPoolLegSlice {
             scope_id: "discovered-readset".to_string(),
             index: discovered_index,
-            pool_log_scopes: Arc::clone(&self.aggregate_scopes),
+            pool_log_scopes: Arc::clone(&effective_aggregate_scopes),
         };
 
         let mut slices = self
@@ -1970,7 +2128,7 @@ impl TouchIndex {
             extra_dispatcher: Some(ScopedPoolLegDispatcher::new(slices)),
             extra_manager_addrs: self.extra_manager_addrs.clone(),
             claim_index: self.claim_index.clone(),
-            aggregate_scopes: Arc::clone(&self.aggregate_scopes),
+            aggregate_scopes: effective_aggregate_scopes,
         })
     }
 
@@ -2516,6 +2674,163 @@ mod canonical_l0_touch_tests {
         assert!(
             mgr_call.direct_leg_ids.is_empty(),
             "raw singleton PoolManager must NEVER be bound into extra_dispatcher"
+        );
+    }
+
+    #[test]
+    fn c14_3_non_price_external_never_masks_priced_v3_pool_0x88e6() {
+        use crate::touch::log_scopes::{
+            CompiledContractScope, CompiledTopicAction, UnknownTopicBehavior,
+        };
+
+        let weth = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
+        let usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let pool_manager = address!("000000000004444c5dc75cb358380d2e3de08a90");
+        let univ3_0x88e6 = address!("88e6a0c2ddd26feeb64f039a2c41296fcb3f5640");
+        let true_non_price = address!("35d1b3f3d7966a1dfe207aa4514c12a259a0492b");
+        let constant_rail = address!("3225737a9bbb6473cb4a45b7244aca2befdb276a");
+        let v4_pool_id =
+            "0xdd5df92b00000000000000000000000000000000000000000000000000000001".to_string();
+        let v4_leg_id = "edge:v4:0xdd5df92b:usdc-weth".to_string();
+        let v3_leg_id = "edge:univ3:0x88e6:usdc-weth".to_string();
+        let swap_topic =
+            b256!("c42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67");
+
+        // Reproduce the exact `selector-48c89491-family/touched.json:639-653` poisoning where
+        // UniV3 `0x88e6` is declared `non-price-external` with `ignore` on Swap (`0xc42079f9`)!
+        let mut poisoned_scopes = CompiledPoolLogScopes::default();
+        poisoned_scopes.contracts_by_addr.insert(
+            univ3_0x88e6,
+            CompiledContractScope {
+                address: univ3_0x88e6,
+                scope_kind: LogScopeKind::NonPriceExternal,
+                id_format: None,
+                settlement_balance_only: false,
+                unknown_topic_behavior: UnknownTopicBehavior::FailClosed,
+                ignore_pool_id_calldata_selectors: HashSet::new(),
+                binding_check_lookup_selector: None,
+                topic_rules: HashMap::from([(swap_topic, CompiledTopicAction::Ignore)]),
+                anonymous_rules: Vec::new(),
+            },
+        );
+        poisoned_scopes.contracts_by_addr.insert(
+            true_non_price,
+            CompiledContractScope {
+                address: true_non_price,
+                scope_kind: LogScopeKind::NonPriceExternal,
+                id_format: None,
+                settlement_balance_only: false,
+                unknown_topic_behavior: UnknownTopicBehavior::FailClosed,
+                ignore_pool_id_calldata_selectors: HashSet::new(),
+                binding_check_lookup_selector: None,
+                topic_rules: HashMap::from([(swap_topic, CompiledTopicAction::Ignore)]),
+                anonymous_rules: Vec::new(),
+            },
+        );
+        poisoned_scopes.contracts_by_addr.insert(
+            constant_rail,
+            CompiledContractScope {
+                address: constant_rail,
+                scope_kind: LogScopeKind::ConstantRateRail,
+                id_format: None,
+                settlement_balance_only: false,
+                unknown_topic_behavior: UnknownTopicBehavior::FailClosed,
+                ignore_pool_id_calldata_selectors: HashSet::new(),
+                binding_check_lookup_selector: None,
+                topic_rules: HashMap::new(),
+                anonymous_rules: Vec::new(),
+            },
+        );
+
+        let primary_idx = PoolLegRefreshIndex::build_published(&[
+            PoolLegBinding {
+                pool_address: pool_manager,
+                pool_id: Some(v4_pool_id.clone()),
+                pool_namespace: None,
+                leg_id: v4_leg_id.clone(),
+                state_key: format!("1:{pool_manager:#x}:{v4_pool_id}"),
+                activity: Some(PoolActivityRule {
+                    on: vec![ActivityKind::PoolIdEvent],
+                    assets: Vec::new(),
+                }),
+            },
+            PoolLegBinding {
+                pool_address: univ3_0x88e6,
+                pool_id: None,
+                pool_namespace: None,
+                leg_id: v3_leg_id.clone(),
+                state_key: format!("1:{univ3_0x88e6:#x}"),
+                activity: Some(PoolActivityRule {
+                    on: vec![ActivityKind::LogEmitter],
+                    assets: Vec::new(),
+                }),
+            },
+        ])
+        .expect("primary index");
+        let empty_v3_scopes = Arc::new(CompiledPoolLogScopes::default());
+        let base_touch = TouchIndex::from_dispatchers(
+            ScopedPoolLegDispatcher::new(vec![ScopedPoolLegSlice {
+                scope_id: "primary".into(),
+                index: primary_idx,
+                pool_log_scopes: empty_v3_scopes,
+            }]),
+            None,
+            Arc::new(poisoned_scopes),
+        );
+
+        // `0x88e6` is an active single-pool swap contract -> NEVER treated as NonPriceExternal,
+        // while `true_non_price` and `constant_rail` REMAIN blocked!
+        assert!(base_touch.is_primary_single_pool(univ3_0x88e6));
+        assert!(!base_touch.is_stateless_or_non_price_address(univ3_0x88e6));
+        assert!(base_touch.is_stateless_or_non_price_address(true_non_price));
+        assert!(base_touch.is_stateless_or_non_price_address(constant_rail));
+
+        let edges = vec![SqlPriceEdge {
+            candidate_instance_key: v4_leg_id.clone(),
+            chain_id: 1,
+            selector: "0x48c89491".into(),
+            pool_address: pool_manager,
+            pool_namespace: None,
+            pool_id: Some(v4_pool_id),
+            token_in: usdc,
+            token_in_id: None,
+            token_out: weth,
+            token_out_id: None,
+            hook_data: None,
+            observed_params: Vec::new(),
+        }];
+        let bindings = BTreeMap::from([
+            (univ3_0x88e6, BTreeSet::from([v4_leg_id.clone()])),
+            (true_non_price, BTreeSet::from([v4_leg_id.clone()])),
+            (constant_rail, BTreeSet::from([v4_leg_id.clone()])),
+        ]);
+        let enriched = base_touch
+            .with_discovered_extra_touches(&bindings, &edges)
+            .expect("enrich with discovered readset");
+        assert!(
+            enriched.has_existing_binding(univ3_0x88e6, &v4_leg_id),
+            "0x88e6 MUST be bound to V4:0xdd5df92b despite UniV4's non-price-external tag"
+        );
+        assert!(
+            !enriched.has_existing_binding(true_non_price, &v4_leg_id),
+            "genuine non-pool NonPriceExternal contract must stay excluded"
+        );
+        assert!(
+            !enriched.has_existing_binding(constant_rail, &v4_leg_id),
+            "ConstantRateRail must stay excluded"
+        );
+
+        // Emit `0x88e6` Swap (`0xc42079f9`): MUST trigger BOTH UniV3 AND `V4:0xdd5df92b`!
+        let swap_log = RawEthLog {
+            address: univ3_0x88e6,
+            topics: vec![swap_topic],
+            data: Bytes::from(vec![0u8; 64]),
+        };
+        let matched = enriched.match_block_logs_canonical_l0(&[swap_log], None);
+        assert!(matched.direct_public_legs.contains(&v3_leg_id));
+        assert!(
+            matched.direct_public_legs.contains(&v4_leg_id),
+            "0x88e6 Swap (0xc42079f9) MUST trigger V4:0xdd5df92b refresh via [l0-readset]"
         );
     }
 }

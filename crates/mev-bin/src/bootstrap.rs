@@ -4833,20 +4833,43 @@ const CANONICAL_PERIPHERAL_INFRA_ADDRS: [Address; 3] = [
     alloy_primitives::address!("4e59b44847b379578588920ca78fbf26c0b4956c"), // Create2Deployer
 ];
 
-/// Complete exclusion and fanout-guard context for filtering L0 `DirtyEvm` read-sets (`C12.3B`, `C12.3C`).
+/// Complete exclusion and fanout-guard context for filtering L0 `DirtyEvm` read-sets
+/// (`C12.3B`, `C12.3C`, `C14.3`).
 #[derive(Debug, Clone)]
 pub struct L0ReadSetFilterContext {
     pub known_token_addresses: HashSet<Address>,
     pub harness_addresses: HashSet<Address>,
     pub fallback_only_managers: HashSet<Address>,
-    /// Explicit set of targeted singleton-manager / wrapper-hook edge IDs eligible for third-party
-    /// read-set auto-binding (`C12.3C`). When non-empty, ONLY edges in this set are considered;
-    /// when empty (e.g. minimal unit-test contexts), edges whose `pool_address` is in
-    /// `fallback_only_managers` are considered (never ordinary direct-pool AMMs!).
+    /// Explicit set of targeted singleton-manager / wrapper-hook / standby / PropAMM-oracle edge
+    /// IDs eligible for third-party read-set auto-binding (`C12.3C`, `C14.3`). When non-empty,
+    /// ONLY edges in this set are considered; when empty (e.g. minimal unit-test contexts), edges
+    /// whose `pool_address` is in `fallback_only_managers` are considered (never ordinary
+    /// direct-pool AMMs!).
     pub targeted_edge_ids: HashSet<String>,
-    /// Known peripheral / stateless / non-price external contract addresses excluded from binding
-    /// (stateless routers, folding routers/wrappers, non-price scopes, Permit2/Multicall3).
+    /// Subset of `targeted_edge_ids` that are singleton-manager / wrapper-hook edges (eligible for
+    /// underlying non-singleton priced AMM pool `conflict_resources` enrichment in
+    /// `StaticTopology` — `C14.3` R2-P0-1 bonus).
+    pub wrapper_hook_edge_ids: HashSet<String>,
+    /// Subset of `targeted_edge_ids` that are standby / PropAMM / oracle-backed single-pool edges
+    /// (eligible for `state_stream_oracle_readset_targets` binding into `StateStreamAddressIndex`
+    /// — `C14.3` R2-P0-3).
+    pub standby_or_propamm_edge_ids: HashSet<String>,
+    /// Non-singleton priced swap pool addresses from `static_topology.edges_by_pool` (`C14.3`
+    /// R2-P0-1). A contract in this set is NEVER treated as `"non-price-external"`!
+    pub priced_pool_addresses: HashSet<Address>,
+    /// Known peripheral / stateless / non-price external contract addresses excluded from BOTH L0
+    /// `TouchIndex` and R2 `StateStreamAddressIndex` (stateless routers, non-pool non-price
+    /// scopes, constant-rate rails, Permit2/Multicall3). Never contains `folding.wrapper_targets`
+    /// or `priced_pool_addresses`!
     pub excluded_peripheral_addresses: HashSet<Address>,
+    /// Contracts excluded ONLY from log-driven L0 `TouchIndex` repricing (e.g. PropAMM
+    /// `folding.wrapper_targets` shared oracle/quote vaults like Metric `0x30a88bf8` / `0xe8447019`
+    /// that must still bind into R2 `StateStreamAddressIndex` — `C14.3` R2-P0-3).
+    pub l0_log_excluded_peripherals: HashSet<Address>,
+    /// Shared PropAMM oracle / quote-vault contracts (`folding.wrapper_targets`, excluding tokens,
+    /// routers, harness, and singleton managers) explicitly preserved for standby / PropAMM edges
+    /// in R2 `StateStreamAddressIndex` (`C14.3` R2-P0-3).
+    pub state_stream_oracle_readset_targets: HashSet<Address>,
     pub max_contracts_per_edge: usize,
     pub max_edges_per_contract: usize,
 }
@@ -4858,7 +4881,12 @@ impl Default for L0ReadSetFilterContext {
             harness_addresses: HashSet::new(),
             fallback_only_managers: HashSet::new(),
             targeted_edge_ids: HashSet::new(),
+            wrapper_hook_edge_ids: HashSet::new(),
+            standby_or_propamm_edge_ids: HashSet::new(),
+            priced_pool_addresses: HashSet::new(),
             excluded_peripheral_addresses: HashSet::new(),
+            l0_log_excluded_peripherals: HashSet::new(),
+            state_stream_oracle_readset_targets: HashSet::new(),
             max_contracts_per_edge: L0_READSET_MAX_CONTRACTS_PER_EDGE,
             max_edges_per_contract: L0_READSET_MAX_EDGES_PER_CONTRACT,
         }
@@ -4867,8 +4895,11 @@ impl Default for L0ReadSetFilterContext {
 
 impl L0ReadSetFilterContext {
     /// Builds the full production read-set filter context from topology tokens, funding tokens,
-    /// harness addresses, singleton managers (`fallback_only_managers`), targeted manager/hook
-    /// edges, and stateless/peripheral routers (`C12.3B`, `C12.3C`).
+    /// harness addresses, singleton managers (`fallback_only_managers`), non-singleton priced
+    /// swap pools (`priced_pool_addresses`), targeted wrapper/hook & standby/PropAMM-oracle edges,
+    /// stateless routers (`excluded_peripheral_addresses`), and PropAMM oracle wrapper targets
+    /// (`l0_log_excluded_peripherals` / `state_stream_oracle_readset_targets`) (`C12.3B`, `C12.3C`,
+    /// `C14.3`).
     pub fn from_boot_and_ready(
         boot: &BootstrappedRuntime,
         ready_rt: Option<&LoadedReadyRuntime>,
@@ -4883,24 +4914,51 @@ impl L0ReadSetFilterContext {
                 known_token_addresses.insert(edge.token_out);
             }
         }
+
+        let mut harness_addresses: HashSet<Address> = HashSet::new();
+        harness_addresses.insert(boot.safety_config.executor_address);
+        harness_addresses.insert(boot.safety_config.owner_address);
+        harness_addresses.insert(l0_single_leg_recorder_address(
+            boot.safety_config.executor_address,
+        ));
+        if !boot.safety_config.coinbase_tipper_address.is_zero() {
+            harness_addresses.insert(boot.safety_config.coinbase_tipper_address);
+        }
+        for &prot in &boot.safety_config.protected_addresses {
+            if !prot.is_zero() {
+                harness_addresses.insert(prot);
+            }
+        }
+
         let mut fallback_only_managers: HashSet<Address> = HashSet::new();
         let mut excluded_peripheral_addresses: HashSet<Address> =
             CANONICAL_PERIPHERAL_INFRA_ADDRS.into_iter().collect();
+        // C14.3 R2-P0-3: Only `folding.stateless_routers` belong in `excluded_peripheral_addresses`;
+        // `folding.wrapper_targets` (PropAMM oracle / quote-vault contracts such as Metric
+        // `0x30a88bf8` / `0xe8447019`) are routed separately to `l0_log_excluded_peripherals` &
+        // `state_stream_oracle_readset_targets` so R2 `StateStreamAddressIndex` NEVER drops them!
+        let mut raw_folding_wrapper_targets: HashSet<Address> = HashSet::new();
         if let Some(ref folding) = boot.selector_report.folding_policy {
-            for raw in folding
-                .stateless_routers
-                .iter()
-                .chain(folding.wrapper_targets.iter())
-            {
+            for raw in &folding.stateless_routers {
                 if let Ok(addr) = raw.trim().parse::<Address>() {
                     if !addr.is_zero() {
                         excluded_peripheral_addresses.insert(addr);
                     }
                 }
             }
+            for raw in &folding.wrapper_targets {
+                if let Ok(addr) = raw.trim().parse::<Address>() {
+                    if !addr.is_zero() {
+                        raw_folding_wrapper_targets.insert(addr);
+                    }
+                }
+            }
         }
 
         let mut targeted_edge_ids: HashSet<String> = HashSet::new();
+        let mut wrapper_hook_edge_ids: HashSet<String> = HashSet::new();
+        let mut standby_or_propamm_edge_ids: HashSet<String> = HashSet::new();
+
         if let Some(rt) = ready_rt {
             for &tok in &rt.topology.funding_tokens {
                 if !tok.is_zero() {
@@ -4930,34 +4988,87 @@ impl L0ReadSetFilterContext {
                 excluded_peripheral_addresses.insert(router);
                 fallback_only_managers.insert(router);
             }
-            for (&addr, scope) in &rt.touch_index.aggregate_scopes.contracts_by_addr {
-                if matches!(
-                    scope.scope_kind,
-                    LogScopeKind::StatelessRouter
-                        | LogScopeKind::NonPriceExternal
-                        | LogScopeKind::ImmutableZeroLogAdapter
-                        | LogScopeKind::ConstantRateRail
-                ) {
-                    excluded_peripheral_addresses.insert(addr);
-                    fallback_only_managers.insert(addr);
-                }
-            }
-            let (_, target_edges) = collect_readset_capture_targets(rt);
-            targeted_edge_ids = target_edges;
+            let detailed = collect_detailed_readset_capture_targets(rt);
+            targeted_edge_ids = detailed.all_target_edges;
+            wrapper_hook_edge_ids = detailed.wrapper_hook_edges;
+            standby_or_propamm_edge_ids = detailed.standby_or_propamm_edges;
         }
 
-        let mut harness_addresses: HashSet<Address> = HashSet::new();
-        harness_addresses.insert(boot.safety_config.executor_address);
-        harness_addresses.insert(boot.safety_config.owner_address);
-        harness_addresses.insert(l0_single_leg_recorder_address(
-            boot.safety_config.executor_address,
-        ));
-        if !boot.safety_config.coinbase_tipper_address.is_zero() {
-            harness_addresses.insert(boot.safety_config.coinbase_tipper_address);
+        // C14.3 R2-P0-1: Collect all active non-singleton priced swap pool addresses from
+        // `static_topology.edges_by_pool`. Any contract in this set is ITSELF a priced swap pool
+        // (e.g. UniV3 `0x88e6...`) and MUST NEVER be suppressed as `LogScopeKind::NonPriceExternal`!
+        let topo = ready_rt
+            .map(|rt| &rt.topology.static_topology)
+            .unwrap_or(&boot.ready_report.topology);
+        let mut priced_pool_addresses: HashSet<Address> = HashSet::new();
+        for (&pool_addr, edge_indices) in &topo.edges_by_pool {
+            if is_precompile_or_low_reserved_address(pool_addr)
+                || known_token_addresses.contains(&pool_addr)
+                || harness_addresses.contains(&pool_addr)
+                || fallback_only_managers.contains(&pool_addr)
+                || excluded_peripheral_addresses.contains(&pool_addr)
+            {
+                continue;
+            }
+            if ready_rt.is_some_and(|rt| {
+                rt.touch_index
+                    .is_strictly_stateless_or_constant_rate_address(pool_addr)
+            }) {
+                continue;
+            }
+            let has_non_singleton_priced_swap = edge_indices.iter().any(|&idx| {
+                let edge = &topo.edges[idx];
+                let non_singleton = ready_rt
+                    .and_then(|rt| rt.topology.edge_meta.get(idx))
+                    .map(|m| m.pool_id.is_none())
+                    .unwrap_or_else(|| !edge.instance_key.contains(':'));
+                non_singleton && edge.conversion && !edge.is_protocol
+            });
+            if has_non_singleton_priced_swap {
+                priced_pool_addresses.insert(pool_addr);
+            }
         }
-        for &prot in &boot.safety_config.protected_addresses {
-            if !prot.is_zero() {
-                harness_addresses.insert(prot);
+
+        if let Some(rt) = ready_rt {
+            for (&addr, scope) in &rt.touch_index.aggregate_scopes.contracts_by_addr {
+                match scope.scope_kind {
+                    LogScopeKind::StatelessRouter
+                    | LogScopeKind::ImmutableZeroLogAdapter
+                    | LogScopeKind::ConstantRateRail => {
+                        excluded_peripheral_addresses.insert(addr);
+                        fallback_only_managers.insert(addr);
+                        priced_pool_addresses.remove(&addr);
+                    }
+                    LogScopeKind::NonPriceExternal => {
+                        // A contract that is itself a non-singleton priced swap pool in
+                        // `static_topology.edges_by_pool` is NEVER a `non-price-external`
+                        // peripheral!
+                        if !priced_pool_addresses.contains(&addr) {
+                            excluded_peripheral_addresses.insert(addr);
+                            fallback_only_managers.insert(addr);
+                        }
+                    }
+                    LogScopeKind::PoolIdBytes32
+                    | LogScopeKind::PoolIdAddress
+                    | LogScopeKind::AssetScoped => {}
+                }
+            }
+        }
+
+        let mut l0_log_excluded_peripherals: HashSet<Address> = HashSet::new();
+        let mut state_stream_oracle_readset_targets: HashSet<Address> = HashSet::new();
+        for addr in raw_folding_wrapper_targets {
+            if priced_pool_addresses.contains(&addr) {
+                continue;
+            }
+            l0_log_excluded_peripherals.insert(addr);
+            if !is_precompile_or_low_reserved_address(addr)
+                && !known_token_addresses.contains(&addr)
+                && !harness_addresses.contains(&addr)
+                && !fallback_only_managers.contains(&addr)
+                && !excluded_peripheral_addresses.contains(&addr)
+            {
+                state_stream_oracle_readset_targets.insert(addr);
             }
         }
 
@@ -4966,20 +5077,41 @@ impl L0ReadSetFilterContext {
             harness_addresses,
             fallback_only_managers,
             targeted_edge_ids,
+            wrapper_hook_edge_ids,
+            standby_or_propamm_edge_ids,
+            priced_pool_addresses,
             excluded_peripheral_addresses,
+            l0_log_excluded_peripherals,
+            state_stream_oracle_readset_targets,
             max_contracts_per_edge: L0_READSET_MAX_CONTRACTS_PER_EDGE,
             max_edges_per_contract: L0_READSET_MAX_EDGES_PER_CONTRACT,
         }
     }
 }
 
-/// Filtered third-party read-set binding table and startup diagnostic counters (`C12.3B`, `C12.3C`).
+/// Filtered third-party read-set binding table and startup diagnostic counters
+/// (`C12.3B`, `C12.3C`, `C14.3`).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FilteredL0ReadSetBindings {
+    /// Log-driven L0 `TouchIndex` bindings (`discovered_contract -> dependent_edge_ids`).
     pub bindings: BTreeMap<Address, BTreeSet<String>>,
+    /// R2 `StateStreamAddressIndex` bindings (`discovered_contract -> dependent_edge_ids`).
+    /// Superset of `bindings` that also preserves standby / PropAMM oracle read-set targets
+    /// (`folding.wrapper_targets` like Metric `0x30a88bf8` / `0xe8447019`) while keeping true
+    /// ERC-20 tokens, routers, harnesses, and singleton managers strictly excluded (`C14.3`
+    /// R2-P0-3).
+    pub state_stream_bindings: BTreeMap<Address, BTreeSet<String>>,
+    /// Underlying non-singleton priced AMM pools discovered as read by wrapper / hook edges
+    /// (`wrapper_hook_edge_id -> underlying_priced_pool_addrs`), used at bootstrap to populate
+    /// `StaticTopology.edges[i].conflict_resources` so `disjoint_cycle_packer` automatically
+    /// prevents shared-underlying collisions like `V4:0x58de + V4:0xdd5d` on `0x88e6` (`C14.3`
+    /// R2-P0-1 bonus).
+    pub wrapper_underlying_pool_conflicts: BTreeMap<String, BTreeSet<Address>>,
     pub targeted_manager_edges: usize,
     pub auto_bound_contracts: usize,
     pub auto_bound_edges: usize,
+    pub state_stream_oracle_bound_contracts: usize,
+    pub state_stream_oracle_bound_edges: usize,
     pub skipped_already_bound: usize,
     pub skipped_non_target_edges: usize,
     pub skipped_peripheral_contracts: usize,
@@ -4997,9 +5129,10 @@ fn is_precompile_or_low_reserved_address(addr: Address) -> bool {
 
 /// Filters captured L0 `DirtyEvm` per-edge read-sets into safe third-party state-contract bindings
 /// (`discovered_contract -> dependent_edge_ids`) with strict target-edge scoping (singleton-manager
-/// & wrapper-hook edges ONLY — never ordinary direct-pool AMMs), pre-dedup against existing
-/// `TouchIndex` bindings, peripheral/stateless/token/harness/manager exclusions, per-edge noise
-/// (`<= 16`), and global fanout (`<= 512`) guards (`C12.3B`, `C12.3C`, ZERO blacklisting!).
+/// / wrapper-hook / standby / PropAMM-oracle edges ONLY — never ordinary direct-pool AMMs),
+/// pre-dedup against existing `TouchIndex` bindings, peripheral/stateless/token/harness/manager
+/// exclusions, per-edge noise (`<= 16`), and global fanout (`<= 512`) guards (`C12.3B`, `C12.3C`,
+/// `C14.3`, ZERO blacklisting!).
 #[allow(dead_code)]
 pub fn filter_discovered_l0_readsets(
     raw_edges: &[L0RawEdgeReadSet],
@@ -5010,13 +5143,15 @@ pub fn filter_discovered_l0_readsets(
 
 /// Same as [`filter_discovered_l0_readsets`], additionally skipping any `(addr, edge_id)` pair
 /// ALREADY bound in `existing_touch_index` (primary OR existing extra bindings) BEFORE adding to
-/// `StateStreamAddressIndex` & `TouchIndex` (`C12.3C`).
+/// `StateStreamAddressIndex` & `TouchIndex` (`C12.3C`, `C14.3`).
 pub fn filter_discovered_l0_readsets_with_touch_index(
     raw_edges: &[L0RawEdgeReadSet],
     ctx: &L0ReadSetFilterContext,
     existing_touch_index: Option<&TouchIndex>,
 ) -> FilteredL0ReadSetBindings {
-    let mut by_contract: BTreeMap<Address, BTreeSet<String>> = BTreeMap::new();
+    let mut l0_by_contract: BTreeMap<Address, BTreeSet<String>> = BTreeMap::new();
+    let mut ss_by_contract: BTreeMap<Address, BTreeSet<String>> = BTreeMap::new();
+    let mut raw_wrapper_pool_conflicts: Vec<(String, Address)> = Vec::new();
     let mut targeted_manager_edges = 0usize;
     let mut skipped_non_target_edges = 0usize;
     let mut skipped_already_bound = 0usize;
@@ -5027,8 +5162,9 @@ pub fn filter_discovered_l0_readsets_with_touch_index(
         if obs.edge_id.is_empty() || obs.witnessed_contracts.is_empty() {
             continue;
         }
-        // 1. Target ONLY actual singleton-manager / wrapper-hook edges, NEVER ordinary
-        //    direct-pool AMMs that already emit price logs directly on their own `pool_address`!
+        // 1. Target ONLY actual singleton-manager / wrapper-hook / standby / PropAMM-oracle edges,
+        //    NEVER ordinary direct-pool public AMMs that already emit price logs directly on their
+        //    own `pool_address`!
         let is_target_edge = if !ctx.targeted_edge_ids.is_empty() {
             ctx.targeted_edge_ids.contains(&obs.edge_id)
         } else {
@@ -5040,7 +5176,20 @@ pub fn filter_discovered_l0_readsets_with_touch_index(
         }
         targeted_manager_edges = targeted_manager_edges.saturating_add(1);
 
-        let mut candidate_contracts: Vec<Address> = Vec::new();
+        let is_wrapper_hook_edge = if !ctx.wrapper_hook_edge_ids.is_empty() {
+            ctx.wrapper_hook_edge_ids.contains(&obs.edge_id)
+        } else {
+            !ctx.standby_or_propamm_edge_ids.contains(&obs.edge_id)
+                && ctx.fallback_only_managers.contains(&obs.pool_address)
+        };
+        let is_standby_or_propamm_edge = if !ctx.standby_or_propamm_edge_ids.is_empty() {
+            ctx.standby_or_propamm_edge_ids.contains(&obs.edge_id)
+        } else {
+            !is_wrapper_hook_edge
+        };
+
+        let mut l0_candidates: Vec<Address> = Vec::new();
+        let mut ss_candidates: Vec<Address> = Vec::new();
         for &addr in &obs.witnessed_contracts {
             if is_precompile_or_low_reserved_address(addr)
                 || addr == obs.pool_address
@@ -5052,9 +5201,15 @@ pub fn filter_discovered_l0_readsets_with_touch_index(
             {
                 continue;
             }
+            let is_priced_pool = ctx.priced_pool_addresses.contains(&addr);
             if ctx.excluded_peripheral_addresses.contains(&addr)
                 || existing_touch_index.is_some_and(|tidx| {
-                    tidx.is_known_manager(addr) || tidx.is_stateless_or_non_price_address(addr)
+                    tidx.is_known_manager(addr)
+                        || if is_priced_pool {
+                            tidx.is_strictly_stateless_or_constant_rate_address(addr)
+                        } else {
+                            tidx.is_stateless_or_non_price_address(addr)
+                        }
                 })
             {
                 skipped_peripheral_contracts = skipped_peripheral_contracts.saturating_add(1);
@@ -5071,49 +5226,168 @@ pub fn filter_discovered_l0_readsets_with_touch_index(
                 skipped_already_bound = skipped_already_bound.saturating_add(1);
                 continue;
             }
-            candidate_contracts.push(addr);
+            // 3. Distinguish L0 log-excluded peripherals (`folding.wrapper_targets` shared oracle /
+            //    quote vaults) from R2 `StateStreamAddressIndex` oracle targets (`C14.3` R2-P0-3):
+            //    for standby / PropAMM edges, preserve `state_stream_oracle_readset_targets` in
+            //    `ss_candidates` while excluding them from log-driven L0 `TouchIndex`!
+            if ctx.l0_log_excluded_peripherals.contains(&addr) {
+                if is_standby_or_propamm_edge
+                    && ctx.state_stream_oracle_readset_targets.contains(&addr)
+                {
+                    ss_candidates.push(addr);
+                } else {
+                    skipped_peripheral_contracts = skipped_peripheral_contracts.saturating_add(1);
+                }
+                continue;
+            }
+            l0_candidates.push(addr);
+            ss_candidates.push(addr);
         }
-        if candidate_contracts.is_empty() {
+        if ss_candidates.is_empty() {
             continue;
         }
-        if candidate_contracts.len() > ctx.max_contracts_per_edge {
+        if ss_candidates.len() > ctx.max_contracts_per_edge {
             filtered_noisy_edges = filtered_noisy_edges.saturating_add(1);
             continue;
         }
-        for addr in candidate_contracts {
-            by_contract
+        for addr in l0_candidates {
+            l0_by_contract
                 .entry(addr)
                 .or_default()
                 .insert(obs.edge_id.clone());
         }
+        for addr in ss_candidates {
+            ss_by_contract
+                .entry(addr)
+                .or_default()
+                .insert(obs.edge_id.clone());
+            if is_wrapper_hook_edge && ctx.priced_pool_addresses.contains(&addr) {
+                raw_wrapper_pool_conflicts.push((obs.edge_id.clone(), addr));
+            }
+        }
     }
 
     let mut bindings: BTreeMap<Address, BTreeSet<String>> = BTreeMap::new();
-    let mut unique_edges: HashSet<String> = HashSet::new();
+    let mut state_stream_bindings: BTreeMap<Address, BTreeSet<String>> = BTreeMap::new();
+    let mut unique_l0_edges: HashSet<String> = HashSet::new();
+    let mut unique_ss_edges: HashSet<String> = HashSet::new();
     let mut filtered_high_fanout = 0usize;
-    for (addr, edge_ids) in by_contract {
-        if edge_ids.len() > ctx.max_edges_per_contract {
+    for (addr, ss_edge_ids) in ss_by_contract {
+        if ss_edge_ids.len() > ctx.max_edges_per_contract {
             filtered_high_fanout = filtered_high_fanout.saturating_add(1);
+            l0_by_contract.remove(&addr);
             continue;
         }
-        for eid in &edge_ids {
-            unique_edges.insert(eid.clone());
+        for eid in &ss_edge_ids {
+            unique_ss_edges.insert(eid.clone());
         }
-        bindings.insert(addr, edge_ids);
+        state_stream_bindings.insert(addr, ss_edge_ids);
+        if let Some(l0_edge_ids) = l0_by_contract.remove(&addr) {
+            if !l0_edge_ids.is_empty() {
+                for eid in &l0_edge_ids {
+                    unique_l0_edges.insert(eid.clone());
+                }
+                bindings.insert(addr, l0_edge_ids);
+            }
+        }
+    }
+
+    let mut wrapper_underlying_pool_conflicts: BTreeMap<String, BTreeSet<Address>> =
+        BTreeMap::new();
+    for (eid, pool_addr) in raw_wrapper_pool_conflicts {
+        if state_stream_bindings.contains_key(&pool_addr) {
+            wrapper_underlying_pool_conflicts
+                .entry(eid)
+                .or_default()
+                .insert(pool_addr);
+        }
     }
 
     FilteredL0ReadSetBindings {
         targeted_manager_edges,
         auto_bound_contracts: bindings.len(),
-        auto_bound_edges: unique_edges.len(),
+        auto_bound_edges: unique_l0_edges.len(),
+        state_stream_oracle_bound_contracts: state_stream_bindings.len(),
+        state_stream_oracle_bound_edges: unique_ss_edges.len(),
         skipped_already_bound,
         skipped_non_target_edges,
         skipped_peripheral_contracts,
         bindings,
+        state_stream_bindings,
+        wrapper_underlying_pool_conflicts,
         filtered_high_fanout,
         filtered_noisy_edges,
         raw_edges_observed: raw_edges.len(),
     }
+}
+
+/// Enriches `StaticTopology` edge `conflict_resources` at bootstrap (ZERO hot-path cost!) so
+/// wrapper / hook edges (e.g. `V4:0xdd5df92b`, `V4:0x58de38fc`) that read a shared non-singleton
+/// priced AMM pool (e.g. UniV3 `0x88e6...`) record that underlying pool's canonical resource
+/// key(s) and lowercase address in `conflict_resources`. `UnifiedEnumTable` and
+/// `disjoint_cycle_packer` then automatically detect shared-underlying collisions (`C14.3`
+/// R2-P0-1 bonus).
+///
+/// Returns `(Arc::clone(topo), 0)` without allocation when no edge requires modification.
+pub fn enrich_static_topology_with_readset_conflicts(
+    topo: &Arc<StaticTopology>,
+    wrapper_underlying_pool_conflicts: &BTreeMap<String, BTreeSet<Address>>,
+    priced_pool_addresses: &HashSet<Address>,
+) -> (Arc<StaticTopology>, usize) {
+    if wrapper_underlying_pool_conflicts.is_empty() || priced_pool_addresses.is_empty() {
+        return (Arc::clone(topo), 0);
+    }
+    let mut pool_conflict_keys: HashMap<Address, Vec<String>> = HashMap::new();
+    let mut pending_updates: Vec<(usize, Vec<String>)> = Vec::new();
+    for (edge_id, underlying_pools) in wrapper_underlying_pool_conflicts {
+        let Some(&edge_idx) = topo.edge_index_by_id.get(edge_id) else {
+            continue;
+        };
+        let edge_rec = &topo.edges[edge_idx];
+        let mut extras: Vec<String> = Vec::new();
+        for &pool_addr in underlying_pools {
+            if pool_addr == edge_rec.pool_address || !priced_pool_addresses.contains(&pool_addr) {
+                continue;
+            }
+            let keys = pool_conflict_keys.entry(pool_addr).or_insert_with(|| {
+                let mut ks: BTreeSet<String> = BTreeSet::new();
+                ks.insert(format!("{pool_addr:#x}"));
+                if let Some(indices) = topo.edges_by_pool.get(&pool_addr) {
+                    for &p_idx in indices {
+                        let p_edge = &topo.edges[p_idx];
+                        if !p_edge.is_protocol && !p_edge.state_resource_key.is_empty() {
+                            ks.insert(p_edge.state_resource_key.clone());
+                        }
+                    }
+                }
+                ks.into_iter().collect()
+            });
+            for k in keys {
+                if !edge_rec.conflict_resources.contains(k) && !extras.contains(k) {
+                    extras.push(k.clone());
+                }
+            }
+        }
+        if !extras.is_empty() {
+            pending_updates.push((edge_idx, extras));
+        }
+    }
+    if pending_updates.is_empty() {
+        return (Arc::clone(topo), 0);
+    }
+    let mut updated_edges = topo.edges.clone();
+    let mut added_count = 0usize;
+    for (edge_idx, extras) in pending_updates {
+        added_count = added_count.saturating_add(extras.len());
+        updated_edges[edge_idx].conflict_resources.extend(extras);
+    }
+    let enriched = StaticTopology::build(
+        topo.chain_id,
+        topo.l1_family_fingerprint.clone(),
+        topo.runtime_input_edge_sha256,
+        updated_edges,
+    );
+    (enriched, added_count)
 }
 
 /// Converts persisted `initial-quote-overlay.json` `discoveredReadsetBindings` back into
@@ -5246,13 +5520,43 @@ fn is_wrapper_or_hook_edge(meta: &ReadyEdgeMeta) -> bool {
         || adapter_low.contains("custom_accounting")
 }
 
-/// Collects singleton-manager pool addresses (`pool_id.is_some()` + known `TouchIndex` managers)
-/// and the exact set of targeted singleton-manager / wrapper-hook edge IDs for `skip_witness: false`
-/// read-set capture (`C12.3B`, `C12.3C` — excludes ordinary direct-pool AMMs and provably unhooked
-/// `hooks == address(0)` pools with ZERO blacklisting!).
-fn collect_readset_capture_targets(
+struct ReadSetCaptureTargets {
+    managers: HashSet<Address>,
+    all_target_edges: HashSet<String>,
+    wrapper_hook_edges: HashSet<String>,
+    standby_or_propamm_edges: HashSet<String>,
+}
+
+/// Returns `true` iff `meta` is a standby or PropAMM / oracle-backed single-pool edge whose quotes
+/// depend on external oracle / quote-vault contracts (e.g. standby PropAMM pools, `verified_call_targets`
+/// oracle-backed pools, or any family declaring `"oracle"` in `directState.on` such as `0xe24f0884`
+/// Metric and `0x9908fc8b` PropAMM — `C14.3` R2-P0-3, ZERO hardcoded selectors or pool addresses!).
+fn is_standby_or_propamm_oracle_edge(
+    meta: &ReadyEdgeMeta,
     ready_rt: &LoadedReadyRuntime,
-) -> (HashSet<Address>, HashSet<String>) {
+    vct_edge_ids: &HashSet<&str>,
+) -> bool {
+    if is_explicitly_unhooked_singleton_edge(meta) {
+        return false;
+    }
+    if meta.is_standby || ready_rt.topology.standby_edge_keys.contains(&meta.edge_id) {
+        return true;
+    }
+    if vct_edge_ids.contains(meta.edge_id.as_str()) {
+        return true;
+    }
+    ready_rt.catalog.get(&meta.selector).is_some_and(|def| {
+        def.direct_state.as_ref().is_some_and(|ds| {
+            ds.on
+                .iter()
+                .any(|kind| kind.eq_ignore_ascii_case("oracle"))
+        })
+    })
+}
+
+fn collect_detailed_readset_capture_targets(
+    ready_rt: &LoadedReadyRuntime,
+) -> ReadSetCaptureTargets {
     let mut managers: HashSet<Address> = ready_rt
         .touch_index
         .known_manager_addresses()
@@ -5263,17 +5567,47 @@ fn collect_readset_capture_targets(
             managers.insert(meta.pool_address);
         }
     }
-    let mut target_edges: HashSet<String> = HashSet::new();
+    let vct_edge_ids: HashSet<&str> = ready_rt
+        .topology
+        .verified_call_targets
+        .values()
+        .flat_map(|ids| ids.iter().map(String::as_str))
+        .collect();
+
+    let mut all_target_edges: HashSet<String> = HashSet::new();
+    let mut wrapper_hook_edges: HashSet<String> = HashSet::new();
+    let mut standby_or_propamm_edges: HashSet<String> = HashSet::new();
     for meta in &ready_rt.topology.edge_meta {
-        let is_manager_edge =
-            meta.pool_id.is_some() || managers.contains(&meta.pool_address);
-        if (is_manager_edge && !is_explicitly_unhooked_singleton_edge(meta))
-            || is_wrapper_or_hook_edge(meta)
-        {
-            target_edges.insert(meta.edge_id.clone());
+        let is_manager_edge = meta.pool_id.is_some() || managers.contains(&meta.pool_address);
+        let is_wrapper_hook = (is_manager_edge && !is_explicitly_unhooked_singleton_edge(meta))
+            || is_wrapper_or_hook_edge(meta);
+        let is_standby_propamm = is_standby_or_propamm_oracle_edge(meta, ready_rt, &vct_edge_ids);
+        if is_wrapper_hook {
+            wrapper_hook_edges.insert(meta.edge_id.clone());
+            all_target_edges.insert(meta.edge_id.clone());
+        }
+        if is_standby_propamm {
+            standby_or_propamm_edges.insert(meta.edge_id.clone());
+            all_target_edges.insert(meta.edge_id.clone());
         }
     }
-    (managers, target_edges)
+    ReadSetCaptureTargets {
+        managers,
+        all_target_edges,
+        wrapper_hook_edges,
+        standby_or_propamm_edges,
+    }
+}
+
+/// Collects singleton-manager pool addresses (`pool_id.is_some()` + known `TouchIndex` managers)
+/// and the exact set of targeted singleton-manager / wrapper-hook / standby / PropAMM-oracle edge
+/// IDs for `skip_witness: false` read-set capture (`C12.3B`, `C12.3C`, `C14.3` — excludes ordinary
+/// direct-pool public AMMs and provably unhooked `hooks == address(0)` pools with ZERO blacklisting!).
+fn collect_readset_capture_targets(
+    ready_rt: &LoadedReadyRuntime,
+) -> (HashSet<Address>, HashSet<String>) {
+    let detailed = collect_detailed_readset_capture_targets(ready_rt);
+    (detailed.managers, detailed.all_target_edges)
 }
 
 /// Thread-safe per-edge read-set collector attached to [`ProductionL0EdgeQuoter`] (`C12.3B`, `C12.3C`).
@@ -5384,14 +5718,15 @@ impl L0ReadSetCollector {
     }
 }
 
-/// Dynamic runtime read-set binder owned by [`ProductionBlockPricer`] so any wrapper hook edge
-/// that was unquoted at cold-start and later quotes positively during ongoing hot cutovers
-/// (where `skip_witness` is already `false`) automatically updates `touch_index_override`
-/// with ~1 ns steady-state overhead (`C12.3B`).
+/// Dynamic runtime read-set binder owned by [`ProductionBlockPricer`] so any wrapper hook or
+/// PropAMM edge that was unquoted at cold-start and later quotes positively during ongoing hot
+/// cutovers (where `skip_witness` is already `false`) automatically updates `touch_index_override`
+/// and `r2_address_index` with ~1 ns steady-state overhead (`C12.3B`, `C13-2`, `C14.3`).
 struct DynamicReadSetBinder {
     collector: Arc<L0ReadSetCollector>,
     filter_ctx: L0ReadSetFilterContext,
     applied_bindings: BTreeMap<Address, BTreeSet<String>>,
+    applied_state_stream_bindings: BTreeMap<Address, BTreeSet<String>>,
 }
 
 fn edge_probe_result_from_effective_row(
@@ -10525,8 +10860,8 @@ impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
 
     /// Refreshes `self.touch_index_override` AND R2's shared `StateStreamAddressIndex` if ongoing
     /// hot cutover quoting (`skip_witness: false`) discovered any new third-party read-set contract
-    /// on a targeted singleton-manager / hook edge (`C12.3B`, `C13-2`). Steady-state cost when
-    /// nothing new was observed is a single atomic load (~1 ns).
+    /// on a targeted singleton-manager / hook / PropAMM-oracle edge (`C12.3B`, `C13-2`, `C14.3`).
+    /// Steady-state cost when nothing new was observed is a single atomic load (~1 ns).
     fn maybe_refresh_dynamic_readset_touch_index(&mut self) {
         let Some(ref mut dyn_rs) = self.dynamic_readset_state else {
             return;
@@ -10543,29 +10878,48 @@ impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
             &dyn_rs.filter_ctx,
             Some(&rt.touch_index),
         );
-        if filtered.bindings == dyn_rs.applied_bindings {
+        let l0_changed = filtered.bindings != dyn_rs.applied_bindings;
+        let r2_changed = filtered.state_stream_bindings != dyn_rs.applied_state_stream_bindings;
+        if !l0_changed && !r2_changed {
             return;
         }
-        let ref_edges = build_referenced_sql_price_edges_from_ready(rt, &filtered.bindings);
-        if let Ok(enriched) = rt
-            .touch_index
-            .with_discovered_extra_touches(&filtered.bindings, &ref_edges)
-        {
-            self.touch_index_override = Some(Arc::new(enriched));
-            let mut r2_synced = false;
+        let mut updated_any = false;
+        if l0_changed {
+            let ref_edges = build_referenced_sql_price_edges_from_ready(rt, &filtered.bindings);
+            if let Ok(enriched) = rt
+                .touch_index
+                .with_discovered_extra_touches_and_priced_pools(
+                    &filtered.bindings,
+                    &ref_edges,
+                    Some(&dyn_rs.filter_ctx.priced_pool_addresses),
+                )
+            {
+                self.touch_index_override = Some(Arc::new(enriched));
+                dyn_rs.applied_bindings = filtered.bindings;
+                updated_any = true;
+            }
+        }
+        let mut r2_synced = false;
+        if r2_changed || (l0_changed && !filtered.state_stream_bindings.is_empty()) {
             if let Some(ref shared_r2) = self.r2_address_index {
                 let mut guard = shared_r2.write().unwrap_or_else(|p| p.into_inner());
-                let updated = guard.with_extra_verified_call_targets(&filtered.bindings);
+                let updated =
+                    guard.with_extra_verified_call_targets(&filtered.state_stream_bindings);
                 *guard = Arc::new(updated);
                 r2_synced = true;
             }
-            dyn_rs.applied_bindings = filtered.bindings;
+            dyn_rs.applied_state_stream_bindings = filtered.state_stream_bindings;
+            updated_any = true;
+        }
+        if updated_any {
             let _ = self.telemetry.emit_live_log_line(&format!(
-                "[l0-readset] dynamic_update=true r2_synced={} targeted_manager_edges={} auto_bound_contracts={} auto_bound_edges={} skipped_already_bound={} skipped_non_target_edges={} filtered_high_fanout={} filtered_noisy_edges={} raw_edges_observed={}",
+                "[l0-readset] dynamic_update=true r2_synced={} targeted_manager_edges={} auto_bound_contracts={} auto_bound_edges={} state_stream_oracle_bound_contracts={} state_stream_oracle_bound_edges={} skipped_already_bound={} skipped_non_target_edges={} filtered_high_fanout={} filtered_noisy_edges={} raw_edges_observed={}",
                 r2_synced,
                 filtered.targeted_manager_edges,
                 filtered.auto_bound_contracts,
                 filtered.auto_bound_edges,
+                filtered.state_stream_oracle_bound_contracts,
+                filtered.state_stream_oracle_bound_edges,
                 filtered.skipped_already_bound,
                 filtered.skipped_non_target_edges,
                 filtered.filtered_high_fanout,
@@ -11597,6 +11951,7 @@ struct ColdStartSeedOutcome {
     replay_deltas_by_block: BTreeMap<u64, ContinuationDeltaRecord>,
     erc20_balance_slots: SharedErc20BalanceSlotMap,
     discovered_readset_bindings: BTreeMap<Address, BTreeSet<String>>,
+    state_stream_readset_bindings: BTreeMap<Address, BTreeSet<String>>,
     enriched_touch_index: Option<Arc<TouchIndex>>,
     raw_readsets: Vec<L0RawEdgeReadSet>,
 }
@@ -11702,6 +12057,56 @@ fn seed_initial_quote_overlay(
                 }
             }
             let loaded_count = quote_map.len();
+            let mut discovered_readset_bindings = BTreeMap::new();
+            let mut state_stream_readset_bindings = BTreeMap::new();
+            let mut enriched_touch_index = None;
+            let mut effective_topo = Arc::clone(&topo);
+            if !rec.discovered_readset_bindings.is_empty() {
+                let ready_rt_opt = boot.ready_report.loaded_runtime.as_deref();
+                let filter_ctx = L0ReadSetFilterContext::from_boot_and_ready(boot, ready_rt_opt);
+                let filtered = filter_persisted_readset_bindings(
+                    &rec.discovered_readset_bindings,
+                    topo.as_ref(),
+                    &filter_ctx,
+                    ready_rt_opt.map(|rt| &rt.touch_index),
+                );
+                let (next_topo, added_conflicts) = enrich_static_topology_with_readset_conflicts(
+                    &topo,
+                    &filtered.wrapper_underlying_pool_conflicts,
+                    &filter_ctx.priced_pool_addresses,
+                );
+                effective_topo = next_topo;
+                let _ = boot.telemetry.emit_live_log_line(&format!(
+                    "[l0-readset] source=tape-initial-quote-overlay targeted_manager_edges={} auto_bound_contracts={} auto_bound_edges={} state_stream_oracle_bound_contracts={} state_stream_oracle_bound_edges={} underlying_pool_conflicts={} skipped_already_bound={} skipped_non_target_edges={} filtered_high_fanout={} filtered_noisy_edges={} raw_edges_observed={}",
+                    filtered.targeted_manager_edges,
+                    filtered.auto_bound_contracts,
+                    filtered.auto_bound_edges,
+                    filtered.state_stream_oracle_bound_contracts,
+                    filtered.state_stream_oracle_bound_edges,
+                    added_conflicts,
+                    filtered.skipped_already_bound,
+                    filtered.skipped_non_target_edges,
+                    filtered.filtered_high_fanout,
+                    filtered.filtered_noisy_edges,
+                    filtered.raw_edges_observed,
+                ));
+                if !filtered.bindings.is_empty() {
+                    if let Some(ready_rt) = boot.ready_report.loaded_runtime.as_deref() {
+                        let ref_edges =
+                            build_referenced_sql_price_edges_from_ready(ready_rt, &filtered.bindings);
+                        let enriched = ready_rt
+                            .touch_index
+                            .with_discovered_extra_touches_and_priced_pools(
+                                &filtered.bindings,
+                                &ref_edges,
+                                Some(&filter_ctx.priced_pool_addresses),
+                            )?;
+                        enriched_touch_index = Some(Arc::new(enriched));
+                    }
+                    discovered_readset_bindings = filtered.bindings;
+                }
+                state_stream_readset_bindings = filtered.state_stream_bindings;
+            }
             let cur = boot.snapshots.load();
             let pre_snap = Arc::new(BlockSnapshot {
                 execution_epoch: cur.execution_epoch,
@@ -11714,7 +12119,7 @@ fn seed_initial_quote_overlay(
                 next_base_fee_wei,
                 gas_limit: rec.gas_limit,
                 gas_used: rec.gas_used,
-                static_topology: Arc::clone(&topo),
+                static_topology: Arc::clone(&effective_topo),
                 quote_overlay: Arc::new(QuoteOverlay {
                     block_number: rec.block_number,
                     block_hash,
@@ -11751,40 +12156,6 @@ fn seed_initial_quote_overlay(
                 ..(*pre_snap).clone()
             });
             let _ = boot.snapshots.publish(seeded_snap);
-            let mut discovered_readset_bindings = BTreeMap::new();
-            let mut enriched_touch_index = None;
-            if !rec.discovered_readset_bindings.is_empty() {
-                let ready_rt_opt = boot.ready_report.loaded_runtime.as_deref();
-                let filter_ctx = L0ReadSetFilterContext::from_boot_and_ready(boot, ready_rt_opt);
-                let filtered = filter_persisted_readset_bindings(
-                    &rec.discovered_readset_bindings,
-                    topo.as_ref(),
-                    &filter_ctx,
-                    ready_rt_opt.map(|rt| &rt.touch_index),
-                );
-                let _ = boot.telemetry.emit_live_log_line(&format!(
-                    "[l0-readset] source=tape-initial-quote-overlay targeted_manager_edges={} auto_bound_contracts={} auto_bound_edges={} skipped_already_bound={} skipped_non_target_edges={} filtered_high_fanout={} filtered_noisy_edges={} raw_edges_observed={}",
-                    filtered.targeted_manager_edges,
-                    filtered.auto_bound_contracts,
-                    filtered.auto_bound_edges,
-                    filtered.skipped_already_bound,
-                    filtered.skipped_non_target_edges,
-                    filtered.filtered_high_fanout,
-                    filtered.filtered_noisy_edges,
-                    filtered.raw_edges_observed,
-                ));
-                if !filtered.bindings.is_empty() {
-                    if let Some(ready_rt) = boot.ready_report.loaded_runtime.as_deref() {
-                        let ref_edges =
-                            build_referenced_sql_price_edges_from_ready(ready_rt, &filtered.bindings);
-                        let enriched = ready_rt
-                            .touch_index
-                            .with_discovered_extra_touches(&filtered.bindings, &ref_edges)?;
-                        enriched_touch_index = Some(Arc::new(enriched));
-                    }
-                    discovered_readset_bindings = filtered.bindings;
-                }
-            }
             let _ = boot.telemetry.emit_live_log_line(&format!(
                 "[searcher/l0-cold-start] source=tape-initial-quote-overlay path={} block={} hash={:#x} quotedEdges={}",
                 overlay_path.display(),
@@ -11797,6 +12168,7 @@ fn seed_initial_quote_overlay(
                 replay_deltas_by_block: BTreeMap::new(),
                 erc20_balance_slots: Arc::new(RwLock::new(HashMap::new())),
                 discovered_readset_bindings,
+                state_stream_readset_bindings,
                 enriched_touch_index,
                 raw_readsets: Vec::new(),
             });
@@ -11926,6 +12298,7 @@ fn seed_initial_quote_overlay(
                 replay_deltas_by_block,
                 erc20_balance_slots: Arc::new(RwLock::new(HashMap::new())),
                 discovered_readset_bindings: BTreeMap::new(),
+                state_stream_readset_bindings: BTreeMap::new(),
                 enriched_touch_index: None,
                 raw_readsets: Vec::new(),
             });
@@ -12017,9 +12390,11 @@ fn seed_initial_quote_overlay(
         let cold_elapsed_ms = boot.clock.now_unix_ms().saturating_sub(cold_t0_ms);
         let loaded_count = cold.quote_map.len();
 
-        // C12.3B: Filter captured cold-start `DirtyEvm` read-sets and enrich `TouchIndex` BEFORE
-        // post-cold-start live-tip convergence so wrapper hooks whose underlying third-party pool
-        // moved during cold-start immediately get repriced during convergence too!
+        // C12.3B / C14.3: Filter captured cold-start `DirtyEvm` read-sets, enrich `TouchIndex`
+        // AND `StaticTopology.conflict_resources` BEFORE post-cold-start live-tip convergence so
+        // wrapper hooks whose underlying third-party pool moved during cold-start immediately get
+        // repriced during convergence too, AND `disjoint_cycle_packer` sees shared underlying AMM
+        // pool conflicts with ZERO hot-path cost!
         let filter_ctx = L0ReadSetFilterContext::from_boot_and_ready(boot, Some(ready_rt));
         let raw_readsets = cold_readset_collector.snapshot_raw_readsets();
         let filtered_readsets = filter_discovered_l0_readsets_with_touch_index(
@@ -12027,11 +12402,19 @@ fn seed_initial_quote_overlay(
             &filter_ctx,
             Some(&ready_rt.touch_index),
         );
+        let (effective_topo, added_conflicts) = enrich_static_topology_with_readset_conflicts(
+            &topo,
+            &filtered_readsets.wrapper_underlying_pool_conflicts,
+            &filter_ctx.priced_pool_addresses,
+        );
         let _ = boot.telemetry.emit_live_log_line(&format!(
-            "[l0-readset] targeted_manager_edges={} auto_bound_contracts={} auto_bound_edges={} skipped_already_bound={} skipped_non_target_edges={} filtered_high_fanout={} filtered_noisy_edges={} raw_edges_observed={}",
+            "[l0-readset] targeted_manager_edges={} auto_bound_contracts={} auto_bound_edges={} state_stream_oracle_bound_contracts={} state_stream_oracle_bound_edges={} underlying_pool_conflicts={} skipped_already_bound={} skipped_non_target_edges={} filtered_high_fanout={} filtered_noisy_edges={} raw_edges_observed={}",
             filtered_readsets.targeted_manager_edges,
             filtered_readsets.auto_bound_contracts,
             filtered_readsets.auto_bound_edges,
+            filtered_readsets.state_stream_oracle_bound_contracts,
+            filtered_readsets.state_stream_oracle_bound_edges,
+            added_conflicts,
             filtered_readsets.skipped_already_bound,
             filtered_readsets.skipped_non_target_edges,
             filtered_readsets.filtered_high_fanout,
@@ -12044,12 +12427,17 @@ fn seed_initial_quote_overlay(
         } else {
             let ref_edges =
                 build_referenced_sql_price_edges_from_ready(ready_rt, &filtered_readsets.bindings);
-            Some(Arc::new(ready_rt.touch_index.with_discovered_extra_touches(
-                &filtered_readsets.bindings,
-                &ref_edges,
-            )?))
+            Some(Arc::new(
+                ready_rt
+                    .touch_index
+                    .with_discovered_extra_touches_and_priced_pools(
+                        &filtered_readsets.bindings,
+                        &ref_edges,
+                        Some(&filter_ctx.priced_pool_addresses),
+                    )?,
+            ))
         };
-        let has_non_standby = topo.edges.iter().any(|e| !e.is_standby);
+        let has_non_standby = effective_topo.edges.iter().any(|e| !e.is_standby);
         if has_non_standby && loaded_count == 0 {
             return Err(format!(
                 "live --fresh-prices cold start fail-closed (P0-01): yielded 0 admitted quotes for non-empty topology at block {tip_block} ({tip_hash:#x})"
@@ -12070,7 +12458,7 @@ fn seed_initial_quote_overlay(
             next_base_fee_wei: next_base_fee,
             gas_limit: tip_hdr.gas_limit.max(30_000_000),
             gas_used: tip_hdr.gas_used,
-            static_topology: Arc::clone(&topo),
+            static_topology: Arc::clone(&effective_topo),
             quote_overlay: Arc::new(QuoteOverlay {
                 block_number: tip_block,
                 block_hash: tip_hash,
@@ -12204,7 +12592,8 @@ fn seed_initial_quote_overlay(
             let saved_path = write_recorded_initial_quote_overlay_with_readset(
                 tape_dir,
                 final_snap.as_ref(),
-                (!filtered_readsets.bindings.is_empty()).then_some(&filtered_readsets.bindings),
+                (!filtered_readsets.state_stream_bindings.is_empty())
+                    .then_some(&filtered_readsets.state_stream_bindings),
             )?;
             let _ = boot.telemetry.emit_live_log_line(&format!(
                 "[searcher/tape-initial-quote-overlay] path={} block={} hash={:#x} quotedEdges={}",
@@ -12220,6 +12609,7 @@ fn seed_initial_quote_overlay(
             replay_deltas_by_block: BTreeMap::new(),
             erc20_balance_slots: shared_balance_slots,
             discovered_readset_bindings: filtered_readsets.bindings,
+            state_stream_readset_bindings: filtered_readsets.state_stream_bindings,
             enriched_touch_index,
             raw_readsets,
         });
@@ -12230,6 +12620,7 @@ fn seed_initial_quote_overlay(
         replay_deltas_by_block: BTreeMap::new(),
         erc20_balance_slots: Arc::new(RwLock::new(HashMap::new())),
         discovered_readset_bindings: BTreeMap::new(),
+        state_stream_readset_bindings: BTreeMap::new(),
         enriched_touch_index: None,
         raw_readsets: Vec::new(),
     })
@@ -12253,6 +12644,7 @@ fn build_production_block_pricer(
     r2_address_index: Option<SharedR2AddressIndex>,
     live_head_reconciler: Option<LiveHeadReconciler>,
     discovered_readset_bindings: BTreeMap<Address, BTreeSet<String>>,
+    state_stream_readset_bindings: BTreeMap<Address, BTreeSet<String>>,
     initial_raw_readsets: Vec<L0RawEdgeReadSet>,
 ) -> Result<Box<dyn BlockHeadPricer>, String> {
     let has_topology = !boot.ready_report.topology.edges.is_empty();
@@ -12354,6 +12746,7 @@ fn build_production_block_pricer(
                     collector: Arc::clone(&collector),
                     filter_ctx,
                     applied_bindings: discovered_readset_bindings,
+                    applied_state_stream_bindings: state_stream_readset_bindings,
                 }),
                 q.with_readset_collector(collector),
             )
@@ -13075,9 +13468,9 @@ pub fn build_production_runtime_components_with_env(
                     None,
                 )
             };
-            if !seed_outcome.discovered_readset_bindings.is_empty() {
-                addr_index =
-                    addr_index.with_extra_verified_call_targets(&seed_outcome.discovered_readset_bindings);
+            if !seed_outcome.state_stream_readset_bindings.is_empty() {
+                addr_index = addr_index
+                    .with_extra_verified_call_targets(&seed_outcome.state_stream_readset_bindings);
             }
             Some(Arc::new(addr_index))
         } else {
@@ -13101,7 +13494,7 @@ pub fn build_production_runtime_components_with_env(
     });
 
     // 5b. Real L0 `ProductionBlockPricer` (`0.02 WETH` frozen reference input + atomic R2 probe
-    //     refresh + C12.3B/C13-2 enriched `TouchIndex` & synced R2 `StateStreamAddressIndex` +
+    //     refresh + C12.3B/C13-2/C14.3 enriched `TouchIndex` & synced R2 `StateStreamAddressIndex` +
     //     P0 per-head live nonce reconciliation).
     let block_pricer = build_production_block_pricer(
         cfg,
@@ -13117,12 +13510,13 @@ pub fn build_production_runtime_components_with_env(
         shared_r2_address_index.clone(),
         live_head_reconciler,
         seed_outcome.discovered_readset_bindings.clone(),
+        seed_outcome.state_stream_readset_bindings.clone(),
         seed_outcome.raw_readsets,
     )?;
 
     // 6. Concrete `Arc<UnifiedOpportunityEvaluator>` (with Claim provider + ColdProbeCompiler +
     //    shared `erc20_balance_slots` for C13.3 Victim R2 direct single-leg probing +
-    //    C12.3B/C13-2 enriched `TouchIndex` & `StateStreamAddressIndex`).
+    //    C12.3B/C13-2/C14.3 enriched `TouchIndex` & `StateStreamAddressIndex`).
     let (evaluator, claim_provider_attached) =
         build_production_opportunity_evaluator_with_shared_and_env(
             cfg,
@@ -13132,8 +13526,8 @@ pub fn build_production_runtime_components_with_env(
             leg_session,
             cold_probe_compiler,
             seed_outcome.enriched_touch_index,
-            (!seed_outcome.discovered_readset_bindings.is_empty())
-                .then_some(&seed_outcome.discovered_readset_bindings),
+            (!seed_outcome.state_stream_readset_bindings.is_empty())
+                .then_some(&seed_outcome.state_stream_readset_bindings),
             shared_r2_address_index.clone(),
             Some(Arc::clone(&seed_outcome.erc20_balance_slots)),
             env,
@@ -21507,6 +21901,7 @@ mod tests {
             excluded_peripheral_addresses: HashSet::from([stateless_router]),
             max_contracts_per_edge: L0_READSET_MAX_CONTRACTS_PER_EDGE,
             max_edges_per_contract: L0_READSET_MAX_EDGES_PER_CONTRACT,
+            ..L0ReadSetFilterContext::default()
         };
         let filtered =
             filter_discovered_l0_readsets_with_touch_index(&all_raw, &ctx, Some(&ready_rt.touch_index));
@@ -23788,6 +24183,7 @@ mod tests {
             excluded_peripheral_addresses: HashSet::new(),
             max_contracts_per_edge: 16,
             max_edges_per_contract: 64,
+            ..L0ReadSetFilterContext::default()
         };
 
         let run_dir = make_unique_temp_dir("c13_dynamic_r2_sync");
@@ -23847,6 +24243,7 @@ mod tests {
                 collector: Arc::clone(&collector),
                 filter_ctx,
                 applied_bindings: BTreeMap::new(),
+                applied_state_stream_bindings: BTreeMap::new(),
             }),
             live_loopback_rpc: None,
             live_mdbx_state_db: None,
@@ -25402,5 +25799,1173 @@ mod tests {
         assert!(!err_disc.post_send_unknown);
         assert!(err_disc.message.contains("mev_blocker_ws_disconnected"));
         assert!(!err_disc.message.contains("test-key-bridge-12345678"));
+    }
+
+    #[test]
+    fn c14_3_non_price_external_never_masks_priced_v3_pool_0x88e6() {
+        use alloy_primitives::b256;
+        use mev_core::ready::{ActivationDocument, ReadyTopologyBundle, SelectorFamilyCatalog};
+        use mev_core::touch::{
+            EdgeTouchBindingsHeader, EdgeTouchBindingsTable, ProductionTouchedScopes,
+            EDGE_TOUCH_BINDINGS_FORMAT, TOUCH_BINDINGS_SCHEMA_VERSION, TOUCH_BINDINGS_SEMANTICS,
+        };
+        use mev_graph_enum::econ_rules::{collect_cycle_pack_resources, PackCompatibilityLedger};
+
+        let venues_dir = selector_native_venues_dir();
+        let family_catalog = SelectorFamilyCatalog::load_from_dir(&venues_dir, None)
+            .expect("load real SelectorFamilyCatalog");
+        let touched_scopes = ProductionTouchedScopes::compile(&family_catalog)
+            .expect("compile real ProductionTouchedScopes");
+        let native_catalog =
+            SelectorNativeCatalog::load_from_dir(&venues_dir).expect("load SelectorNativeCatalog");
+        let folding_policy = native_catalog.build_call_folding_policy();
+
+        let weth = WETH_ADDRESS;
+        let usdc: Address = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+            .parse()
+            .expect("usdc");
+        let pool_manager: Address = "0x000000000004444c5dc75cb358380d2e3de08a90"
+            .parse()
+            .expect("pool_manager");
+        let univ3_0x88e6: Address = "0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640"
+            .parse()
+            .expect("0x88e6");
+        let unrelated_v3_0x11b8: Address = "0x11b815efb8f581194ae79006d24e0d814b7697f6"
+            .parse()
+            .expect("0x11b8");
+        let true_non_price_vat: Address = "0x35d1b3f3d7966a1dfe207aa4514c12a259a0492b"
+            .parse()
+            .expect("true non-price-external");
+        let constant_rail: Address = "0x3225737a9bbb6473cb4a45b7244aca2befdb276a"
+            .parse()
+            .expect("constant-rate-rail");
+        let hook_dd5d: Address = "0x3b7262b00000000000000000000000000000dd5d"
+            .parse()
+            .expect("hook_dd5d");
+        let hook_58de: Address = "0xaca723f2000000000000000000000000000058de"
+            .parse()
+            .expect("hook_58de");
+        let swap_topic =
+            b256!("c42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67");
+
+        // Confirm the REAL venue catalog currently contains the exact `48c89491` misclassification!
+        assert_eq!(
+            touched_scopes
+                .aggregate
+                .contracts_by_addr
+                .get(&univ3_0x88e6)
+                .map(|c| c.scope_kind),
+            Some(LogScopeKind::NonPriceExternal),
+            "precondition: real 0x48c89491 touched.json tags 0x88e6 as non-price-external"
+        );
+
+        let pid_dd5d =
+            "0xdd5df92b00000000000000000000000000000000000000000000000000000001".to_string();
+        let pid_58de =
+            "0x58de38fc00000000000000000000000000000000000000000000000000000002".to_string();
+        let v4_dd5d_eid = "edge:v4:0xdd5df92b:usdc-weth".to_string();
+        let v4_58de_eid = "edge:v4:0x58de38fc:usdc-weth".to_string();
+        let v3_0x88e6_eid = "edge:univ3:0x88e6:usdc-weth".to_string();
+        let v3_0x11b8_eid = "edge:univ3:0x11b8:usdc-weth".to_string();
+        let srk_dd5d = format!("1:{pool_manager:#x}:{pid_dd5d}");
+        let srk_58de = format!("1:{pool_manager:#x}:{pid_58de}");
+        let srk_88e6 = format!("execution-resource:univ3:{univ3_0x88e6:#x}");
+        let srk_11b8 = format!("execution-resource:univ3:{unrelated_v3_0x11b8:#x}");
+
+        let mk_edge = |eid: &str,
+                       sel: &str,
+                       pool: Address,
+                       pid: Option<String>,
+                       srk: &str,
+                       hook: Option<Address>| {
+            let obs_params = match hook {
+                Some(h) => vec![("descriptor.poolKey.hooks".to_string(), format!("{h:#x}"))],
+                None => Vec::new(),
+            };
+            let stat = StaticEdgeRecord {
+                edge_id: eid.to_string(),
+                pool_address: pool,
+                token_in: usdc,
+                token_out: weth,
+                instance_key: srk.to_string(),
+                state_resource_key: srk.to_string(),
+                conflict_resources: vec![srk.to_string()],
+                is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".to_string(),
+                protocol_action: None,
+                edge_kind: "swap".to_string(),
+            };
+            let meta = ReadyEdgeMeta {
+                edge_id: eid.to_string(),
+                selector: sel.to_string(),
+                adapter_id: format!("selector-native-{sel}"),
+                pool_address: pool,
+                pool_id: pid.clone(),
+                pool_namespace: pid.as_ref().map(|_| "contract-pool-id".to_string()),
+                token_in: usdc,
+                token_out: weth,
+                slot_kind: "swap".to_string(),
+                protocol_action: None,
+                edge_kind: "swap".to_string(),
+                leaves_standing_position: false,
+                conversion: true,
+                state_resource_key: srk.to_string(),
+                resources: vec![srk.to_string()],
+                instance_key: srk.to_string(),
+                conflict_key: srk.to_string(),
+                conflict_resources: vec![srk.to_string()],
+                is_standby: false,
+                hook_data: None,
+                observed_params: obs_params,
+            };
+            let sql = SqlPriceEdge {
+                candidate_instance_key: eid.to_string(),
+                chain_id: 1,
+                selector: sel.to_string(),
+                pool_address: pool,
+                pool_namespace: pid.as_ref().map(|_| "contract-pool-id".to_string()),
+                pool_id: pid,
+                token_in: usdc,
+                token_in_id: None,
+                token_out: weth,
+                token_out_id: None,
+                hook_data: None,
+                observed_params: Vec::new(),
+            };
+            (stat, meta, sql)
+        };
+
+        let built = [
+            mk_edge(
+                &v4_dd5d_eid,
+                "0x48c89491",
+                pool_manager,
+                Some(pid_dd5d.clone()),
+                &srk_dd5d,
+                Some(hook_dd5d),
+            ),
+            mk_edge(
+                &v4_58de_eid,
+                "0x48c89491",
+                pool_manager,
+                Some(pid_58de.clone()),
+                &srk_58de,
+                Some(hook_58de),
+            ),
+            mk_edge(
+                &v3_0x88e6_eid,
+                "0x128acb08",
+                univ3_0x88e6,
+                None,
+                &srk_88e6,
+                None,
+            ),
+            mk_edge(
+                &v3_0x11b8_eid,
+                "0x128acb08",
+                unrelated_v3_0x11b8,
+                None,
+                &srk_11b8,
+                None,
+            ),
+        ];
+
+        let static_topology = StaticTopology::build(
+            1,
+            "c14-3-0x88e6-test",
+            B256::repeat_byte(0x88),
+            built.iter().map(|(s, _, _)| s.clone()).collect(),
+        );
+        let edge_meta: Vec<ReadyEdgeMeta> = built.iter().map(|(_, m, _)| m.clone()).collect();
+        let sql_edges: Vec<SqlPriceEdge> = built.iter().map(|(_, _, e)| e.clone()).collect();
+
+        let scoped_touch_bindings = EdgeTouchBindingsTable {
+            header: EdgeTouchBindingsHeader {
+                format: EDGE_TOUCH_BINDINGS_FORMAT.to_string(),
+                schema_version: TOUCH_BINDINGS_SCHEMA_VERSION,
+                binding_semantics: TOUCH_BINDINGS_SEMANTICS.to_string(),
+                engine_fingerprint: "0".repeat(64),
+                touched_digest_by_selector: BTreeMap::new(),
+                chain_id: Some(1),
+                anchor_block_hash: None,
+                source_edges_sha256: "0".repeat(64),
+                from_block: 100,
+                to_block: 100,
+                row_count: 0,
+                bound_edge_count: 0,
+                quarantined_edge_count: 0,
+                total_extra_touches: 0,
+                total_extra_resource_keys: 0,
+            },
+            sha256: "0".repeat(64),
+            seen_edge_keys: sql_edges
+                .iter()
+                .map(|e| e.candidate_instance_key.clone())
+                .collect(),
+            quarantined_edge_keys: BTreeSet::new(),
+            sql_extra_pool_touches: HashMap::new(),
+            sql_extra_resource_keys: HashMap::new(),
+            dynamic_binding_checks: HashMap::new(),
+        };
+
+        let touch_index = TouchIndex::build(
+            &sql_edges,
+            Some(&scoped_touch_bindings),
+            &family_catalog,
+            &touched_scopes,
+            &[],
+            None,
+            None,
+            false,
+        )
+        .expect("build TouchIndex with real catalog & 0x88e6");
+
+        // 1. TouchIndex MUST NOT classify priced UniV3 `0x88e6` as non-price-external, while
+        //    keeping genuine non-pool `NonPriceExternal` (`0x35d1b3f3`) & `ConstantRateRail` blocked!
+        assert!(!touch_index.is_stateless_or_non_price_address(univ3_0x88e6));
+        assert!(touch_index.is_stateless_or_non_price_address(true_non_price_vat));
+        assert!(touch_index.is_stateless_or_non_price_address(constant_rail));
+
+        let ready_rt = Arc::new(LoadedReadyRuntime {
+            topology: ReadyTopologyBundle {
+                release_sha256: "a".repeat(64),
+                l1_family_fingerprint: "c14-3-0x88e6-test".to_string(),
+                runtime_input_edge_sha256: B256::repeat_byte(0x88),
+                ready24_input_sha256: "1".repeat(64),
+                continuation_identity: "c14-3-0x88e6-kernel".to_string(),
+                total_sql_edges: 4,
+                disabled_edge_count: 0,
+                not_conversion_edge_count: 0,
+                unavailable_enabled_count: 0,
+                retained_standby_count: 0,
+                static_topology: Arc::clone(&static_topology),
+                edge_meta,
+                standby_edge_keys: BTreeSet::new(),
+                standby_edges_by_pool: BTreeMap::new(),
+                verified_call_targets: BTreeMap::new(),
+                funding_tokens: vec![weth, usdc],
+                funding_assets: Vec::new(),
+                program_bindings: BTreeMap::new(),
+                activation: ActivationDocument {
+                    active_selectors: vec!["0x48c89491".to_string(), "0x128acb08".to_string()],
+                    excluded_by_selector: BTreeMap::new(),
+                    family_env: BTreeMap::new(),
+                    discovery_to_block: Some(100),
+                    discovery_hash: None,
+                    acceptance_gate_mode: None,
+                    acceptance_source: None,
+                    acceptance_warnings: Vec::new(),
+                },
+                scoped_touch_bindings,
+                claim_instances: Vec::new(),
+                claim_bindings: None,
+                claim_touch_bindings: None,
+            },
+            catalog: family_catalog,
+            touched_scopes,
+            touch_index,
+            verified_release_file_count: 1,
+            load_elapsed_ms: 1,
+        });
+
+        let run_dir = make_unique_temp_dir("c14_3_0x88e6");
+        let clock: Arc<dyn RuntimeClock> =
+            Arc::new(mev_contracts::VirtualClock::new(1_798_600_000_000));
+        let mut tcfg = UnifiedTelemetryConfig::full_for_mode(
+            RunDirContract::from_run_dir(&run_dir),
+            Arc::clone(&clock),
+            "c14-3-0x88e6".to_string(),
+            1,
+        );
+        tcfg.enable_flight_recorder_bin = false;
+        let telemetry = Arc::new(UnifiedTelemetrySink::open_with_config(tcfg).expect("telemetry"));
+        let exec_addr: Address = "0xc02fc3e648d963f146f60bceb3c5a5488eb333e9"
+            .parse()
+            .expect("exec");
+        let owner_addr: Address = "0xb8578b6de173c8554ff0390db5a7effa567dda3c"
+            .parse()
+            .expect("owner");
+        let init_snap = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: 26_738_050,
+            block_hash: B256::repeat_byte(0x50),
+            parent_hash: B256::repeat_byte(0x4f),
+            timestamp_sec: 1_798_600_000,
+            base_fee_per_gas_wei: 1_000_000_000,
+            next_base_fee_wei: 1_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: Arc::clone(&static_topology),
+            quote_overlay: Arc::new(QuoteOverlay::default()),
+        });
+        let safety_config = LiveSafetyConfig {
+            chain_id: 1,
+            dry_run: true,
+            broadcast_enabled: false,
+            max_single_tx_eth_wei: U256::from(1_000_000_000_000_000_000u128),
+            min_owner_eth_balance_wei: U256::from(100_000_000_000_000_000u128),
+            max_gas_price_wei: U256::from(100_000_000_000u128),
+            min_net_profit_wei: U256::from(1u64),
+            require_pending_bounded_live_session: false,
+            require_coinbase_tipper_deployed: false,
+            enforce_standing_position_safety: true,
+            require_trusted_metadata_for_wave: true,
+            executor_address: exec_addr,
+            owner_address: owner_addr,
+            coinbase_tipper_address: Address::ZERO,
+            authorized_run_dir: run_dir.to_string_lossy().to_string(),
+            protected_addresses: Vec::new(),
+        };
+        let boot = BootstrappedRuntime {
+            entry_mode: EntryMode::Replay,
+            run_id: "c14-3-0x88e6".to_string(),
+            chain_id: 1,
+            safety_config,
+            clock,
+            snapshots: Arc::new(BlockSnapshotStore::new(init_snap)),
+            shared_head_block: Arc::new(AtomicU64::new(26_738_050)),
+            shared_mev_blocker_ws_sender: Arc::new(RwLock::new(None)),
+            telemetry,
+            ready_report: ReadyBootstrapReport {
+                topology: Arc::clone(&static_topology),
+                loaded_runtime: Some(Arc::clone(&ready_rt)),
+                identity: JournalRunIdentity {
+                    release_commit: "c14-3".to_string(),
+                    runtime_input_edge_sha256: format!("{:#x}", B256::repeat_byte(0x88)),
+                    l1_family_fingerprint: "c14-3-0x88e6-test".to_string(),
+                    l0_pricing_kernel_id: "c14-3-0x88e6-kernel".to_string(),
+                    botvm_address: format!("{exec_addr:#x}"),
+                    botvm_code_hash: format!("{:#x}", B256::repeat_byte(0x01)),
+                },
+                package_root: None,
+                expected_edge_rows: 4,
+                admitted_edge_count: 4,
+                standby_edge_count: 0,
+                verified_call_target_count: 0,
+                funding_token_count: 2,
+                claim_rows: 0,
+                anchor_block: 26_738_050,
+                cutoff_hash: B256::repeat_byte(0x42),
+                active_selectors: vec!["0x48c89491".to_string(), "0x128acb08".to_string()],
+                verified_files: Vec::new(),
+                verified_release_file_count: 1,
+                ready_load_elapsed_ms: 1,
+            },
+            selector_report: SelectorVmBootstrapReport {
+                family_count: 2,
+                catalog_family_count: native_catalog.families.len(),
+                folding_wrapper_targets: folding_policy.wrapper_targets.len(),
+                folding_stateless_routers: folding_policy.stateless_routers.len(),
+                registry_fingerprint_sha256: "0".repeat(64),
+                l1_family_fingerprint: "c14-3-0x88e6-test".to_string(),
+                catalog: Some(Arc::new(native_catalog)),
+                folding_policy: Some(Arc::new(folding_policy)),
+            },
+        };
+
+        // 2. `L0ReadSetFilterContext::from_boot_and_ready` MUST keep `0x88e6` in
+        //    `priced_pool_addresses` and NEVER in `excluded_peripheral_addresses` or
+        //    `fallback_only_managers`, while still excluding `true_non_price_vat`!
+        let ctx = L0ReadSetFilterContext::from_boot_and_ready(&boot, Some(&ready_rt));
+        assert!(ctx.priced_pool_addresses.contains(&univ3_0x88e6));
+        assert!(!ctx.excluded_peripheral_addresses.contains(&univ3_0x88e6));
+        assert!(!ctx.fallback_only_managers.contains(&univ3_0x88e6));
+        assert!(ctx.excluded_peripheral_addresses.contains(&true_non_price_vat));
+        assert!(ctx.wrapper_hook_edge_ids.contains(&v4_dd5d_eid));
+        assert!(ctx.wrapper_hook_edge_ids.contains(&v4_58de_eid));
+
+        // 3. Filter captured L0 read-sets for `V4:0xdd5df92b` and `V4:0x58de38fc`, both reading
+        //    UniV3 `0x88e6` alongside tokens, PoolManager, and a true non-price peripheral.
+        let raw_readsets = vec![
+            L0RawEdgeReadSet {
+                edge_id: v4_dd5d_eid.clone(),
+                pool_address: pool_manager,
+                token_in: usdc,
+                token_out: weth,
+                witnessed_contracts: BTreeSet::from([
+                    pool_manager,
+                    weth,
+                    usdc,
+                    univ3_0x88e6,
+                    true_non_price_vat,
+                    constant_rail,
+                ]),
+            },
+            L0RawEdgeReadSet {
+                edge_id: v4_58de_eid.clone(),
+                pool_address: pool_manager,
+                token_in: usdc,
+                token_out: weth,
+                witnessed_contracts: BTreeSet::from([pool_manager, weth, usdc, univ3_0x88e6]),
+            },
+        ];
+        let filtered = filter_discovered_l0_readsets_with_touch_index(
+            &raw_readsets,
+            &ctx,
+            Some(&ready_rt.touch_index),
+        );
+        let expected_v4_pair = BTreeSet::from([v4_dd5d_eid.clone(), v4_58de_eid.clone()]);
+        assert_eq!(filtered.bindings.get(&univ3_0x88e6), Some(&expected_v4_pair));
+        assert_eq!(
+            filtered.state_stream_bindings.get(&univ3_0x88e6),
+            Some(&expected_v4_pair)
+        );
+        assert!(!filtered.bindings.contains_key(&true_non_price_vat));
+        assert!(!filtered.bindings.contains_key(&constant_rail));
+        assert_eq!(
+            filtered.wrapper_underlying_pool_conflicts.get(&v4_dd5d_eid),
+            Some(&BTreeSet::from([univ3_0x88e6]))
+        );
+        assert_eq!(
+            filtered.wrapper_underlying_pool_conflicts.get(&v4_58de_eid),
+            Some(&BTreeSet::from([univ3_0x88e6]))
+        );
+
+        // 4. Enrich `TouchIndex` and emit a `0x88e6` `Swap` (`0xc42079f9`) log: MUST trigger
+        //    `V4:0xdd5df92b`, `V4:0x58de38fc`, AND `UniV3:0x88e6` in `direct_public_legs`!
+        let ref_edges = build_referenced_sql_price_edges_from_ready(&ready_rt, &filtered.bindings);
+        let enriched_touch = ready_rt
+            .touch_index
+            .with_discovered_extra_touches_and_priced_pools(
+                &filtered.bindings,
+                &ref_edges,
+                Some(&ctx.priced_pool_addresses),
+            )
+            .expect("enrich TouchIndex");
+        let swap_log = RawEthLog {
+            address: univ3_0x88e6,
+            topics: vec![swap_topic],
+            data: Bytes::from(vec![0u8; 64]),
+        };
+        let matched = enriched_touch.match_block_logs_canonical_l0(&[swap_log], None);
+        assert!(matched.direct_public_legs.contains(&v3_0x88e6_eid));
+        assert!(
+            matched.direct_public_legs.contains(&v4_dd5d_eid),
+            "0x88e6 Swap log MUST trigger V4:0xdd5df92b refresh via [l0-readset]"
+        );
+        assert!(
+            matched.direct_public_legs.contains(&v4_58de_eid),
+            "0x88e6 Swap log MUST trigger V4:0x58de38fc refresh via [l0-readset]"
+        );
+
+        // 5. BONUS: Enrich `StaticTopology.conflict_resources` at bootstrap and verify BOTH
+        //    `V4:0xdd5df92b` and `V4:0x58de38fc` carry `0x88e6` in `conflict_resources`, so
+        //    `UnifiedEnumTable` + `PackCompatibilityLedger` automatically blocks packing
+        //    `V4:0x58de + V4:0xdd5d` together (and blocks packing either with direct `0x88e6`),
+        //    while still allowing packing with an unrelated pool (`0x11b8`)!
+        let (enriched_topo, added_conflicts) = enrich_static_topology_with_readset_conflicts(
+            &static_topology,
+            &filtered.wrapper_underlying_pool_conflicts,
+            &ctx.priced_pool_addresses,
+        );
+        assert!(added_conflicts >= 2);
+        let addr_0x88e6_hex = format!("{univ3_0x88e6:#x}");
+        for eid in [&v4_dd5d_eid, &v4_58de_eid] {
+            let idx = enriched_topo.edge_index_by_id[eid];
+            let crs = &enriched_topo.edges[idx].conflict_resources;
+            assert!(
+                crs.contains(&addr_0x88e6_hex),
+                "{eid} conflict_resources must contain {addr_0x88e6_hex}, got {crs:?}"
+            );
+            assert!(
+                crs.contains(&srk_88e6),
+                "{eid} conflict_resources must contain underlying state_resource_key {srk_88e6}, got {crs:?}"
+            );
+        }
+
+        let enriched_snap = BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: 26_738_050,
+            block_hash: B256::repeat_byte(0x50),
+            parent_hash: B256::repeat_byte(0x4f),
+            timestamp_sec: 1_798_600_000,
+            base_fee_per_gas_wei: 1_000_000_000,
+            next_base_fee_wei: 1_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: Arc::clone(&enriched_topo),
+            quote_overlay: Arc::new(QuoteOverlay::default()),
+        };
+        let enum_table = UnifiedEnumTable::from_block_snapshot(&enriched_snap, WETH_ADDRESS, false)
+            .expect("build UnifiedEnumTable from enriched StaticTopology");
+        let empty_prop = HashSet::new();
+        let pack_58de = collect_cycle_pack_resources(
+            std::slice::from_ref(&v4_58de_eid),
+            enum_table.topology_index(),
+            &empty_prop,
+        );
+        let pack_dd5d = collect_cycle_pack_resources(
+            std::slice::from_ref(&v4_dd5d_eid),
+            enum_table.topology_index(),
+            &empty_prop,
+        );
+        let pack_88e6 = collect_cycle_pack_resources(
+            std::slice::from_ref(&v3_0x88e6_eid),
+            enum_table.topology_index(),
+            &empty_prop,
+        );
+        let pack_11b8 = collect_cycle_pack_resources(
+            std::slice::from_ref(&v3_0x11b8_eid),
+            enum_table.topology_index(),
+            &empty_prop,
+        );
+
+        let mut ledger = PackCompatibilityLedger::new();
+        assert!(ledger.try_admit(
+            &pack_58de.all_public_conflict_resources(),
+            &pack_58de.prop_amm_legs,
+            None,
+        ));
+        assert!(
+            !ledger.try_admit(
+                &pack_dd5d.all_public_conflict_resources(),
+                &pack_dd5d.prop_amm_legs,
+                None,
+            ),
+            "disjoint_cycle_packer MUST reject V4:0x58de + V4:0xdd5d sharing underlying 0x88e6!"
+        );
+        assert!(
+            !ledger.try_admit(
+                &pack_88e6.all_public_conflict_resources(),
+                &pack_88e6.prop_amm_legs,
+                None,
+            ),
+            "disjoint_cycle_packer MUST also reject V4:0x58de + direct UniV3 0x88e6!"
+        );
+        assert!(
+            ledger.try_admit(
+                &pack_11b8.all_public_conflict_resources(),
+                &pack_11b8.prop_amm_legs,
+                None,
+            ),
+            "disjoint_cycle_packer MUST still allow unrelated pool 0x11b8 alongside V4:0x58de"
+        );
+
+        let _ = fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn c14_3_standby_propamm_e24f0884_binds_wrapper_oracle_0x30a88bf8_for_state_stream() {
+        use mev_core::ready::{
+            ActivationDocument, ProgramBindingEntry, ReadyTopologyBundle, SelectorFamilyCatalog,
+        };
+        use mev_core::touch::{
+            EdgeTouchBindingsHeader, EdgeTouchBindingsTable, ProductionTouchedScopes,
+            EDGE_TOUCH_BINDINGS_FORMAT, TOUCH_BINDINGS_SCHEMA_VERSION, TOUCH_BINDINGS_SEMANTICS,
+        };
+
+        let venues_dir = selector_native_venues_dir();
+        let family_catalog = SelectorFamilyCatalog::load_from_dir(&venues_dir, None)
+            .expect("load real SelectorFamilyCatalog");
+        let touched_scopes = ProductionTouchedScopes::compile(&family_catalog)
+            .expect("compile real ProductionTouchedScopes");
+        let native_catalog =
+            SelectorNativeCatalog::load_from_dir(&venues_dir).expect("load SelectorNativeCatalog");
+        let folding_policy = native_catalog.build_call_folding_policy();
+
+        let weth = WETH_ADDRESS;
+        let usdc: Address = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+            .parse()
+            .expect("usdc");
+        let metric_token: Address = "0x232ce3bd40fcd6f80f3d55a522d03f25df784ee2"
+            .parse()
+            .expect("metric_token");
+        let metric_pool_71a2: Address = "0x71a25af1419a0563b767dd79e277fd7dd4e22b07"
+            .parse()
+            .expect("Metric:0x71a25af141");
+        let metric_oracle_30a8: Address = "0x30a88bf894d1b806125a23ebf23d715496fd7102"
+            .parse()
+            .expect("Metric oracle 0x30a88bf8");
+        let metric_oracle_e844: Address = "0xe844701934d9c6085b292e428f41b911cc0b3872"
+            .parse()
+            .expect("Metric oracle 0xe8447019");
+        let propamm_standby_pool: Address = Address::repeat_byte(0x99);
+        let propamm_wrapper_oracle_71e7: Address = "0x71e790dd841c8a9061487cb3e78c288e75ce0b3d"
+            .parse()
+            .expect("0x9908fc8b wrapper oracle");
+        let direct_univ2_pool: Address = Address::repeat_byte(0x41);
+        let direct_univ2_dep: Address = Address::repeat_byte(0x42);
+        let permit2: Address = "0x000000000022d473030f116ddee9f6b43ac78ba3"
+            .parse()
+            .expect("permit2");
+        let stateless_router: Address = folding_policy
+            .stateless_routers
+            .iter()
+            .find_map(|raw| raw.parse::<Address>().ok())
+            .unwrap_or_else(|| Address::repeat_byte(0x61));
+        let exec_addr: Address = "0xc02fc3e648d963f146f60bceb3c5a5488eb333e9"
+            .parse()
+            .expect("exec");
+        let owner_addr: Address = "0xb8578b6de173c8554ff0390db5a7effa567dda3c"
+            .parse()
+            .expect("owner");
+
+        // Precondition: real `selector-e24f0884` & `selector-9908fc8b` venues put these exact
+        // oracle/quote vault contracts into `folding_policy.wrapper_targets`!
+        assert!(folding_policy
+            .wrapper_targets
+            .contains(&format!("{metric_oracle_30a8:#x}")));
+        assert!(folding_policy
+            .wrapper_targets
+            .contains(&format!("{metric_oracle_e844:#x}")));
+        assert!(folding_policy
+            .wrapper_targets
+            .contains(&format!("{propamm_wrapper_oracle_71e7:#x}")));
+
+        let metric_eid =
+            "candidate-edge:v1:aa22e3f24172ee4bf94e829a461c895b15a2f1bb9a89c9154408857b65fce1ba"
+                .to_string();
+        let standby_propamm_eid = "edge:standby:0x9908fc8b:weth-usdc".to_string();
+        let direct_univ2_eid = "edge:direct:0x022c0d9f:weth-usdc".to_string();
+
+        let mk_single = |eid: &str,
+                         sel: &str,
+                         pool: Address,
+                         tin: Address,
+                         tout: Address,
+                         is_standby: bool| {
+            let srk = format!("1:{pool:#x}");
+            let stat = StaticEdgeRecord {
+                edge_id: eid.to_string(),
+                pool_address: pool,
+                token_in: tin,
+                token_out: tout,
+                instance_key: srk.clone(),
+                state_resource_key: srk.clone(),
+                conflict_resources: vec![srk.clone()],
+                is_standby,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".to_string(),
+                protocol_action: None,
+                edge_kind: "swap".to_string(),
+            };
+            let meta = ReadyEdgeMeta {
+                edge_id: eid.to_string(),
+                selector: sel.to_string(),
+                adapter_id: format!("selector-native-{sel}"),
+                pool_address: pool,
+                pool_id: None,
+                pool_namespace: None,
+                token_in: tin,
+                token_out: tout,
+                slot_kind: "swap".to_string(),
+                protocol_action: None,
+                edge_kind: "swap".to_string(),
+                leaves_standing_position: false,
+                conversion: true,
+                state_resource_key: srk.clone(),
+                resources: vec![srk.clone()],
+                instance_key: srk.clone(),
+                conflict_key: srk.clone(),
+                conflict_resources: vec![srk],
+                is_standby,
+                hook_data: None,
+                observed_params: Vec::new(),
+            };
+            let sql = SqlPriceEdge {
+                candidate_instance_key: eid.to_string(),
+                chain_id: 1,
+                selector: sel.to_string(),
+                pool_address: pool,
+                pool_namespace: None,
+                pool_id: None,
+                token_in: tin,
+                token_in_id: None,
+                token_out: tout,
+                token_out_id: None,
+                hook_data: None,
+                observed_params: Vec::new(),
+            };
+            (stat, meta, sql)
+        };
+
+        let built = [
+            mk_single(
+                &metric_eid,
+                "0xe24f0884",
+                metric_pool_71a2,
+                metric_token,
+                usdc,
+                false,
+            ),
+            mk_single(
+                &standby_propamm_eid,
+                "0x9908fc8b",
+                propamm_standby_pool,
+                weth,
+                usdc,
+                true,
+            ),
+            mk_single(
+                &direct_univ2_eid,
+                "0x022c0d9f",
+                direct_univ2_pool,
+                weth,
+                usdc,
+                false,
+            ),
+        ];
+
+        let static_topology = StaticTopology::build(
+            1,
+            "c14-3-metric-test",
+            B256::repeat_byte(0x71),
+            built.iter().map(|(s, _, _)| s.clone()).collect(),
+        );
+        let edge_meta: Vec<ReadyEdgeMeta> = built.iter().map(|(_, m, _)| m.clone()).collect();
+        let sql_edges: Vec<SqlPriceEdge> = built.iter().map(|(_, _, e)| e.clone()).collect();
+
+        let scoped_touch_bindings = EdgeTouchBindingsTable {
+            header: EdgeTouchBindingsHeader {
+                format: EDGE_TOUCH_BINDINGS_FORMAT.to_string(),
+                schema_version: TOUCH_BINDINGS_SCHEMA_VERSION,
+                binding_semantics: TOUCH_BINDINGS_SEMANTICS.to_string(),
+                engine_fingerprint: "0".repeat(64),
+                touched_digest_by_selector: BTreeMap::new(),
+                chain_id: Some(1),
+                anchor_block_hash: None,
+                source_edges_sha256: "0".repeat(64),
+                from_block: 100,
+                to_block: 100,
+                row_count: 0,
+                bound_edge_count: 0,
+                quarantined_edge_count: 0,
+                total_extra_touches: 0,
+                total_extra_resource_keys: 0,
+            },
+            sha256: "0".repeat(64),
+            seen_edge_keys: sql_edges
+                .iter()
+                .map(|e| e.candidate_instance_key.clone())
+                .collect(),
+            quarantined_edge_keys: BTreeSet::new(),
+            sql_extra_pool_touches: HashMap::new(),
+            sql_extra_resource_keys: HashMap::new(),
+            dynamic_binding_checks: HashMap::new(),
+        };
+        let touch_index = TouchIndex::build(
+            &sql_edges,
+            Some(&scoped_touch_bindings),
+            &family_catalog,
+            &touched_scopes,
+            &[],
+            None,
+            None,
+            false,
+        )
+        .expect("build TouchIndex");
+
+        let mut program_bindings = BTreeMap::new();
+        program_bindings.insert(
+            metric_eid.clone(),
+            ProgramBindingEntry {
+                selector: "0xe24f0884".to_string(),
+                program_key: format!("parameters:{}", "1".repeat(64)),
+                program_id: Some("metric-omm-swap-zero-for-one".to_string()),
+            },
+        );
+
+        let ready_rt = Arc::new(LoadedReadyRuntime {
+            topology: ReadyTopologyBundle {
+                release_sha256: "b".repeat(64),
+                l1_family_fingerprint: "c14-3-metric-test".to_string(),
+                runtime_input_edge_sha256: B256::repeat_byte(0x71),
+                ready24_input_sha256: "2".repeat(64),
+                continuation_identity: "c14-3-metric-kernel".to_string(),
+                total_sql_edges: 3,
+                disabled_edge_count: 0,
+                not_conversion_edge_count: 0,
+                unavailable_enabled_count: 0,
+                retained_standby_count: 1,
+                static_topology: Arc::clone(&static_topology),
+                edge_meta,
+                standby_edge_keys: BTreeSet::from([standby_propamm_eid.clone()]),
+                standby_edges_by_pool: BTreeMap::from([(
+                    propamm_standby_pool,
+                    vec![standby_propamm_eid.clone()],
+                )]),
+                verified_call_targets: BTreeMap::new(),
+                funding_tokens: vec![weth, usdc],
+                funding_assets: Vec::new(),
+                program_bindings,
+                activation: ActivationDocument {
+                    active_selectors: vec![
+                        "0xe24f0884".to_string(),
+                        "0x9908fc8b".to_string(),
+                        "0x022c0d9f".to_string(),
+                    ],
+                    excluded_by_selector: BTreeMap::new(),
+                    family_env: BTreeMap::new(),
+                    discovery_to_block: Some(100),
+                    discovery_hash: None,
+                    acceptance_gate_mode: None,
+                    acceptance_source: None,
+                    acceptance_warnings: Vec::new(),
+                },
+                scoped_touch_bindings,
+                claim_instances: Vec::new(),
+                claim_bindings: None,
+                claim_touch_bindings: None,
+            },
+            catalog: family_catalog,
+            touched_scopes,
+            touch_index,
+            verified_release_file_count: 1,
+            load_elapsed_ms: 1,
+        });
+
+        // 1. `collect_readset_capture_targets` MUST target BOTH `Metric:0x71a25af141` (`0xe24f0884`)
+        //    and standby PropAMM edges, while NOT targeting ordinary direct-pool UniV2 AMMs!
+        let (_mgrs, target_edges) = collect_readset_capture_targets(&ready_rt);
+        assert!(
+            target_edges.contains(&metric_eid),
+            "Metric:0x71a25af141 (0xe24f0884) MUST be targeted for L0 read-set capture"
+        );
+        assert!(
+            target_edges.contains(&standby_propamm_eid),
+            "standby PropAMM edge MUST be targeted for L0 read-set capture"
+        );
+        assert!(
+            !target_edges.contains(&direct_univ2_eid),
+            "ordinary direct-pool UniV2 AMM must NOT be targeted for read-set capture"
+        );
+
+        let run_dir = make_unique_temp_dir("c14_3_metric_0x30a8");
+        let clock: Arc<dyn RuntimeClock> =
+            Arc::new(mev_contracts::VirtualClock::new(1_798_600_100_000));
+        let mut tcfg = UnifiedTelemetryConfig::full_for_mode(
+            RunDirContract::from_run_dir(&run_dir),
+            Arc::clone(&clock),
+            "c14-3-metric".to_string(),
+            1,
+        );
+        tcfg.enable_flight_recorder_bin = false;
+        let telemetry = Arc::new(UnifiedTelemetrySink::open_with_config(tcfg).expect("telemetry"));
+        let init_snap = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: 26_738_051,
+            block_hash: B256::repeat_byte(0x51),
+            parent_hash: B256::repeat_byte(0x50),
+            timestamp_sec: 1_798_600_100,
+            base_fee_per_gas_wei: 1_000_000_000,
+            next_base_fee_wei: 1_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: Arc::clone(&static_topology),
+            quote_overlay: Arc::new(QuoteOverlay::default()),
+        });
+        let safety_config = LiveSafetyConfig {
+            chain_id: 1,
+            dry_run: true,
+            broadcast_enabled: false,
+            max_single_tx_eth_wei: U256::from(1_000_000_000_000_000_000u128),
+            min_owner_eth_balance_wei: U256::from(100_000_000_000_000_000u128),
+            max_gas_price_wei: U256::from(100_000_000_000u128),
+            min_net_profit_wei: U256::from(1u64),
+            require_pending_bounded_live_session: false,
+            require_coinbase_tipper_deployed: false,
+            enforce_standing_position_safety: true,
+            require_trusted_metadata_for_wave: true,
+            executor_address: exec_addr,
+            owner_address: owner_addr,
+            coinbase_tipper_address: Address::ZERO,
+            authorized_run_dir: run_dir.to_string_lossy().to_string(),
+            protected_addresses: Vec::new(),
+        };
+        let boot = BootstrappedRuntime {
+            entry_mode: EntryMode::Replay,
+            run_id: "c14-3-metric".to_string(),
+            chain_id: 1,
+            safety_config,
+            clock: Arc::clone(&clock),
+            snapshots: Arc::new(BlockSnapshotStore::new(Arc::clone(&init_snap))),
+            shared_head_block: Arc::new(AtomicU64::new(26_738_051)),
+            shared_mev_blocker_ws_sender: Arc::new(RwLock::new(None)),
+            telemetry: Arc::clone(&telemetry),
+            ready_report: ReadyBootstrapReport {
+                topology: Arc::clone(&static_topology),
+                loaded_runtime: Some(Arc::clone(&ready_rt)),
+                identity: JournalRunIdentity {
+                    release_commit: "c14-3".to_string(),
+                    runtime_input_edge_sha256: format!("{:#x}", B256::repeat_byte(0x71)),
+                    l1_family_fingerprint: "c14-3-metric-test".to_string(),
+                    l0_pricing_kernel_id: "c14-3-metric-kernel".to_string(),
+                    botvm_address: format!("{exec_addr:#x}"),
+                    botvm_code_hash: format!("{:#x}", B256::repeat_byte(0x01)),
+                },
+                package_root: None,
+                expected_edge_rows: 3,
+                admitted_edge_count: 3,
+                standby_edge_count: 1,
+                verified_call_target_count: 0,
+                funding_token_count: 2,
+                claim_rows: 0,
+                anchor_block: 26_738_051,
+                cutoff_hash: B256::repeat_byte(0x42),
+                active_selectors: vec![
+                    "0xe24f0884".to_string(),
+                    "0x9908fc8b".to_string(),
+                    "0x022c0d9f".to_string(),
+                ],
+                verified_files: Vec::new(),
+                verified_release_file_count: 1,
+                ready_load_elapsed_ms: 1,
+            },
+            selector_report: SelectorVmBootstrapReport {
+                family_count: 3,
+                catalog_family_count: native_catalog.families.len(),
+                folding_wrapper_targets: folding_policy.wrapper_targets.len(),
+                folding_stateless_routers: folding_policy.stateless_routers.len(),
+                registry_fingerprint_sha256: "0".repeat(64),
+                l1_family_fingerprint: "c14-3-metric-test".to_string(),
+                catalog: Some(Arc::new(native_catalog)),
+                folding_policy: Some(Arc::new(folding_policy)),
+            },
+        };
+
+        // 2. `L0ReadSetFilterContext::from_boot_and_ready` MUST keep `0x30a88bf8` & `0xe8447019`
+        //    in `l0_log_excluded_peripherals` & `state_stream_oracle_readset_targets`, NOT in
+        //    `excluded_peripheral_addresses`, while keeping ERC-20s / routers / harness excluded!
+        let ctx = L0ReadSetFilterContext::from_boot_and_ready(&boot, Some(&ready_rt));
+        assert!(ctx.l0_log_excluded_peripherals.contains(&metric_oracle_30a8));
+        assert!(ctx
+            .state_stream_oracle_readset_targets
+            .contains(&metric_oracle_30a8));
+        assert!(!ctx.excluded_peripheral_addresses.contains(&metric_oracle_30a8));
+        assert!(ctx
+            .state_stream_oracle_readset_targets
+            .contains(&metric_oracle_e844));
+        assert!(ctx
+            .state_stream_oracle_readset_targets
+            .contains(&propamm_wrapper_oracle_71e7));
+        assert!(ctx.known_token_addresses.contains(&weth));
+        assert!(ctx.known_token_addresses.contains(&usdc));
+        assert!(ctx.known_token_addresses.contains(&metric_token));
+        assert!(ctx.harness_addresses.contains(&exec_addr));
+        assert!(ctx.excluded_peripheral_addresses.contains(&permit2));
+
+        // 3. Filter captured L0 read-sets: `0x30a88bf8 -> Metric:0x71a25af141` &
+        //    `0x71e790dd -> standby_propamm` MUST appear in `state_stream_bindings` (and NOT in
+        //    log-driven L0 `bindings`), while ERC-20s / harness / routers / Permit2 / direct AMM
+        //    stay 100% excluded!
+        let raw_readsets = vec![
+            L0RawEdgeReadSet {
+                edge_id: metric_eid.clone(),
+                pool_address: metric_pool_71a2,
+                token_in: metric_token,
+                token_out: usdc,
+                witnessed_contracts: BTreeSet::from([
+                    metric_pool_71a2,
+                    metric_oracle_30a8,
+                    metric_token,
+                    usdc,
+                    weth,
+                    exec_addr,
+                    owner_addr,
+                    permit2,
+                    stateless_router,
+                ]),
+            },
+            L0RawEdgeReadSet {
+                edge_id: standby_propamm_eid.clone(),
+                pool_address: propamm_standby_pool,
+                token_in: weth,
+                token_out: usdc,
+                witnessed_contracts: BTreeSet::from([
+                    propamm_standby_pool,
+                    propamm_wrapper_oracle_71e7,
+                    weth,
+                    usdc,
+                ]),
+            },
+            L0RawEdgeReadSet {
+                edge_id: direct_univ2_eid.clone(),
+                pool_address: direct_univ2_pool,
+                token_in: weth,
+                token_out: usdc,
+                witnessed_contracts: BTreeSet::from([direct_univ2_pool, direct_univ2_dep]),
+            },
+        ];
+        let filtered = filter_discovered_l0_readsets_with_touch_index(
+            &raw_readsets,
+            &ctx,
+            Some(&ready_rt.touch_index),
+        );
+        assert_eq!(
+            filtered.state_stream_bindings.get(&metric_oracle_30a8),
+            Some(&BTreeSet::from([metric_eid.clone()])),
+            "Metric:0x71a25af141 MUST bind to wrapper oracle 0x30a88bf8 for StateStreamAddressIndex"
+        );
+        assert_eq!(
+            filtered
+                .state_stream_bindings
+                .get(&propamm_wrapper_oracle_71e7),
+            Some(&BTreeSet::from([standby_propamm_eid.clone()]))
+        );
+        assert!(
+            !filtered.bindings.contains_key(&metric_oracle_30a8),
+            "folding.wrapper_targets oracle stays excluded from log-driven L0 TouchIndex"
+        );
+        for forbidden in [
+            weth,
+            usdc,
+            metric_token,
+            exec_addr,
+            owner_addr,
+            permit2,
+            stateless_router,
+            direct_univ2_dep,
+        ] {
+            assert!(
+                !filtered.state_stream_bindings.contains_key(&forbidden),
+                "forbidden address {forbidden:#x} must NEVER bind into StateStreamAddressIndex"
+            );
+        }
+
+        // 4. `StateStreamAddressIndex` enriched with `filtered.state_stream_bindings` MUST wake
+        //    `Metric:0x71a25af141` purely on `stateDiffAddress == 0x30a88bf8` even when
+        //    `0x71a25af141` is omitted from `pricedAddresses`!
+        let base_r2_idx = StateStreamAddressIndex::from_ready_bundle(
+            &ready_rt.topology,
+            Some(&ready_rt.touch_index),
+        );
+        assert!(
+            base_r2_idx
+                .edges_for_state_diff_address(metric_oracle_30a8)
+                .is_empty(),
+            "before C14.3 enrichment, 0x30a88bf8 has 0 bindings in StateStreamAddressIndex"
+        );
+        let enriched_r2_idx =
+            base_r2_idx.with_extra_verified_call_targets(&filtered.state_stream_bindings);
+        assert_eq!(
+            enriched_r2_idx.edges_for_state_diff_address(metric_oracle_30a8),
+            std::slice::from_ref(&metric_eid),
+            "Metric:0x71a25af141 MUST wake on 0x30a88bf8 stateDiff even when omitted from pricedAddresses!"
+        );
+        assert_eq!(
+            enriched_r2_idx.edges_for_priced_address(metric_oracle_30a8),
+            std::slice::from_ref(&metric_eid)
+        );
+        // Standby PropAMM edge binds to `priced_edges_by_addr[oracle]` while preserving R-13
+        // (`edges_for_state_diff_address` stays empty for `is_standby == true`).
+        assert_eq!(
+            enriched_r2_idx.edges_for_priced_address(propamm_wrapper_oracle_71e7),
+            std::slice::from_ref(&standby_propamm_eid)
+        );
+        assert!(
+            enriched_r2_idx
+                .edges_for_state_diff_address(propamm_wrapper_oracle_71e7)
+                .is_empty(),
+            "R-13 invariant: standby edge must NOT enter state_diff_edges_by_addr"
+        );
+        // True tokens / routers never over-trigger R2!
+        assert!(enriched_r2_idx.edges_for_state_diff_address(weth).is_empty());
+        assert!(enriched_r2_idx.edges_for_state_diff_address(usdc).is_empty());
+        assert!(enriched_r2_idx
+            .edges_for_state_diff_address(stateless_router)
+            .is_empty());
+
+        // 5. Dynamic cutover discovery (`DynamicReadSetBinder`) MUST ALSO sync oracle-only
+        //    `state_stream_bindings` (`0x30a88bf8 -> Metric:0x71a25af141`) into `SharedR2AddressIndex`!
+        let shared_r2_idx: SharedR2AddressIndex = Arc::new(RwLock::new(Arc::new(base_r2_idx)));
+        let (target_mgrs, target_all) = collect_readset_capture_targets(&ready_rt);
+        let collector = Arc::new(L0ReadSetCollector::new(
+            target_mgrs,
+            target_all,
+            false,
+            true,
+            false,
+        ));
+        struct NoopHeaderQuoter;
+        impl L0EdgeQuoter for NoopHeaderQuoter {
+            fn probe_edge(
+                &self,
+                _req: &EdgeProbeRequest,
+                _clock: &dyn RuntimeClock,
+            ) -> Result<EdgeProbeResult, String> {
+                Err("unused".to_string())
+            }
+        }
+        impl HeaderAwareL0EdgeQuoter for NoopHeaderQuoter {}
+        let engine = L0PricingEngine::new(
+            L0PricingConfig {
+                offload_to_bulk_pool: false,
+                ..production_l0_pricing_config()
+            },
+            "c14-3-metric-dyn".to_string(),
+            B256::repeat_byte(0x01),
+            init_snap,
+            BTreeMap::new(),
+        );
+        let mut pricer = ProductionBlockPricer {
+            entry_mode: EntryMode::Live,
+            inner: L0EngineBlockPricer::new(engine, NoopHeaderQuoter),
+            l0_config: production_l0_pricing_config(),
+            ready_runtime: Some(Arc::clone(&ready_rt)),
+            touch_index_override: None,
+            r2_address_index: None,
+            dynamic_readset_state: Some(DynamicReadSetBinder {
+                collector: Arc::clone(&collector),
+                filter_ctx: ctx,
+                applied_bindings: BTreeMap::new(),
+                applied_state_stream_bindings: BTreeMap::new(),
+            }),
+            live_loopback_rpc: None,
+            live_mdbx_state_db: None,
+            replay_logs_by_block: BTreeMap::new(),
+            replay_deltas_by_block: BTreeMap::new(),
+            offline_headers_by_hash: HashMap::new(),
+            probe_manager: None,
+            committed_enum_table: None,
+            pending_enum_table: None,
+            pending_committed_head: None,
+            shared_head_block: None,
+            live_head_reconciler: None,
+            pending_force_full_enum_rebuild: false,
+            p5_incremental_enum_rebuilds_total: 0,
+            p5_full_enum_rebuilds_total: 0,
+            telemetry,
+            tape_recorder: None,
+            tape_logs_writer: None,
+            last_cutover_segments: None,
+            first_block_ready_gate: None,
+        }
+        .with_r2_address_index(Arc::clone(&shared_r2_idx));
+
+        collector.record_edge_witnessed_slots(
+            &EdgeProbeRequest {
+                edge_id: metric_eid.clone(),
+                instance_key: metric_eid.clone(),
+                pool_address: metric_pool_71a2,
+                token_in: metric_token,
+                token_out: usdc,
+                amount_in_raw: U256::from(1_000_000u64),
+                block_number: 26_738_051,
+                block_hash: B256::repeat_byte(0x51),
+            },
+            &[
+                (metric_pool_71a2, B256::repeat_byte(0x01)),
+                (metric_oracle_30a8, B256::repeat_byte(0x02)),
+            ],
+        );
+        pricer.maybe_refresh_dynamic_readset_touch_index();
+        assert_eq!(
+            shared_r2_idx
+                .read()
+                .unwrap()
+                .edges_for_state_diff_address(metric_oracle_30a8),
+            std::slice::from_ref(&metric_eid),
+            "DynamicReadSetBinder MUST sync oracle-only state_stream_bindings into SharedR2AddressIndex!"
+        );
+
+        let _ = fs::remove_dir_all(&run_dir);
     }
 }
