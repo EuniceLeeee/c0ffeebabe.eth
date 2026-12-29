@@ -2,7 +2,8 @@
 //! Zero-Influence Invariant): pure-spread ranking, independent 4-hop bucket ranking, pure-spread
 //! short-hop protection floors, pure-topology two-pass `>= 3`-hop unordered pool-pair diversity
 //! capping ([`MAX_3HOP_SEATS_PER_POOL_PAIR`]) + `<= 2`-hop per-pool crowding capping
-//! ([`MAX_2HOP_SEATS_PER_POOL`] with `>= 80%` single-dominant-hub exemption) with lossless tiered
+//! ([`MAX_2HOP_SEATS_PER_POOL`] on Cartesian repeats / [`MAX_2HOP_NOVEL_UNWIND_SEATS_PER_POOL`] on
+//! novel-pool discovery with `>= 80%` single-dominant-hub exemption) with lossless tiered
 //! backfill, reject-cache filtering, and post-dedup Seat #1 incumbent preservation (ZERO
 //! single-sided/two-sided capacity or `depth_score` ranking!).
 //!
@@ -22,7 +23,8 @@ use crate::closure::{
     R3aSeatSelectionConfig,
 };
 pub use crate::closure::{
-    DOMINANT_2HOP_HUB_EXEMPT_PCT, MAX_2HOP_SEATS_PER_POOL, MAX_3HOP_SEATS_PER_POOL_PAIR,
+    DOMINANT_2HOP_HUB_EXEMPT_PCT, MAX_2HOP_NOVEL_UNWIND_SEATS_PER_POOL, MAX_2HOP_SEATS_PER_POOL,
+    MAX_3HOP_SEATS_PER_POOL_PAIR,
 };
 pub use crate::econ_rules::estimate_cycle_two_sided_capacity_weth;
 use crate::econ_rules::{
@@ -935,6 +937,256 @@ mod tests {
             "UnifiedSeatSelector::select MUST admit `maker0|pub_tri2` into Top-28"
         );
         // D1-F invariance: extreme depth_score + marks + use_two_sided_capacity=true -> 100% identical!
+        assert_eq!(res_clean.ranked_candidates, res_perturbed.ranked_candidates);
+        assert_eq!(res_clean.finalized, res_perturbed.finalized);
+        assert_eq!(res_clean.recorded_facts, res_perturbed.recorded_facts);
+    }
+
+    #[test]
+    fn c14_4_unified_selector_admits_26738063_blockzen_6th_unwind_and_preserves_d1_f() {
+        let weth = Address::repeat_byte(0xc0);
+        let usdt = Address::repeat_byte(0xd1);
+        let tok_mid = Address::repeat_byte(0xd2);
+
+        let build_records = |extreme_depth: bool| -> Vec<EdgeTopologyRecord> {
+            let mut recs = Vec::new();
+            let depth_for = |i: usize| {
+                if extreme_depth {
+                    if i.is_multiple_of(2) {
+                        Some(f64::MAX)
+                    } else {
+                        Some(f64::NAN)
+                    }
+                } else {
+                    None
+                }
+            };
+            // 8 makers (including Blockzen, ElZorro, Goliath, Wilbrr, Bebop, c646, fe00, 973f)
+            let makers = [
+                ("bz", "1:0xmaker_blockzen"),
+                ("ez", "1:0xmaker_elzorro"),
+                ("go", "1:0xmaker_goliath"),
+                ("wb", "1:0xmaker_wilbrr"),
+                ("bb", "1:0xmaker_bebop"),
+                ("c6", "1:0xmaker_c646"),
+                ("fe", "1:0xmaker_fe00"),
+                ("97", "1:0xmaker_973f"),
+            ];
+            for (i, &(tag, ik)) in makers.iter().enumerate() {
+                recs.push(EdgeTopologyRecord {
+                    edge_id: format!("e_m_{tag}"),
+                    instance_key: ik.into(),
+                    token_in: weth,
+                    token_out: usdt,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    resources: vec![ik.into()],
+                    conflict_resources: vec![ik.into()],
+                    depth_score: depth_for(i),
+                });
+            }
+            // Shared crowded 3-hop pair pools + 3 diverse 3-hop intermediate pools
+            for (eid, ik, tin, tout) in [
+                ("e_3h_fb", "1:0xpool_fb17", tok_mid, weth),
+                ("e_3h_23", "1:0xpool_23dd", usdt, tok_mid),
+                ("e_3h_ef", "1:0xpool_ef69", usdt, tok_mid),
+                ("e_3h_3eb3", "1:0xpool_3eb3", usdt, tok_mid),
+                ("e_3h_128e", "1:0xpool_128e", usdt, tok_mid),
+                ("e_3h_tri2_mid", "1:0xpub_tri2", tok_mid, weth),
+            ] {
+                recs.push(EdgeTopologyRecord {
+                    edge_id: eid.into(),
+                    instance_key: ik.into(),
+                    token_in: tin,
+                    token_out: tout,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    resources: vec![ik.into()],
+                    conflict_resources: vec![ik.into()],
+                    depth_score: depth_for(30),
+                });
+            }
+            // Distinct public 2-hop unwinds including 0x11b8 (Blockzen's 6th unwind!)
+            let pubs = [
+                ("tri2", "1:0xpub_tri2"),
+                ("b5af", "1:0xpub_v4_b5af"),
+                ("cb81", "1:0xpub_v4_cb81"),
+                ("ba9a", "1:0xpub_ba9a"),
+                ("d756", "1:0xpub_d756"),
+                ("7516", "1:0xpub_7516"),
+                ("9255", "1:0xpub_9255"),
+                ("67d1", "1:0xpub_67d1"),
+                ("11b8", "1:0xpub_11b8"),
+                ("5506", "1:0xpub_5506"),
+                ("414e", "1:0xpub_414e"),
+                ("b40e", "1:0xpub_b40e"),
+                ("c080", "1:0xpub_c080"),
+                ("6fcb", "1:0xpub_6fcb"),
+            ];
+            for (i, &(tag, ik)) in pubs.iter().enumerate() {
+                recs.push(EdgeTopologyRecord {
+                    edge_id: format!("e_p_{tag}"),
+                    instance_key: ik.into(),
+                    token_in: usdt,
+                    token_out: weth,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    resources: vec![ik.into()],
+                    conflict_resources: vec![ik.into()],
+                    depth_score: depth_for(50 + i),
+                });
+            }
+            for i in 0..8usize {
+                let ik = format!("1:0xmaker_3h_{i:02}");
+                recs.push(EdgeTopologyRecord {
+                    edge_id: format!("e_m3_{i}"),
+                    instance_key: ik.clone(),
+                    token_in: weth,
+                    token_out: usdt,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    resources: vec![ik.clone()],
+                    conflict_resources: vec![ik],
+                    depth_score: depth_for(80 + i),
+                });
+            }
+            recs
+        };
+
+        let mut cycles = Vec::new();
+        let mut slot = 0u32;
+        // 16 crowded 3-hop cycles on 2 pairs -> capped to 4; plus 3 diverse 3-hops -> 7 h3 seats
+        for i in 0..8usize {
+            let num = 100_178u32 - (i as u32) * 2;
+            cycles.push(UnifiedEnumCycle {
+                edge_slots: vec![slot, slot + 1, slot + 2],
+                edge_ids: vec![format!("e_m3_{i}"), "e_3h_23".into(), "e_3h_fb".into()],
+                hops: 3,
+                spread_num: BigUint::from(num),
+                spread_den: BigUint::from(100_000u32),
+                spread_bps: (num - 100_000) as f64 / 10.0,
+            });
+            slot += 3;
+            let num2 = 100_169u32 - (i as u32) * 2;
+            cycles.push(UnifiedEnumCycle {
+                edge_slots: vec![slot, slot + 1, slot + 2],
+                edge_ids: vec![format!("e_m3_{i}"), "e_3h_ef".into(), "e_3h_fb".into()],
+                hops: 3,
+                spread_num: BigUint::from(num2),
+                spread_den: BigUint::from(100_000u32),
+                spread_bps: (num2 - 100_000) as f64 / 10.0,
+            });
+            slot += 3;
+        }
+        for (m_e, mid_e, sp_num) in [
+            ("e_m_bz", "e_3h_3eb3", 100_048u32),
+            ("e_m_ez", "e_3h_3eb3", 100_042u32),
+            ("e_m_ez", "e_3h_128e", 100_041u32),
+        ] {
+            cycles.push(UnifiedEnumCycle {
+                edge_slots: vec![slot, slot + 1, slot + 2],
+                edge_ids: vec![m_e.into(), mid_e.into(), "e_3h_tri2_mid".into()],
+                hops: 3,
+                spread_num: BigUint::from(sp_num),
+                spread_den: BigUint::from(100_000u32),
+                spread_bps: (sp_num - 100_000) as f64 / 10.0,
+            });
+            slot += 3;
+        }
+        let h2_specs: Vec<(&str, &str, u32)> = vec![
+            ("e_m_bz", "e_p_tri2", 100_480),
+            ("e_m_bz", "e_p_b5af", 100_475),
+            ("e_m_bz", "e_p_cb81", 100_470),
+            ("e_m_ez", "e_p_tri2", 100_421),
+            ("e_m_ez", "e_p_b5af", 100_416),
+            ("e_m_ez", "e_p_cb81", 100_411),
+            ("e_m_go", "e_p_tri2", 100_359),
+            ("e_m_go", "e_p_b5af", 100_354),
+            ("e_m_go", "e_p_cb81", 100_349),
+            ("e_m_wb", "e_p_tri2", 100_314),
+            ("e_m_bb", "e_p_tri2", 100_312),
+            ("e_m_wb", "e_p_b5af", 100_309),
+            ("e_m_bb", "e_p_b5af", 100_307),
+            ("e_m_c6", "e_p_tri2", 100_304),
+            ("e_m_wb", "e_p_cb81", 100_303),
+            ("e_m_bb", "e_p_cb81", 100_302),
+            ("e_m_c6", "e_p_b5af", 100_299),
+            ("e_m_c6", "e_p_cb81", 100_294),
+            ("e_m_bz", "e_p_ba9a", 100_291),
+            ("e_m_go", "e_p_d756", 100_272),
+            ("e_m_go", "e_p_7516", 100_271),
+            ("e_m_bz", "e_p_9255", 100_266),
+            ("e_m_ez", "e_p_67d1", 100_254),
+            ("e_m_bz", "e_p_11b8", 100_246), // 6th Blockzen unwind!
+            ("e_m_go", "e_p_5506", 100_243),
+            ("e_m_bz", "e_p_414e", 100_241),
+            ("e_m_ez", "e_p_ba9a", 100_232),
+            ("e_m_fe", "e_p_67d1", 100_227),
+            ("e_m_fe", "e_p_b40e", 100_180),
+            ("e_m_fe", "e_p_c080", 100_179),
+            ("e_m_fe", "e_p_6fcb", 100_178),
+            ("e_m_97", "e_p_67d1", 100_177),
+        ];
+        for &(m_e, p_e, num) in &h2_specs {
+            cycles.push(UnifiedEnumCycle {
+                edge_slots: vec![slot, slot + 1],
+                edge_ids: vec![m_e.into(), p_e.into()],
+                hops: 2,
+                spread_num: BigUint::from(num),
+                spread_den: BigUint::from(1_000_000u32),
+                spread_bps: (num - 100_000) as f64 / 100.0,
+            });
+            slot += 2;
+        }
+        let target_bz_11b8 = vec!["e_m_bz".to_string(), "e_p_11b8".to_string()];
+
+        let idx_clean = EdgeTopologyIndex::from_records(build_records(false));
+        let idx_extreme = EdgeTopologyIndex::from_records(build_records(true));
+        let empty_marks = BTreeMap::new();
+        let mut huge_marks = BTreeMap::new();
+        huge_marks.insert(weth, TokenMarkRate::one());
+        huge_marks.insert(
+            usdt,
+            TokenMarkRate::from_u128(1_000_000_000, 1).expect("rate"),
+        );
+        let quotes: HashMap<String, (U256, U256)> = HashMap::from([(
+            "e_m_bz".into(),
+            (U256::from(1_000u64), U256::from(1_000u64)),
+        )]);
+
+        let req_clean = UnifiedSeatSelectionRequest {
+            cycles: &cycles,
+            index: &idx_clean,
+            active_quotes: &quotes,
+            base_quotes: &HashMap::new(),
+            token_marks: &empty_marks,
+            extra_marks: &empty_marks,
+            weth_address: weth,
+            disabled_edge_ids: &BTreeSet::new(),
+            rejected_pool_instance_keys: &HashSet::new(),
+            touched_instance_keys: &HashSet::new(),
+            incumbent_route_edge_ids: None,
+            max_cycles: DEFAULT_UNIFIED_MAX_SEATS,
+            distinct_scan_cap: DEFAULT_UNIFIED_SCAN_CAP,
+            multi_cycle_packing_enabled: true,
+            requested_fine_top_k: None,
+            use_two_sided_capacity: false,
+        };
+        let req_perturbed = UnifiedSeatSelectionRequest {
+            index: &idx_extreme,
+            token_marks: &huge_marks,
+            extra_marks: &huge_marks,
+            use_two_sided_capacity: true,
+            ..req_clean
+        };
+
+        let res_clean = UnifiedSeatSelector::select(&req_clean);
+        let res_perturbed = UnifiedSeatSelector::select(&req_perturbed);
+        assert_eq!(res_clean.finalized.selected_seats.len(), 28);
+        assert!(
+            res_clean.contains_selected_route(&target_bz_11b8),
+            "UnifiedSeatSelector::select MUST admit Blockzen + 0x11b8 (6th distinct unwind) into Top-28"
+        );
         assert_eq!(res_clean.ranked_candidates, res_perturbed.ranked_candidates);
         assert_eq!(res_clean.finalized, res_perturbed.finalized);
         assert_eq!(res_clean.recorded_facts, res_perturbed.recorded_facts);

@@ -31,9 +31,9 @@ use mev_botvm::{
     CachedCycleTemplate, ColdWaitOutcomeKind, CompileCycleTemplateInput, CycleTemplateKey,
 };
 use mev_contracts::{
-    build_whale_extrapolation_grid, normalize_exec_lane_priority, ComputePriorityTier,
-    HotInternalAccountOverrideWire, OpportunitySource, RuntimeClock, DEFAULT_EXEC_LANE_PRIORITY,
-    DEFAULT_STREAM_WEIGHT, EXEC_LANE_DEEP_TAIL, EXEC_LANE_FAST_PATH,
+    normalize_exec_lane_priority, ComputePriorityTier, HotInternalAccountOverrideWire,
+    OpportunitySource, RuntimeClock, DEFAULT_EXEC_LANE_PRIORITY, DEFAULT_STREAM_WEIGHT,
+    EXEC_LANE_DEEP_TAIL, EXEC_LANE_FAST_PATH,
 };
 use mev_graph_enum::econ_rules::{
     collect_cycle_conflict_resources, resolve_r3a_fine_top_k, EdgeTopologyIndex,
@@ -69,6 +69,13 @@ pub const COARSE_WETH_AMOUNTS_WEI: [u128; 6] = [
 
 /// Default parabolic fine-search probe count (matches Stage 0 `7C-v5`).
 pub const DEFAULT_FINE_PROBE_COUNT: usize = 4;
+
+/// Maximum bounded adaptive upper-wall doubling steps (`2x`, `4x`) explored past the coarse
+/// ceiling when profit is still strictly rising (`C14.4` `R3-P0-4`).
+pub const ADAPTIVE_UPPER_MAX_DOUBLING_STEPS: usize = 2;
+
+/// Safe upper ceiling for WETH adaptive upper-wall extension (`256 WETH` = `4 * 64 WETH`).
+pub const ADAPTIVE_UPPER_SAFE_MAX_WETH_WEI: u128 = 256_000_000_000_000_000_000;
 
 /// Fixed-point denominator (`1e12`) used by 3-point & zero-anchored parabolic vertex estimation.
 const R3A_PARABOLIC_SCALE: u64 = 1_000_000_000_000;
@@ -631,6 +638,11 @@ impl SignedU256 {
             }
         }
     }
+
+    #[inline]
+    fn is_strictly_positive(&self) -> bool {
+        !self.negative && !self.abs.is_zero()
+    }
 }
 
 impl Ord for SignedU256 {
@@ -858,6 +870,8 @@ pub fn select_parabolic_guided_probes_u256(
     };
 
     let wide_right = U512::from(cur_hi) >= U512::from(cur_best) * U512::from(4u64);
+    let hi_is_positive = positives.iter().any(|(a, _)| *a == cur_hi);
+    let best_is_highest_positive = positives.last().is_some_and(|(a, _)| *a == cur_best);
     let x_vertex = vertex_override
         .filter(|&v| v > cur_lo && v < cur_hi)
         .or_else(|| {
@@ -870,7 +884,22 @@ pub fn select_parabolic_guided_probes_u256(
         if let Some(v_lo) = mul_floor_div_u256(v, U256::from(88u64), U256::from(100u64)) {
             try_add(v_lo, &mut chosen);
         }
-        if let Some(v_hi) = mul_floor_div_u256(v, U256::from(112u64), U256::from(100u64)) {
+        // C14.4 (`26738058 seq=1119`): When `cur_hi` is a wide revert cliff (`!hi_is_positive`
+        // && `wide_right`) and parabolic `v` sits far above `1.45 * cur_best`, replace the
+        // riskiest upper-wing probe (`1.12 * v`, closest to the revert cliff) with a geometric
+        // near-right cliff probe (`1.45 * cur_best`) at ZERO extra REVM trials!
+        let near_right_cliff = if !hi_is_positive && wide_right && v > cur_best {
+            mul_floor_div_u256(cur_best, U256::from(145u64), U256::from(100u64)).filter(|&nr| {
+                nr > cur_best
+                    && nr < cur_hi
+                    && U512::from(v) * U512::from(100u64) > U512::from(nr) * U512::from(115u64)
+            })
+        } else {
+            None
+        };
+        if let Some(nr) = near_right_cliff {
+            try_add(nr, &mut chosen);
+        } else if let Some(v_hi) = mul_floor_div_u256(v, U256::from(112u64), U256::from(100u64)) {
             try_add(v_hi, &mut chosen);
         }
         if v < cur_best && cur_hi > cur_best {
@@ -889,7 +918,6 @@ pub fn select_parabolic_guided_probes_u256(
             );
         }
     } else if cur_lo < cur_best && cur_best < cur_hi && wide_right && fine_count >= 4 {
-        let hi_is_positive = positives.iter().any(|(a, _)| *a == cur_hi);
         if positives.len() == 1 && !hi_is_positive {
             let left_span = cur_best - cur_lo;
             let right_span = cur_hi - cur_best;
@@ -908,37 +936,80 @@ pub fn select_parabolic_guided_probes_u256(
             if let Some(s7) = mul_floor_div_u256(right_span, U256::from(7u64), U256::from(16u64)) {
                 try_add(cur_best.saturating_add(s7), &mut chosen);
             }
+        } else if !hi_is_positive && best_is_highest_positive && positives.len() >= 2 {
+            // Profit rose monotonically into a wide revert cliff (`cur_hi >= 4 * cur_best`):
+            // devote 1 probe left + 3 right probes including `1.45 * cur_best` (zero extra trials!).
+            let left_span = cur_best - cur_lo;
+            let right_span = cur_hi - cur_best;
+            try_add(
+                cur_lo.saturating_add(left_span / U256::from(2u64)),
+                &mut chosen,
+            );
+            if let Some(nr) = mul_floor_div_u256(cur_best, U256::from(145u64), U256::from(100u64)) {
+                try_add(nr, &mut chosen);
+            }
+            try_add(
+                cur_best.saturating_add(right_span / U256::from(6u64)),
+                &mut chosen,
+            );
+            try_add(
+                cur_best.saturating_add(right_span / U256::from(2u64)),
+                &mut chosen,
+            );
         }
     }
 
     if chosen.len() < fine_count {
         if cur_lo < cur_best && cur_best < cur_hi && fine_count >= 4 {
             let left_span = cur_best - cur_lo;
-            try_add(
-                cur_lo.saturating_add(left_span / U256::from(3u64)),
-                &mut chosen,
-            );
-            if let Some(l2) = mul_floor_div_u256(left_span, U256::from(2u64), U256::from(3u64)) {
-                try_add(cur_lo.saturating_add(l2), &mut chosen);
-            }
             let right_span = cur_hi - cur_best;
-            if wide_right {
+            if !hi_is_positive && best_is_highest_positive && !wide_right && positives.len() >= 2 {
+                // Tight revert cliff right above a monotonically rising optimum (e.g. `2x` upper
+                // extension reverted): probe `left/2` + `(right/3, right/2, 2*right/3)`.
                 try_add(
-                    cur_best.saturating_add(right_span / U256::from(6u64)),
+                    cur_lo.saturating_add(left_span / U256::from(2u64)),
+                    &mut chosen,
+                );
+                try_add(
+                    cur_best.saturating_add(right_span / U256::from(3u64)),
                     &mut chosen,
                 );
                 try_add(
                     cur_best.saturating_add(right_span / U256::from(2u64)),
                     &mut chosen,
                 );
-            } else {
-                try_add(
-                    cur_best.saturating_add(right_span / U256::from(3u64)),
-                    &mut chosen,
-                );
                 if let Some(r2) = mul_floor_div_u256(right_span, U256::from(2u64), U256::from(3u64))
                 {
                     try_add(cur_best.saturating_add(r2), &mut chosen);
+                }
+            } else {
+                try_add(
+                    cur_lo.saturating_add(left_span / U256::from(3u64)),
+                    &mut chosen,
+                );
+                if let Some(l2) = mul_floor_div_u256(left_span, U256::from(2u64), U256::from(3u64))
+                {
+                    try_add(cur_lo.saturating_add(l2), &mut chosen);
+                }
+                if wide_right {
+                    try_add(
+                        cur_best.saturating_add(right_span / U256::from(6u64)),
+                        &mut chosen,
+                    );
+                    try_add(
+                        cur_best.saturating_add(right_span / U256::from(2u64)),
+                        &mut chosen,
+                    );
+                } else {
+                    try_add(
+                        cur_best.saturating_add(right_span / U256::from(3u64)),
+                        &mut chosen,
+                    );
+                    if let Some(r2) =
+                        mul_floor_div_u256(right_span, U256::from(2u64), U256::from(3u64))
+                    {
+                        try_add(cur_best.saturating_add(r2), &mut chosen);
+                    }
                 }
             }
         }
@@ -1387,6 +1458,164 @@ fn value_profit_in_weth(
     let raw_bi = u256_to_bigint(raw_profit);
     let valued = (raw_bi * BigInt::from(n.clone())) / BigInt::from(d.clone());
     bigint_to_u256_checked(&valued).unwrap_or(U256::ZERO)
+}
+
+/// Computes signed net profit in WETH (or raw profit units when no WETH conversion ratio is
+/// supplied) for adaptive upper-wall monotonic-rise gating (`C14.4` `R3-P0-4`).
+fn trial_net_profit_signed(
+    tr: &SizingTrialRecord,
+    profit_token: Address,
+    weth_address: Address,
+    profit_to_weth_num: Option<&BigUint>,
+    profit_to_weth_den: Option<&BigUint>,
+    base_fee_per_gas: u64,
+) -> SignedU256 {
+    if !is_positive_trial(tr) {
+        return SignedU256 {
+            negative: true,
+            abs: U256::from(tr.gas_used).saturating_mul(U256::from(base_fee_per_gas)),
+        };
+    }
+    let can_value_weth = profit_token == weth_address
+        || (profit_to_weth_num.is_some()
+            && profit_to_weth_den.is_some_and(|d| d != &BigUint::from(0u8)));
+    if can_value_weth {
+        let gross_weth = value_profit_in_weth(
+            profit_token,
+            weth_address,
+            tr.gross_profit_abs,
+            profit_to_weth_num,
+            profit_to_weth_den,
+        );
+        let gas_cost = U256::from(tr.gas_used).saturating_mul(U256::from(base_fee_per_gas));
+        SignedU256::diff(gross_weth, gas_cost)
+    } else {
+        SignedU256 {
+            negative: false,
+            abs: tr.gross_profit_abs,
+        }
+    }
+}
+
+/// Pure planner for bounded adaptive upper-wall sizing extension (`C14.4` `R3-P0-4`).
+///
+/// Triggers ONLY when the highest evaluated probe point `a_max` is strictly best AND strictly
+/// rising over the previous evaluated point `a_prev` (`net(a_max) > net(a_prev)` with
+/// `net(a_max) > 0` and `gross(a_max) > gross(a_prev) > 0`), guaranteeing **ZERO extra REVM
+/// trials** on frames where profit peaks below `a_max`. Returns `(Some(upper_cap), steps)` with
+/// up to [`ADAPTIVE_UPPER_MAX_DOUBLING_STEPS`] (`2`) doubling steps (`2x`, `4x`), capped at
+/// `effective_cap` and `256 WETH` (or `4x` non-WETH equivalent ceiling).
+#[allow(clippy::too_many_arguments)]
+pub fn plan_adaptive_upper_extension_steps(
+    trials: &[SizingTrialRecord],
+    flash_token: Address,
+    profit_token: Address,
+    weth_address: Address,
+    profit_to_weth_num: Option<&BigUint>,
+    profit_to_weth_den: Option<&BigUint>,
+    base_fee_per_gas: u64,
+    effective_cap: Option<U256>,
+) -> (Option<U256>, Vec<U256>) {
+    let mut by_amt: BTreeMap<U256, &SizingTrialRecord> = BTreeMap::new();
+    for tr in trials {
+        if tr.not_run || tr.timed_out || tr.amount_in_raw.is_zero() {
+            continue;
+        }
+        by_amt
+            .entry(tr.amount_in_raw)
+            .and_modify(|prev| {
+                if is_positive_trial(tr)
+                    && (!is_positive_trial(prev) || tr.gross_profit_abs > prev.gross_profit_abs)
+                {
+                    *prev = tr;
+                }
+            })
+            .or_insert(tr);
+    }
+    if by_amt.len() < 2 {
+        return (None, Vec::new());
+    }
+
+    let mut best_amt = U256::ZERO;
+    let mut best_gross = U256::ZERO;
+    for (&amt, &tr) in &by_amt {
+        if is_positive_trial(tr) && tr.gross_profit_abs > best_gross {
+            best_gross = tr.gross_profit_abs;
+            best_amt = amt;
+        }
+    }
+    if best_gross.is_zero() {
+        return (None, Vec::new());
+    }
+
+    let mut rev = by_amt.iter().rev();
+    let Some((&a_max, &tr_max)) = rev.next() else {
+        return (None, Vec::new());
+    };
+    let Some((&_a_prev, &tr_prev)) = rev.next() else {
+        return (None, Vec::new());
+    };
+
+    // Must peak at the upper wall `a_max` and strictly rise from positive `a_prev` to net-positive `a_max`.
+    if best_amt != a_max
+        || !is_positive_trial(tr_max)
+        || !is_positive_trial(tr_prev)
+        || tr_max.gross_profit_abs <= tr_prev.gross_profit_abs
+    {
+        return (None, Vec::new());
+    }
+    let net_max = trial_net_profit_signed(
+        tr_max,
+        profit_token,
+        weth_address,
+        profit_to_weth_num,
+        profit_to_weth_den,
+        base_fee_per_gas,
+    );
+    let net_prev = trial_net_profit_signed(
+        tr_prev,
+        profit_token,
+        weth_address,
+        profit_to_weth_num,
+        profit_to_weth_den,
+        base_fee_per_gas,
+    );
+    if !net_max.is_strictly_positive() || net_max <= net_prev {
+        return (None, Vec::new());
+    }
+
+    let quad_max = a_max.saturating_mul(U256::from(4u64));
+    let safe_max = if flash_token == weth_address {
+        quad_max.min(U256::from(ADAPTIVE_UPPER_SAFE_MAX_WETH_WEI))
+    } else {
+        quad_max
+    };
+    let upper_cap = match effective_cap.filter(|m| !m.is_zero()) {
+        Some(cap) => cap.min(safe_max),
+        None => safe_max,
+    };
+    if upper_cap <= a_max {
+        return (None, Vec::new());
+    }
+
+    let mut steps = Vec::with_capacity(ADAPTIVE_UPPER_MAX_DOUBLING_STEPS);
+    let mut cur = a_max;
+    for _ in 0..ADAPTIVE_UPPER_MAX_DOUBLING_STEPS {
+        let next = cur.saturating_mul(U256::from(2u64)).min(upper_cap);
+        if next <= cur {
+            break;
+        }
+        steps.push(next);
+        cur = next;
+        if cur >= upper_cap {
+            break;
+        }
+    }
+    if steps.is_empty() {
+        (None, Vec::new())
+    } else {
+        (Some(upper_cap), steps)
+    }
 }
 
 fn compute_conservative_gas_floor_wei(
@@ -2708,8 +2937,11 @@ impl SizingEngine {
             });
         }
 
-        // Stage 3: `> 64 WETH` Whale Extrapolation (`mev_contracts::build_whale_extrapolation_grid`)
-        // + Parabolic Whale Refinement (R-21 cancel-checked per cycle!).
+        // Stage 3: Bounded Adaptive Upper Sizing Extension (`C14.4` `R3-P0-4`: up to 2 sequential
+        // doubling steps `2x`, `4x` past `64 WETH` / equivalent non-WETH coarse ceiling when
+        // monotonically rising at the upper wall, stopping immediately on revert or profit drop,
+        // with ZERO extra trials when profit peaks below the upper wall!) + Parabolic Refinement
+        // (R-21 cancel-checked before every step!).
         let mut whale_triggered = vec![false; prepared.len()];
         let mut whale_eff_caps: Vec<Option<U256>> = vec![None; prepared.len()];
         let mut whale_probes_by_cycle: Vec<Vec<U256>> = vec![Vec::new(); prepared.len()];
@@ -2752,15 +2984,11 @@ impl SizingEngine {
                         continue;
                     }
                 }
-                let all_so_far: Vec<&SizingTrialRecord> = coarse_trials[idx]
+                let all_so_far: Vec<SizingTrialRecord> = coarse_trials[idx]
                     .iter()
                     .chain(fine_trials[idx].iter())
+                    .cloned()
                     .collect();
-                let best_trial = all_so_far
-                    .iter()
-                    .copied()
-                    .filter(|t| is_positive_trial(t))
-                    .max_by_key(|t| t.gross_profit_abs);
                 let store_whale_cache = |cache_opt: &mut Option<&mut R3aPerHopSeatCache>,
                                          key: &R3aCompletedSeatKey,
                                          used_fine_flag: bool,
@@ -2775,61 +3003,31 @@ impl SizingEngine {
                         }
                     }
                 };
-                let Some(best_tr) = best_trial else {
-                    store_whale_cache(
-                        &mut seat_cache,
-                        &seat_cache_keys[idx],
-                        used_fine,
-                        CachedWhaleResult {
-                            whale_triggered: false,
-                            whale_eff_cap: None,
-                            whale_probes: Vec::new(),
-                            whale_trials: Vec::new(),
-                        },
-                    );
-                    continue;
-                };
-                let token_hex = format!("{:#x}", p.profit_token);
                 let effective_cap = if !tpl.p16.is_empty() {
                     p.max_amount_in.map(|m| m.min(U256::from(u128::MAX)))
                 } else {
                     p.max_amount_in
                 };
-                let Some(whale_grid) = build_whale_extrapolation_grid(
-                    &token_hex,
-                    &p.coarse_amounts,
+                let (eff_cap_opt, planned_steps) = plan_adaptive_upper_extension_steps(
+                    &all_so_far,
+                    p.flash_token,
+                    p.profit_token,
+                    self.config.weth_address,
+                    p.profit_to_weth_num.as_ref(),
+                    p.profit_to_weth_den.as_ref(),
+                    req.target_env.base_fee_per_gas,
                     effective_cap,
-                    best_tr.status,
-                    best_tr.pre_balance,
-                    best_tr.post_balance,
-                    best_tr.amount_in_raw,
-                ) else {
-                    store_whale_cache(
-                        &mut seat_cache,
-                        &seat_cache_keys[idx],
-                        used_fine,
-                        CachedWhaleResult {
-                            whale_triggered: false,
-                            whale_eff_cap: None,
-                            whale_probes: Vec::new(),
-                            whale_trials: Vec::new(),
-                        },
-                    );
-                    continue;
-                };
-
+                );
                 let seen: HashSet<U256> = all_so_far
                     .iter()
                     .filter(|t| !t.not_run)
                     .map(|t| t.amount_in_raw)
                     .collect();
-                let unseen_whale: Vec<U256> = whale_grid
-                    .whale_grid
-                    .iter()
-                    .copied()
+                let adaptive_steps: Vec<U256> = planned_steps
+                    .into_iter()
                     .filter(|a| !seen.contains(a))
                     .collect();
-                if unseen_whale.is_empty() {
+                let Some(upper_cap) = eff_cap_opt.filter(|_| !adaptive_steps.is_empty()) else {
                     store_whale_cache(
                         &mut seat_cache,
                         &seat_cache_keys[idx],
@@ -2842,85 +3040,145 @@ impl SizingEngine {
                         },
                     );
                     continue;
-                }
+                };
+
+                // Anchor previous best (at `a_max`) to stop immediately if a doubling probe
+                // reverts or fails to strictly improve net & gross profit!
+                let Some(anchor_tr) = all_so_far
+                    .iter()
+                    .filter(|t| is_positive_trial(t))
+                    .max_by_key(|t| t.gross_profit_abs)
+                else {
+                    continue;
+                };
+                let mut prev_best_gross = anchor_tr.gross_profit_abs;
+                let mut prev_best_net = trial_net_profit_signed(
+                    anchor_tr,
+                    p.profit_token,
+                    self.config.weth_address,
+                    p.profit_to_weth_num.as_ref(),
+                    p.profit_to_weth_den.as_ref(),
+                    req.target_env.base_fee_per_gas,
+                );
 
                 whale_triggered[idx] = true;
-                whale_eff_caps[idx] = Some(whale_grid.eff_cap);
-                whale_probes_by_cycle[idx] = unseen_whale.clone();
+                whale_eff_caps[idx] = Some(upper_cap);
+                let mut cycle_counted = false;
 
-                let wire_req = WireMdbxR3aReq {
-                    chain_id: req.chain_id,
-                    parent_hash: req.parent_hash,
-                    target_env: req.target_env.clone(),
-                    blob_base_fee: req.blob_base_fee,
-                    required_code_bundle_ids: req.required_code_bundle_ids.clone(),
-                    state_overrides: req.base_r3a_overrides.clone(),
-                    cycles: vec![WireMdbxR3aCycleInput {
-                        id: Some(format!("whale-{}", p.cycle_index)),
-                        profit_token: p.profit_token,
-                        executor: req.executor_address,
-                        owner: req.owner_address,
-                        pre_balance_slot: p.pre_balance_slot,
-                        gas_limit: p.gas_limit,
-                        gas_price: Some(req.target_env.base_fee_per_gas),
-                        value: U256::ZERO,
-                        max_amount_in: Some(whale_grid.eff_cap),
-                        state_overrides: p.per_cycle_overrides.clone(),
-                        conflict_resources: p.conflict_resources.clone(),
-                        run_full_coarse_grid: None,
-                        body: WireMdbxR3aCycleBody::InlineTemplate {
-                            patch_offsets16: tpl.p16.clone(),
-                            patch_offsets32: tpl.p32.clone(),
-                            min_return_offsets32: tpl.min32.clone(),
-                            template_calldata: tpl.template_bytes.clone(),
-                            amounts: unseen_whale,
-                        },
-                    }],
-                    max_threads: self.config.max_threads,
-                    deadline_ms_from_now: req.remaining_budget_ms(clock),
-                    two_stage: None,
-                };
-                let Some(resp) = self.dispatch_r3a_wire_req(
-                    "whale",
-                    &wire_req,
-                    active_session,
-                    exec_ctx,
-                    req.cancel_flag.as_ref(),
-                    &mut cancel_obs,
-                )?
-                else {
-                    return Ok(make_cancelled(
-                        coarse_chunks_run,
-                        fine_chunks_run,
-                        whale_cycles_run,
-                        template_cache_hits,
-                        template_cache_misses,
-                        cancel_obs,
-                    ));
-                };
-                whale_cycles_run += 1;
-                if resp.stale_tip {
-                    stale_tip = true;
+                for step_amt in adaptive_steps {
+                    if req.is_cancelled_or_expired(clock) {
+                        return Ok(make_cancelled(
+                            coarse_chunks_run,
+                            fine_chunks_run,
+                            whale_cycles_run,
+                            template_cache_hits,
+                            template_cache_misses,
+                            cancel_obs,
+                        ));
+                    }
+                    let wire_req = WireMdbxR3aReq {
+                        chain_id: req.chain_id,
+                        parent_hash: req.parent_hash,
+                        target_env: req.target_env.clone(),
+                        blob_base_fee: req.blob_base_fee,
+                        required_code_bundle_ids: req.required_code_bundle_ids.clone(),
+                        state_overrides: req.base_r3a_overrides.clone(),
+                        cycles: vec![WireMdbxR3aCycleInput {
+                            id: Some(format!("whale-{}", p.cycle_index)),
+                            profit_token: p.profit_token,
+                            executor: req.executor_address,
+                            owner: req.owner_address,
+                            pre_balance_slot: p.pre_balance_slot,
+                            gas_limit: p.gas_limit,
+                            gas_price: Some(req.target_env.base_fee_per_gas),
+                            value: U256::ZERO,
+                            max_amount_in: Some(upper_cap),
+                            state_overrides: p.per_cycle_overrides.clone(),
+                            conflict_resources: p.conflict_resources.clone(),
+                            run_full_coarse_grid: None,
+                            body: WireMdbxR3aCycleBody::InlineTemplate {
+                                patch_offsets16: tpl.p16.clone(),
+                                patch_offsets32: tpl.p32.clone(),
+                                min_return_offsets32: tpl.min32.clone(),
+                                template_calldata: tpl.template_bytes.clone(),
+                                amounts: vec![step_amt],
+                            },
+                        }],
+                        max_threads: self.config.max_threads,
+                        deadline_ms_from_now: req.remaining_budget_ms(clock),
+                        two_stage: None,
+                    };
+                    let Some(resp) = self.dispatch_r3a_wire_req(
+                        "whale",
+                        &wire_req,
+                        active_session,
+                        exec_ctx,
+                        req.cancel_flag.as_ref(),
+                        &mut cancel_obs,
+                    )?
+                    else {
+                        return Ok(make_cancelled(
+                            coarse_chunks_run,
+                            fine_chunks_run,
+                            whale_cycles_run,
+                            template_cache_hits,
+                            template_cache_misses,
+                            cancel_obs,
+                        ));
+                    };
+                    if !cycle_counted {
+                        whale_cycles_run += 1;
+                        cycle_counted = true;
+                    }
+                    if resp.stale_tip {
+                        stale_tip = true;
+                        break;
+                    }
+                    if let Some(cache) = seat_cache.as_deref_mut() {
+                        cache.whale_revm_dispatches =
+                            cache.whale_revm_dispatches.saturating_add(1);
+                    }
+                    whale_probes_by_cycle[idx].push(step_amt);
+                    let mut step_improved = false;
+                    if let Some(cyc_out) = resp.cycles.first() {
+                        for tr_wire in &cyc_out.trials {
+                            let rec = convert_trial_outcome(tr_wire, SizingTrialPhase::Whale);
+                            if is_positive_trial(&rec) {
+                                let step_net = trial_net_profit_signed(
+                                    &rec,
+                                    p.profit_token,
+                                    self.config.weth_address,
+                                    p.profit_to_weth_num.as_ref(),
+                                    p.profit_to_weth_den.as_ref(),
+                                    req.target_env.base_fee_per_gas,
+                                );
+                                if step_net > prev_best_net
+                                    && rec.gross_profit_abs > prev_best_gross
+                                {
+                                    prev_best_net = step_net;
+                                    prev_best_gross = rec.gross_profit_abs;
+                                    step_improved = true;
+                                }
+                            }
+                            whale_trials[idx].push(rec);
+                        }
+                    }
+                    // Stop immediately if this doubling probe reverted, timed out, or profit dropped!
+                    if !step_improved {
+                        break;
+                    }
+                }
+                if stale_tip {
                     break;
                 }
-                if let Some(cache) = seat_cache.as_deref_mut() {
-                    cache.whale_revm_dispatches = cache.whale_revm_dispatches.saturating_add(1);
-                }
-                if let Some(cyc_out) = resp.cycles.first() {
-                    whale_trials[idx].extend(
-                        cyc_out
-                            .trials
-                            .iter()
-                            .map(|t| convert_trial_outcome(t, SizingTrialPhase::Whale)),
-                    );
-                }
 
-                // Whale parabolic fine refinement if an interior whale peak exists and not cancelled!
+                // Parabolic whale fine refinement over the extended bracket (R-21 cancel-checked!).
                 if self.config.fine_probe_count > 0 && !req.is_cancelled_or_expired(clock) {
                     let mut combined: Vec<SizingTrialRecord> = coarse_trials[idx]
                         .iter()
                         .chain(fine_trials[idx].iter())
                         .chain(whale_trials[idx].iter())
+                        .filter(|t| !t.not_run)
                         .cloned()
                         .collect();
                     combined.sort_by_key(|t| t.amount_in_raw);
@@ -2952,7 +3210,7 @@ impl SizingEngine {
                                     gas_limit: p.gas_limit,
                                     gas_price: Some(req.target_env.base_fee_per_gas),
                                     value: U256::ZERO,
-                                    max_amount_in: Some(whale_grid.eff_cap),
+                                    max_amount_in: Some(upper_cap),
                                     state_overrides: p.per_cycle_overrides.clone(),
                                     conflict_resources: p.conflict_resources.clone(),
                                     run_full_coarse_grid: None,
@@ -4320,5 +4578,492 @@ mod tests {
         assert_eq!(out.cycles[2].gross_profit_weth, U256::ZERO);
         assert!(out.cycles[2].trials[..3].iter().all(|t| !t.not_run));
         assert!(out.cycles[2].trials[3..].iter().all(|t| t.not_run));
+    }
+
+    #[test]
+    fn c14_4_r3a_adaptive_upper_extension_exceeds_64_weth_when_monotonic_26738713() {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+        use alloy_primitives::{address, keccak256, KECCAK256_EMPTY};
+        use mev_contracts::VirtualClock;
+        use mev_revm::state_db::{
+            decode_compact_bytecode, encode_compact_bytecode, RethAccount, StateDb, StateDbConfig,
+        };
+
+        let owner = address!("4141414141414141414141414141414141414141");
+        let executor = address!("5252525252525252525252525252525252525252");
+        let weth = WETH_ADDRESS;
+        let usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let parent_hash = B256::repeat_byte(0xc4);
+
+        let mut slot_key_bytes = [0u8; 64];
+        slot_key_bytes[12..32].copy_from_slice(executor.as_slice());
+        slot_key_bytes[63] = 3;
+        let bal_slot = U256::from_be_bytes(keccak256(slot_key_bytes).0);
+
+        // Mock WETH: adds CALLDATALOAD(0) to `bal_slot`.
+        let mut mock_weth_code = Vec::new();
+        mock_weth_code.push(0x7f);
+        mock_weth_code.extend_from_slice(&bal_slot.to_be_bytes::<32>());
+        mock_weth_code.extend_from_slice(&[0x54, 0x60, 0x00, 0x35, 0x01]);
+        mock_weth_code.push(0x7f);
+        mock_weth_code.extend_from_slice(&bal_slot.to_be_bytes::<32>());
+        mock_weth_code.extend_from_slice(&[0x55, 0x00]);
+
+        // Parameterized quadratic mock executor:
+        //   calldata[0..32]   = lin_num   (linear coeff numerator)
+        //   calldata[32..64]  = x         (patched `amount_in_raw`)
+        //   calldata[64..96]  = quad_den  (quadratic denominator on `(x / scale)^2`)
+        //   calldata[96..128] = scale     (divisor before squaring)
+        //   calldata[128..160]= hard_cap  (revert if x > hard_cap)
+        // Computes:
+        //   if x > hard_cap -> REVERT
+        //   lin = (x * lin_num) / 1_000_000
+        //   xs  = x / scale
+        //   quad = (xs * xs) / quad_den
+        //   if quad >= lin -> REVERT
+        //   profit = lin - quad -> CALL mock WETH
+        let mut exec_code = Vec::new();
+        // x = CALLDATALOAD(32)
+        exec_code.extend_from_slice(&[0x60, 0x20, 0x35]); // [x]
+        // Check x > hard_cap (CALLDATALOAD(128)) -> revert
+        exec_code.extend_from_slice(&[0x60, 0x80, 0x35, 0x81, 0x11]); // [x, x > hard_cap]
+        let j_rev_cap = exec_code.len() + 1;
+        exec_code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]); // PUSH2 rev_pc; JUMPI
+        // lin = (x * CALLDATALOAD(0)) / 1_000_000 -> [x, lin]
+        exec_code.extend_from_slice(&[0x80, 0x60, 0x00, 0x35, 0x02]); // [x, x*lin_num]
+        exec_code.extend_from_slice(&[0x62, 0x0f, 0x42, 0x40, 0x90, 0x04]); // PUSH3 1e6; SWAP1; DIV -> [x, lin]
+        // xs = x / CALLDATALOAD(96) -> [x, lin, xs]
+        exec_code.extend_from_slice(&[0x60, 0x60, 0x35, 0x82, 0x04]); // [x, lin, xs]
+        // quad = (xs * xs) / CALLDATALOAD(64) -> [x, lin, quad]
+        exec_code.extend_from_slice(&[0x80, 0x02, 0x60, 0x40, 0x35, 0x90, 0x04]);
+        // if !(quad < lin) -> revert
+        exec_code.extend_from_slice(&[0x81, 0x81, 0x10, 0x15]); // DUP2(lin), DUP2(quad), LT(quad<lin), ISZERO
+        let j_rev_neg = exec_code.len() + 1;
+        exec_code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]); // PUSH2 rev_pc; JUMPI
+        // profit = lin - quad
+        exec_code.extend_from_slice(&[0x90, 0x03]); // [x, profit]
+        exec_code.extend_from_slice(&[
+            0x60, 0x00, 0x52, // MSTORE(0, profit)
+            0x60, 0x00, 0x60, 0x00, 0x60, 0x20, 0x60, 0x00, 0x60, 0x00, 0x73,
+        ]);
+        exec_code.extend_from_slice(weth.as_slice());
+        exec_code.extend_from_slice(&[0x5a, 0xf1, 0x00]); // GAS; CALL; STOP
+        let rev_pc = exec_code.len();
+        exec_code.extend_from_slice(&[0x5b, 0x60, 0x00, 0x60, 0x00, 0xfd]); // JUMPDEST; REVERT
+        exec_code[j_rev_cap] = (rev_pc >> 8) as u8;
+        exec_code[j_rev_cap + 1] = (rev_pc & 0xff) as u8;
+        exec_code[j_rev_neg] = (rev_pc >> 8) as u8;
+        exec_code[j_rev_neg + 1] = (rev_pc & 0xff) as u8;
+
+        let weth_bc = decode_compact_bytecode(&encode_compact_bytecode(&mock_weth_code)).unwrap();
+        let weth_ch = weth_bc.hash_slow();
+        let exec_bc = decode_compact_bytecode(&encode_compact_bytecode(&exec_code)).unwrap();
+        let exec_ch = exec_bc.hash_slow();
+
+        let state_db = Arc::new(StateDb::new_memory_only(StateDbConfig::production_strict()));
+        state_db.seed_verified_block_state(
+            26_738_712,
+            parent_hash,
+            [
+                (
+                    owner,
+                    Some(
+                        RethAccount {
+                            nonce: 1,
+                            balance: U256::from(10_000_000_000_000_000_000u128),
+                            code_hash: KECCAK256_EMPTY,
+                        }
+                        .to_account_info(),
+                    ),
+                ),
+                (
+                    executor,
+                    Some(
+                        RethAccount {
+                            nonce: 1,
+                            balance: U256::ZERO,
+                            code_hash: exec_ch,
+                        }
+                        .to_account_info(),
+                    ),
+                ),
+                (
+                    weth,
+                    Some(
+                        RethAccount {
+                            nonce: 1,
+                            balance: U256::ZERO,
+                            code_hash: weth_ch,
+                        }
+                        .to_account_info(),
+                    ),
+                ),
+            ],
+            vec![((weth, bal_slot), U256::from(1_000_000_000_000_000_000u128))],
+            [(weth_ch, weth_bc), (exec_ch, exec_bc)],
+            &[],
+        );
+        let revm = Arc::new(
+            RevmCoreInner::new_inproc(Arc::clone(&state_db), 4).expect("strict revm core"),
+        );
+
+        let mk_quad_cycle = |cycle_index: u32,
+                             flash_token: Address,
+                             max_amount_in: U256,
+                             custom_coarse: Option<Vec<U256>>,
+                             lin_num: u128,
+                             quad_den: u128,
+                             scale: u128,
+                             hard_cap: u128|
+         -> SizingCycleInput {
+            let mut tpl_bytes = vec![0u8; 160];
+            tpl_bytes[0..32].copy_from_slice(&U256::from(lin_num).to_be_bytes::<32>());
+            tpl_bytes[64..96].copy_from_slice(&U256::from(quad_den).to_be_bytes::<32>());
+            tpl_bytes[96..128].copy_from_slice(&U256::from(scale).to_be_bytes::<32>());
+            tpl_bytes[128..160].copy_from_slice(&U256::from(hard_cap).to_be_bytes::<32>());
+            let tpl = CachedCycleTemplate {
+                key: CycleTemplateKey {
+                    funding_source: "flash".to_string(),
+                    funding_id: Some("morpho".to_string()),
+                    action_adapter_id: "botvm".to_string(),
+                    execution_adapter: "v5".to_string(),
+                    route_key: format!("rk-c14-4-{cycle_index}"),
+                    leg_versions: Vec::new(),
+                    block_identity: format!("{parent_hash:#x}"),
+                    max_amount_in_dec: max_amount_in.to_string(),
+                    compiler_authority_epoch: 1,
+                },
+                rotated_edge_ids: vec![format!("e-c14-4-{cycle_index}-0"), format!("e-c14-4-{cycle_index}-1")],
+                flash_token,
+                profit_token: weth,
+                profit_to_weth_num: None,
+                profit_to_weth_den: None,
+                tail_conversion_edge_id: (flash_token != weth).then(|| "e-tail-weth".to_string()),
+                max_flash_amount: max_amount_in,
+                max_flash_amount_weth: Some(U256::from(1_000_000_000_000_000_000_000u128)),
+                max_amount_in,
+                pre_balance_slot: Some(bal_slot),
+                template_bytes: tpl_bytes,
+                amount_offsets_16: Vec::new(),
+                amount_offsets_32: vec![32],
+                min_return_offsets_32: Vec::new(),
+                leg_version_pairs: Vec::new(),
+            };
+            SizingCycleInput {
+                cycle_index,
+                source: SizingCycleSource::CachedTemplate(Box::new(tpl)),
+                conflict_resources: vec![format!("pool-c14-4:{cycle_index}")],
+                prop_amm_legs: Vec::new(),
+                dependencies: WaveDependencyVersions::default(),
+                pre_balance_slot: Some(bal_slot),
+                gas_limit: Some(500_000),
+                standalone_tx_gas_measured: true,
+                custom_coarse_amounts: custom_coarse,
+                per_cycle_overrides: Vec::new(),
+            }
+        };
+
+        // Seat 0: Normal frame peaking at ~2 WETH (< 64 WETH) -> MUST run ZERO adaptive trials!
+        //   profit(x) = x/100 - (x/1e9)^2 / 400 => peak at x = 2 WETH (0.01 WETH), 11W/64W revert!
+        let seat_normal = mk_quad_cycle(
+            0,
+            weth,
+            U256::from(1_000_000_000_000_000_000_000u128),
+            None,
+            10_000,
+            400,
+            1_000_000_000,
+            u128::MAX,
+        );
+
+        // Seat 1: Exact `26738713 tx[230]` non-WETH USDC flashloan + WETH profit tail!
+        //   Coarse = [15.35, 92.08, 537.15, 3069.44, 16881.94, 98222.18] USDC (0.01..64 WETH)
+        //   profit(u_usdc) = u * 6.83e9 - u^2 * 21_907 (in wei, u = x_raw / 1e6):
+        //     lin = x_raw * 6_830_000_000 / 1_000_000 = x_raw * 6_830
+        //     xs  = x_raw / 1_000  => xs^2 = x_raw^2 / 1e6 => quad = xs^2 * 21_907 / 1e6 = xs^2 / 45
+        //     Exact peak: x_raw ≈ 153_675_000_000 (~$153.7k / ~100W) -> ~525 uETH vs 456 uETH @ 64W!
+        let usdc_coarse_713: Vec<U256> = vec![
+            U256::from(15_347_215u128),
+            U256::from(92_083_290u128),
+            U256::from(537_152_525u128),
+            U256::from(3_069_443_000u128),
+            U256::from(16_881_936_500u128),
+            U256::from(98_222_176_000u128),
+        ];
+        let seat_26738713 = mk_quad_cycle(
+            1,
+            usdc,
+            U256::from(10_000_000_000_000u128), // $10M Morpho USDC flash cap
+            Some(usdc_coarse_713),
+            6_830_000_000,
+            45,
+            1_000,
+            u128::MAX,
+        );
+
+        // Seat 2: Monotonically rising WETH curve peaking at 256 WETH -> extends 128W & 256W!
+        //   profit(x) = x/100 - (x/1e9)^2 / 51200 => peak at 256 WETH = 1.28 WETH!
+        let seat_weth_256 = mk_quad_cycle(
+            2,
+            weth,
+            U256::from(2_048_000_000_000_000_000_000u128),
+            None,
+            10_000,
+            51_200,
+            1_000_000_000,
+            u128::MAX,
+        );
+
+        // Seat 3: Monotonically rising WETH curve with hard revert cliff at 90 WETH ->
+        //   128W (2x) REVERTS -> MUST stop immediately WITHOUT ever probing 256W (4x)!
+        let seat_weth_cliff_90 = mk_quad_cycle(
+            3,
+            weth,
+            U256::from(2_048_000_000_000_000_000_000u128),
+            None,
+            10_000,
+            51_200,
+            1_000_000_000,
+            90_000_000_000_000_000_000u128,
+        );
+
+        // Seat 4: Exact `26738058 seq=1119` USDC curve with 4,579 USDC inventory cliff above
+        //   3,049 USDC (`coarse = [15.25, 91.48, 533.62, 3049.23, 16770.77 (REV), 97575.39]`)!
+        //   profit(x_raw) = x_raw * 10_660_000 - (x_raw / 1000)^2 / 1456 (peaks right at cliff ~4,579 USDC = ~34 mE!)
+        let usdc_coarse_058: Vec<U256> = vec![
+            U256::from(15_246_155u128),
+            U256::from(91_476_927u128),
+            U256::from(533_615_409u128),
+            U256::from(3_049_230_911u128),
+            U256::from(16_770_770_010u128),
+            U256::from(97_575_389_152u128),
+        ];
+        let seat_26738058_cliff = mk_quad_cycle(
+            4,
+            usdc,
+            U256::from(10_000_000_000_000u128),
+            Some(usdc_coarse_058),
+            10_660_000_000_000,
+            1_456,
+            1_000,
+            4_579_000_000u128,
+        );
+
+        // Seat 5: `26738058 seq=1119` Variant B (coarse upper wall ends at `3,049.23 USDC` with
+        //   higher flash cap): adaptive Step 1 probes `2x = 6,098.46 USDC` (REVERTS at 4,579 cliff)
+        //   -> stops immediately without probing `4x`, then `WhaleFine` refines `(3049, 6098)` to
+        //   `~4,500 USDC` (`> 33 mE`)!
+        let usdc_coarse_058_wall: Vec<U256> = vec![
+            U256::from(15_246_155u128),
+            U256::from(91_476_927u128),
+            U256::from(533_615_409u128),
+            U256::from(3_049_230_911u128),
+        ];
+        let seat_26738058_wall = mk_quad_cycle(
+            5,
+            usdc,
+            U256::from(10_000_000_000_000u128),
+            Some(usdc_coarse_058_wall),
+            10_660_000_000_000,
+            1_456,
+            1_000,
+            4_579_000_000u128,
+        );
+
+        let mk_req = |cycle: SizingCycleInput| SizingRequest {
+            source: OpportunitySource::StateStream,
+            chain_id: 1,
+            parent_hash,
+            compiler_authority_epoch: 1,
+            target_env: WireTargetEnv {
+                number: 26_738_713,
+                timestamp: 1_798_580_460,
+                gas_limit: 30_000_000,
+                base_fee_per_gas: 89_352_174, // real block 26738713 basefee (~0.0894 gwei)
+                fee_recipient: Address::ZERO,
+                prevrandao: None,
+                excess_blob_gas: 0,
+            },
+            blob_base_fee: None,
+            executor_address: executor,
+            owner_address: owner,
+            base_r3a_overrides: Vec::new(),
+            forbidden_r2_harness_addresses: Vec::new(),
+            required_code_bundle_ids: Vec::new(),
+            cycles: vec![cycle],
+            deadline_ms: u64::MAX,
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+        };
+
+        let req_norm = mk_req(seat_normal);
+        let req_713 = mk_req(seat_26738713);
+        let req_256 = mk_req(seat_weth_256);
+        let req_cliff90 = mk_req(seat_weth_cliff_90);
+        let req_058_cliff = mk_req(seat_26738058_cliff);
+        let req_058_wall = mk_req(seat_26738058_wall);
+
+        let (out_norm, out_713, out_256, out_cliff90, out_058_cliff, out_058_wall) =
+            std::thread::Builder::new()
+                .name("mev-coord-c14-4-r3a".to_string())
+                .spawn(move || {
+                    let clock = VirtualClock::new(1_798_580_460_000);
+                    let engine = SizingEngine::new(
+                        SizingEngineConfig {
+                            enable_whale_extrapolation: true,
+                            ..SizingEngineConfig::default()
+                        },
+                        revm,
+                        None,
+                        crate::settlement::SettlementAndPacker::new(
+                            crate::settlement::SettlementConfig::default(),
+                        ),
+                    );
+                    (
+                        engine.size_cycles(&req_norm, None, &clock).expect("norm"),
+                        engine.size_cycles(&req_713, None, &clock).expect("713"),
+                        engine.size_cycles(&req_256, None, &clock).expect("256"),
+                        engine.size_cycles(&req_cliff90, None, &clock).expect("cliff90"),
+                        engine.size_cycles(&req_058_cliff, None, &clock).expect("058_cliff"),
+                        engine.size_cycles(&req_058_wall, None, &clock).expect("058_wall"),
+                    )
+                })
+                .expect("spawn mev-coord-c14-4-r3a")
+                .join()
+                .expect("join mev-coord-c14-4-r3a");
+
+        // 1. Normal frame (peak < 64 WETH): ZERO extra adaptive/whale REVM trials!
+        assert_eq!(out_norm.whale_cycles_run, 0);
+        let r_norm = &out_norm.cycles[0];
+        assert!(!r_norm.whale_triggered, "peak < 64 WETH MUST NOT trigger adaptive upper extension");
+        assert!(r_norm.whale_probes.is_empty());
+        assert!(
+            !r_norm
+                .trials
+                .iter()
+                .any(|t| matches!(t.phase, SizingTrialPhase::Whale | SizingTrialPhase::WhaleFine)),
+            "normal frame MUST execute ZERO whale/adaptive REVM trials"
+        );
+        assert_eq!(r_norm.optimal_amount_in_raw, U256::from(2_000_000_000_000_000_000u128));
+
+        // 2. `26738713 tx[230]` USDC flash + WETH tail: extends past 64W ($98.2k) to 128W ($196.4k),
+        //    stops at 256W ($392.9k) drop/revert, and refines onto ~$150k (~98W) (> 520 uETH vs 456 uETH @ 64W)!
+        assert_eq!(out_713.whale_cycles_run, 1);
+        let r_713 = &out_713.cycles[0];
+        assert!(
+            r_713.whale_triggered,
+            "26738713 USDC monotonically rising at 64W ($98.2k) MUST trigger adaptive upper extension"
+        );
+        let whale_amts_713: Vec<U256> = r_713
+            .trials
+            .iter()
+            .filter(|t| t.phase == SizingTrialPhase::Whale)
+            .map(|t| t.amount_in_raw)
+            .collect();
+        assert_eq!(
+            whale_amts_713,
+            vec![
+                U256::from(98_222_176_000u128 * 2),
+                U256::from(98_222_176_000u128 * 4),
+            ]
+        );
+        assert!(
+            r_713.optimal_amount_in_raw > U256::from(130_000_000_000u128)
+                && r_713.optimal_amount_in_raw < U256::from(180_000_000_000u128),
+            "26738713 optimal USDC size must land near ~$150k (~98W), got {}",
+            r_713.optimal_amount_in_raw
+        );
+        assert!(
+            r_713.gross_profit_weth > U256::from(520_000_000_000_000u128),
+            "26738713 extended gross profit must exceed 520 uETH (vs 456 uETH @ 64W cap), got {}",
+            r_713.gross_profit_weth
+        );
+
+        // 3. WETH monotonic to 256 WETH: probes 128W and 256W, hits exact 256 WETH = 1.28 WETH!
+        assert_eq!(out_256.whale_cycles_run, 1);
+        let r_256 = &out_256.cycles[0];
+        assert!(r_256.whale_triggered);
+        let whale_amts_256: Vec<U256> = r_256
+            .trials
+            .iter()
+            .filter(|t| t.phase == SizingTrialPhase::Whale)
+            .map(|t| t.amount_in_raw)
+            .collect();
+        assert_eq!(
+            whale_amts_256,
+            vec![
+                U256::from(128_000_000_000_000_000_000u128),
+                U256::from(256_000_000_000_000_000_000u128),
+            ]
+        );
+        assert_eq!(r_256.optimal_amount_in_raw, U256::from(256_000_000_000_000_000_000u128));
+        assert_eq!(r_256.gross_profit_weth, U256::from(1_280_000_000_000_000_000u128));
+
+        // 4. WETH cliff at 90 WETH: 128W reverts -> MUST stop immediately WITHOUT probing 256W!
+        assert_eq!(out_cliff90.whale_cycles_run, 1);
+        let r_cliff90 = &out_cliff90.cycles[0];
+        assert!(r_cliff90.whale_triggered);
+        let whale_amts_90: Vec<U256> = r_cliff90
+            .trials
+            .iter()
+            .filter(|t| t.phase == SizingTrialPhase::Whale)
+            .map(|t| t.amount_in_raw)
+            .collect();
+        assert_eq!(
+            whale_amts_90,
+            vec![U256::from(128_000_000_000_000_000_000u128)],
+            "MUST stop immediately after 128W reverts without probing 256W!"
+        );
+        assert!(
+            r_cliff90.optimal_amount_in_raw > U256::from(64_000_000_000_000_000_000u128)
+                && r_cliff90.optimal_amount_in_raw <= U256::from(90_000_000_000_000_000_000u128),
+            "WhaleFine must refine interior peak between 64W and 90W cliff, got {}",
+            r_cliff90.optimal_amount_in_raw
+        );
+
+        // 5. `26738058 seq=1119` (4,579 USDC inventory cliff above 3,049 USDC):
+        //    (a) Full grid (16,770 USDC reverts): ZERO extra Stage 3 trials, near-right cliff
+        //        fine probe captures ~4,421 USDC (> 32 mE vs 26.1 mE @ 3,049 USDC)!
+        assert_eq!(out_058_cliff.whale_cycles_run, 0);
+        let r_058 = &out_058_cliff.cycles[0];
+        assert!(!r_058.whale_triggered, "16,770 USDC already reverted so Stage 3 runs 0 extra trials");
+        assert!(
+            r_058.optimal_amount_in_raw > U256::from(4_000_000_000u128)
+                && r_058.optimal_amount_in_raw <= U256::from(4_579_000_000u128),
+            "26738058 must capture near-cliff size > 4,000 USDC (<= 4,579 USDC), got {}",
+            r_058.optimal_amount_in_raw
+        );
+        assert!(
+            r_058.gross_profit_weth > U256::from(32_000_000_000_000_000u128),
+            "26738058 gross profit must jump from 26.1 mE to > 32 mE, got {}",
+            r_058.gross_profit_weth
+        );
+
+        //    (b) Upper-wall grid ending at 3,049 USDC: adaptive Step 1 probes 2x = 6,098 USDC (REV),
+        //        stops immediately without 4x, and WhaleFine refines to ~4,500 USDC (> 33 mE)!
+        assert_eq!(out_058_wall.whale_cycles_run, 1);
+        let r_058_w = &out_058_wall.cycles[0];
+        assert!(r_058_w.whale_triggered);
+        let whale_amts_058: Vec<U256> = r_058_w
+            .trials
+            .iter()
+            .filter(|t| t.phase == SizingTrialPhase::Whale)
+            .map(|t| t.amount_in_raw)
+            .collect();
+        assert_eq!(
+            whale_amts_058,
+            vec![U256::from(3_049_230_911u128 * 2)],
+            "MUST stop immediately after 2x (6,098 USDC) reverts without probing 4x!"
+        );
+        assert!(
+            r_058_w.optimal_amount_in_raw > U256::from(4_300_000_000u128)
+                && r_058_w.optimal_amount_in_raw <= U256::from(4_579_000_000u128),
+            "26738058 upper-wall extension must refine near ~4,500 USDC, got {}",
+            r_058_w.optimal_amount_in_raw
+        );
+        assert!(
+            r_058_w.gross_profit_weth > U256::from(33_000_000_000_000_000u128),
+            "26738058 upper-wall gross profit must exceed 33 mE, got {}",
+            r_058_w.gross_profit_weth
+        );
     }
 }
