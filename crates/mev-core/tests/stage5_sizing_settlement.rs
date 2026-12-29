@@ -135,23 +135,33 @@ fn weth_balance_slot(account: Address) -> U256 {
 type RealBotVmAndWethState = (Vec<u8>, Vec<u8>, Vec<(U256, U256)>);
 type SyntheticAccountSpec = (Address, U256, Option<Vec<u8>>, Vec<(U256, U256)>);
 
+const FALLBACK_TAPE_SQLITE_FIXTURE: &str =
+    "/opt/mev-cloud/golden-stage0/tapes/c12.1.1-a4e999e75ae6/state-snapshot.sqlite";
+
 /// Loads the real live BotVM v5 runtime bytecode (`0xc02fc3e6...`, 24,042 bytes) and real WETH
-/// runtime bytecode directly from the offline Stage 0 SQLite fixture (0 Alchemy CU).
+/// runtime bytecode directly from the offline Stage 0 SQLite fixture (0 Alchemy CU), falling back
+/// to the sealed C12.1.1 tape SQLite fixture containing the exact same immutable mainnet bytecodes
+/// when `/mnt/reth/golden-stage0-state/...` is absent.
 fn load_real_botvm_v5_and_weth_from_sqlite() -> Result<RealBotVmAndWethState, String> {
-    let sqlite = OfflineSqliteStateFixture::open_readonly(STAGE0_SQLITE_FIXTURE, 26_708_683)?;
-    let (_, botvm_code_opt) = sqlite.read_account_and_code(BOTVM_EXECUTOR, 26_708_683)?.ok_or(
-        "BotVM v5 executor account missing from Stage 0 SQLite fixture",
+    let (fixture_path, base_block) = if Path::new(STAGE0_SQLITE_FIXTURE).exists() {
+        (STAGE0_SQLITE_FIXTURE, 26_708_683u64)
+    } else {
+        (FALLBACK_TAPE_SQLITE_FIXTURE, 26_726_977u64)
+    };
+    let sqlite = OfflineSqliteStateFixture::open_readonly(fixture_path, base_block)?;
+    let (_, botvm_code_opt) = sqlite.read_account_and_code(BOTVM_EXECUTOR, base_block)?.ok_or(
+        "BotVM v5 executor account missing from offline SQLite fixture",
     )?;
     let botvm_code = botvm_code_opt.ok_or("BotVM v5 runtime bytecode missing from SQLite")?;
     let (_, weth_code_opt) = sqlite
-        .read_account_and_code(WETH_ADDRESS, 26_708_683)?
-        .ok_or("WETH account missing from Stage 0 SQLite fixture")?;
+        .read_account_and_code(WETH_ADDRESS, base_block)?
+        .ok_or("WETH account missing from offline SQLite fixture")?;
     let weth_code = weth_code_opt.ok_or("WETH runtime bytecode missing from SQLite")?;
     // Also read BotVM's storage slots 0..4 (owner/immutable state if any)
     let mut botvm_slots = Vec::new();
     for slot_idx in 0u64..8u64 {
         let s = U256::from(slot_idx);
-        let v = sqlite.inner().read_storage_at_block(BOTVM_EXECUTOR, s, 26_708_683)?;
+        let v = sqlite.inner().read_storage_at_block(BOTVM_EXECUTOR, s, base_block)?;
         if !v.is_zero() {
             botvm_slots.push((s, v));
         }
@@ -3094,6 +3104,623 @@ fn fact_gate_8_u2_0x16_multi_cycle_packing_upgrade_real_revm_all_guards() -> Res
         vec![0, 1, 2, 4, 5],
         "conflict-aware fine selection must pick Top 3 + 2nd/3rd same-dir PropAMM partners and exclude opposite-dir (#3) and 4th same-PropAMM (#6)!"
     );
+
+    Ok(())
+}
+
+/// Builds pure-EVM runtime bytecode that deterministically burns `burn_iters * 39` gas before
+/// transferring `amount` of `token` to `msg.sender` (simulating realistic ~150k..200k mainnet swap
+/// gas on real BotVM v5 REVM bytecode!).
+fn build_gas_burning_erc20_payout_pool_code(
+    token: Address,
+    amount: U256,
+    burn_iters: u16,
+) -> Vec<u8> {
+    let mut code = Vec::new();
+    if burn_iters > 0 {
+        let be = burn_iters.to_be_bytes();
+        // 00: PUSH2 burn_iters
+        code.extend_from_slice(&[0x61, be[0], be[1]]);
+        // 03: JUMPDEST (loop_pc = 3); DUP1; ISZERO; PUSH1 16 (done_pc); JUMPI
+        code.extend_from_slice(&[0x5b, 0x80, 0x15, 0x60, 0x10, 0x57]);
+        // 09: PUSH1 1; SWAP1; SUB; PUSH1 3; JUMP
+        code.extend_from_slice(&[0x60, 0x01, 0x90, 0x03, 0x60, 0x03, 0x56]);
+        // 16: JUMPDEST (done_pc = 16); POP
+        code.extend_from_slice(&[0x5b, 0x50]);
+    }
+    // mem[0..4] = 0xa9059cbb (transfer(address,uint256))
+    code.extend_from_slice(&[0x63, 0xa9, 0x05, 0x9c, 0xbb]);
+    code.extend_from_slice(&[0x60, 0xe0, 0x1b, 0x60, 0x00, 0x52]);
+    // mem[4..36] = msg.sender
+    code.extend_from_slice(&[0x33, 0x60, 0x04, 0x52]);
+    // mem[36..68] = amount
+    code.push(0x7f);
+    code.extend_from_slice(&amount.to_be_bytes::<32>());
+    code.extend_from_slice(&[0x60, 0x24, 0x52]);
+    // CALL(gas, token, 0, 0, 0x44, 0, 0)
+    code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0x60, 0x44, 0x60, 0x00, 0x60, 0x00]);
+    code.push(0x73);
+    code.extend_from_slice(token.as_slice());
+    code.extend_from_slice(&[0x5a, 0xf1, 0x15]);
+    let revert_pc = (code.len() + 5) as u16;
+    let rev_be = revert_pc.to_be_bytes();
+    code.extend_from_slice(&[0x61, rev_be[0], rev_be[1], 0x57, 0x00, 0x5b]);
+    code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0xfd]);
+    code
+}
+
+/// Simulates exact final signed tx calldata on real deployed BotVM v5 REVM bytecode with optional
+/// pool code overrides (e.g., early revert or infinite-loop OOG) and returns
+/// `(status_ok, tx_gas_used, coinbase_eth_gain, owner_net_eth_after_gas_signed)`.
+fn simulate_real_botvm_v5_tx_balances(
+    revm: &RevmCoreInner,
+    base_fee: u64,
+    gas_limit: u64,
+    calldata: &Bytes,
+    extra_overrides: Vec<WireMdbxAccountOverride>,
+) -> Result<(bool, u64, U256, BigInt), String> {
+    use mev_revm::revm_types::{WireVictimCallInput, WireVictimTxSimReq};
+
+    let pre_owner = U256::from(50_000_000_000_000_000_000u128);
+    let pre_coinbase = U256::from(10_000_000_000_000_000_000u128);
+    let mut overrides = vec![WireMdbxAccountOverride {
+        address: TITAN_COINBASE,
+        balance: Some(pre_coinbase),
+        nonce: Some(1),
+        inline_code: None,
+        code_bundle_id: None,
+        state_clear: false,
+        state_diff: Vec::new(),
+    }];
+    overrides.extend(extra_overrides);
+
+    let sim = revm.simulate_victim_tx_inproc(&WireVictimTxSimReq {
+        chain_id: 1,
+        parent_hash: SYNTH_PARENT_HASH,
+        target_env: default_synth_target_env(base_fee),
+        blob_base_fee: None,
+        raw_tx: Bytes::new(),
+        call_input: Some(WireVictimCallInput {
+            from: BOTVM_OWNER,
+            to: Some(BOTVM_EXECUTOR),
+            data: calldata.clone(),
+            value: U256::ZERO,
+            gas_limit,
+            gas_price: Some(u128::from(base_fee)),
+            nonce: None,
+        }),
+        base_overrides: overrides,
+        enforce_hot_pool_tier: None,
+    })?;
+    if !sim.ok {
+        return Err(format!("victim sim infra err: {:?}", sim.revert_reason));
+    }
+    let ok = sim.status && !sim.reverted;
+    let post_coinbase = sim
+        .state_diff
+        .accounts
+        .get(&TITAN_COINBASE)
+        .and_then(|a| a.balance)
+        .unwrap_or(pre_coinbase);
+    let post_owner = sim
+        .state_diff
+        .accounts
+        .get(&BOTVM_OWNER)
+        .and_then(|a| a.balance)
+        .unwrap_or(pre_owner);
+    let cb_gain = post_coinbase.saturating_sub(pre_coinbase);
+    let owner_net = u256_to_bigint(post_owner) - u256_to_bigint(pre_owner);
+    Ok((ok, sim.gas_used, cb_gain, owner_net))
+}
+
+// ============================================================================
+// C14.1 ②a Mandatory Tests: Gate 2 All-Child Standalone Survival + Dynamic 0x17
+// Floor (Zero Silent Bid Tax + Real BotVM v5 REVM Zero-Loss Across All Subsets)
+// ============================================================================
+
+#[test]
+fn c14_1_pack_gate2_rejects_secondary_standalone_min_profit_revert() -> Result<(), String> {
+    let clock = VirtualClock::new(1_798_217_800_000);
+    let base_fee: u64 = 100_000_000; // 0.1 gwei
+    let min_net = U256::from(1_000_000_000_000u64); // 1.00 µE
+    let ueth = |hundredths_ueth: u64| U256::from(hundredths_ueth) * U256::from(10_000_000_000u64);
+
+    // CL-26735302 exact numbers:
+    // - Primary Pool A: 80.00 µE (~165k inner gas -> gas_limit ~241k)
+    // - Weak Secondary Pool B (CL-26735302 exact 31.65 µE!): individually profitable (~13 µE net
+    //   standalone), AND Primary easily survives Pool B OOG, BUT if Primary fails (OOG ~241k),
+    //   Pool B's 31.65 µE reverts "min profit" inside deployed BotVM v5 0x17!
+    // - Safe Secondary Pool C: 60.00 µE (~155k inner gas -> survives even Primary OOG!)
+    let pool_a = address!("111111111111111111111111111111111111c140");
+    let pool_b_weak = address!("111111111111111111111111111111111111c141");
+    let pool_c_safe = address!("111111111111111111111111111111111111c142");
+
+    let profit_a = ueth(8_000); // 80.00 µE
+    let profit_b_weak = ueth(3_165); // 31.65 µE (exact CL-26735302!)
+    let profit_c_safe = ueth(6_000); // 60.00 µE
+
+    let revm = seed_synthetic_revm_with_real_botvm_v5(&[
+        (
+            pool_a,
+            U256::ZERO,
+            Some(build_gas_burning_erc20_payout_pool_code(WETH_ADDRESS, profit_a, 3_400)),
+            Vec::new(),
+        ),
+        (
+            pool_b_weak,
+            U256::ZERO,
+            Some(build_gas_burning_erc20_payout_pool_code(WETH_ADDRESS, profit_b_weak, 3_200)),
+            Vec::new(),
+        ),
+        (
+            pool_c_safe,
+            U256::ZERO,
+            Some(build_gas_burning_erc20_payout_pool_code(WETH_ADDRESS, profit_c_safe, 3_200)),
+            Vec::new(),
+        ),
+    ])?;
+
+    let mk_cd = |pool: Address, tag: u8| -> Result<String, String> {
+        let call = encode_call(&format!("{pool:#x}"), &[tag])?;
+        let guard = encode_profit_delta_guard_v4(WETH_ADDRESS_HEX, &BigInt::from(1u8), &call)?;
+        Ok(format!(
+            "0x{}",
+            hex::encode(build_raw_execute_calldata_bytes(&guard)?)
+        ))
+    };
+    let cd_a = mk_cd(pool_a, 1)?;
+    let cd_b = mk_cd(pool_b_weak, 2)?;
+    let cd_c = mk_cd(pool_c_safe, 3)?;
+
+    let funded_coinbase_override = vec![WireMdbxAccountOverride {
+        address: TITAN_COINBASE,
+        balance: Some(U256::from(10_000_000_000_000_000_000u128)),
+        nonce: Some(1),
+        inline_code: None,
+        code_bundle_id: None,
+        state_clear: false,
+        state_diff: Vec::new(),
+    }];
+
+    let mk_cand = |idx: u32, pool: Address, gross: U256, raw_gas: u64, inner_gas: u64, cd: String| {
+        SettlementCandidateInput {
+            cycle_index: idx,
+            edge_ids: vec![format!("edge-{idx}")],
+            profit_token: WETH_ADDRESS,
+            amount_in_raw: U256::from(1_000_000_000_000_000_000u128),
+            gross_profit_weth: gross,
+            simulated_profit_weth: Some(gross),
+            raw_swap_gas_used: raw_gas,
+            pre_refund_inner_gas_used: Some(inner_gas),
+            standalone_tx_gas_measured: true,
+            pre_weth_balance: Some(U256::from(1_000_000_000_000_000u64)),
+            pre_balance_slot: Some(weth_balance_slot(BOTVM_EXECUTOR)),
+            execute_calldata_hex: cd,
+            conflict_resources: vec![format!("{pool:#x}")],
+            prop_amm_legs: Vec::new(),
+            flashloan_borrow: None,
+            dependencies: WaveDependencyVersions::default(),
+        }
+    };
+
+    let cand_a = mk_cand(0, pool_a, profit_a, 190_000, 165_000, cd_a);
+    let cand_b_weak = mk_cand(1, pool_b_weak, profit_b_weak, 180_000, 155_000, cd_b);
+    let cand_c_safe = mk_cand(2, pool_c_safe, profit_c_safe, 180_000, 155_000, cd_c);
+
+    let packer = SettlementAndPacker::new(SettlementConfig {
+        bribe_bps: 9_900,
+        min_net_profit_wei: min_net,
+        multi_cycle_packing_enabled: true,
+        require_revm_verification_for_packed: true,
+        verify_final_sweep_on_revm: true,
+        ..SettlementConfig::default()
+    });
+    let ctx = default_settlement_ctx(
+        SYNTH_PARENT_HASH,
+        default_synth_target_env(base_fee),
+        u128::from(base_fee),
+        funded_coinbase_override,
+        None,
+        clock.now_unix_ms(),
+    );
+
+    // 1. Packing [Primary A (80 µE), Weak Secondary B (31.65 µE)] MUST reject B at Gate 2 and fall
+    //    back cleanly to SingleCycle(0) without burning REVM latency!
+    let out_ab = packer.settle_and_pack_wave(
+        Some(revm.as_ref()),
+        &ctx,
+        &[cand_a.clone(), cand_b_weak.clone()],
+        &clock,
+    )?;
+    assert!(out_ab.packed_attempted);
+    assert!(
+        !out_ab.packed_revm_verified,
+        "Gate 2 pre-check must reject unsafe secondary 31.65 µE BEFORE REVM verification"
+    );
+    assert_eq!(
+        out_ab.packed_rejected_reason.as_deref(),
+        Some("packed_failed_gate2_precheck")
+    );
+    let win_ab = out_ab.winner.ok_or("expected safe SingleCycle(0) fallback")?;
+    assert_eq!(win_ab.kind, WaveSettlementWinnerKind::SingleCycle);
+    assert_eq!(win_ab.selected_cycle_indices, vec![0]);
+
+    // 2. Given [Primary A (80 µE), Weak B (31.65 µE), Safe C (60 µE)], Gate 2 rejects Weak B
+    //    without poisoning the pack and cleanly emits PackedMultiCycle0x16([0, 2])!
+    let out_abc = packer.settle_and_pack_wave(
+        Some(revm.as_ref()),
+        &ctx,
+        &[cand_a, cand_b_weak, cand_c_safe],
+        &clock,
+    )?;
+    assert!(out_abc.packed_attempted && out_abc.packed_revm_verified);
+    let win_abc = out_abc.winner.ok_or("expected packed [0, 2] winner")?;
+    assert_eq!(win_abc.kind, WaveSettlementWinnerKind::PackedMultiCycle0x16);
+    assert_eq!(
+        win_abc.selected_cycle_indices,
+        vec![0, 2],
+        "weak secondary 1 (31.65 µE) must be rejected while safe secondary 2 (60 µE) packs with primary 0!"
+    );
+    assert_eq!(win_abc.sweep_mode, Some(WethSweepEncodingMode::V5Dynamic0x17));
+
+    // 3. Execute the EXACT final signed 0x17 calldata on REAL deployed BotVM v5 bytecode under ALL
+    //    5 survival subsets (full pack, A early-revert, A OOG, C early-revert, C OOG) and prove
+    //    ZERO "min profit" reverts AND owner_net >= min_net_profit_wei (ZERO LOSS) on EVERY ONE!
+    let early_revert_code = Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xfd]);
+    let oog_loop_code = Bytes::from_static(&[0x5b, 0x60, 0x00, 0x56]);
+    let mk_ov = |addr: Address, code: &Bytes| {
+        vec![WireMdbxAccountOverride {
+            address: addr,
+            balance: None,
+            nonce: None,
+            inline_code: Some(code.to_vec()),
+            code_bundle_id: None,
+            state_clear: false,
+            state_diff: Vec::new(),
+        }]
+    };
+    let min_net_bi = u256_to_bigint(min_net);
+    let cases = [
+        ("full_pack_a_and_c", Vec::new()),
+        ("c_alone_a_early_revert", mk_ov(pool_a, &early_revert_code)),
+        ("c_alone_a_oog_burn", mk_ov(pool_a, &oog_loop_code)),
+        ("a_alone_c_early_revert", mk_ov(pool_c_safe, &early_revert_code)),
+        ("a_alone_c_oog_burn", mk_ov(pool_c_safe, &oog_loop_code)),
+    ];
+    for (label, ovs) in cases {
+        let (ok, gas_used, cb_gain, owner_net) = simulate_real_botvm_v5_tx_balances(
+            revm.as_ref(),
+            base_fee,
+            win_abc.wave_candidate.gas_limit,
+            &win_abc.wave_candidate.calldata,
+            ovs,
+        )?;
+        assert!(
+            ok,
+            "real BotVM v5 0x17 MUST NOT revert under {label} (gas_used={gas_used})"
+        );
+        assert!(cb_gain > U256::ZERO, "{label}: coinbase must receive positive bribe");
+        assert!(
+            owner_net >= min_net_bi,
+            "{label}: zero-loss violated on real BotVM v5! owner_net={owner_net} < min_net={min_net_bi} (gas_used={gas_used})"
+        );
+    }
+
+    Ok(())
+}
+
+#[test]
+fn c14_1_pack_floor_does_not_tax_surviving_primary() -> Result<(), String> {
+    let clock = VirtualClock::new(1_798_217_810_000);
+    let base_fee: u64 = 200_000_000; // 0.2 gwei (each ~200k-gas cycle costs ~40 µETH!)
+    let min_net = U256::from(1_000_000_000_000u64); // 1.00 µE
+    let ueth = |micro_eth: u64| U256::from(micro_eth) * U256::from(1_000_000_000_000u64);
+
+    let pool_a = address!("111111111111111111111111111111111111c150");
+    let pool_b = address!("111111111111111111111111111111111111c151");
+    let profit_a = ueth(160); // 160 µE
+    let profit_b = ueth(140); // 140 µE
+
+    // Each pool burns ~4,600 * 39 ≈ 180k gas + WETH transfer (~25k) ≈ 205k inner gas on real EVM!
+    let revm = seed_synthetic_revm_with_real_botvm_v5(&[
+        (
+            pool_a,
+            U256::ZERO,
+            Some(build_gas_burning_erc20_payout_pool_code(WETH_ADDRESS, profit_a, 4_600)),
+            Vec::new(),
+        ),
+        (
+            pool_b,
+            U256::ZERO,
+            Some(build_gas_burning_erc20_payout_pool_code(WETH_ADDRESS, profit_b, 4_600)),
+            Vec::new(),
+        ),
+    ])?;
+
+    let mk_cd = |pool: Address, tag: u8| -> Result<String, String> {
+        let call = encode_call(&format!("{pool:#x}"), &[tag])?;
+        let guard = encode_profit_delta_guard_v4(WETH_ADDRESS_HEX, &BigInt::from(1u8), &call)?;
+        Ok(format!(
+            "0x{}",
+            hex::encode(build_raw_execute_calldata_bytes(&guard)?)
+        ))
+    };
+    let cd_a = mk_cd(pool_a, 1)?;
+    let cd_b = mk_cd(pool_b, 2)?;
+
+    let funded_coinbase_override = vec![WireMdbxAccountOverride {
+        address: TITAN_COINBASE,
+        balance: Some(U256::from(10_000_000_000_000_000_000u128)),
+        nonce: Some(1),
+        inline_code: None,
+        code_bundle_id: None,
+        state_clear: false,
+        state_diff: Vec::new(),
+    }];
+    let ctx = default_settlement_ctx(
+        SYNTH_PARENT_HASH,
+        default_synth_target_env(base_fee),
+        u128::from(base_fee),
+        funded_coinbase_override,
+        None,
+        clock.now_unix_ms(),
+    );
+
+    // Measure true standalone single-cycle gas on real BotVM v5 REVM
+    let packer = SettlementAndPacker::new(SettlementConfig {
+        bribe_bps: 9_900,
+        min_net_profit_wei: min_net,
+        multi_cycle_packing_enabled: true,
+        require_revm_verification_for_packed: true,
+        verify_final_sweep_on_revm: true,
+        ..SettlementConfig::default()
+    });
+    let ver_a = packer.verify_calldata_on_revm(
+        revm.as_ref(),
+        &ctx,
+        &cd_a,
+        WETH_ADDRESS,
+        Some(weth_balance_slot(BOTVM_EXECUTOR)),
+        1_000_000,
+        &clock,
+    )?;
+    let ver_b = packer.verify_calldata_on_revm(
+        revm.as_ref(),
+        &ctx,
+        &cd_b,
+        WETH_ADDRESS,
+        Some(weth_balance_slot(BOTVM_EXECUTOR)),
+        1_000_000,
+        &clock,
+    )?;
+    assert!(ver_a.ok && ver_b.ok);
+
+    let cand_a = SettlementCandidateInput {
+        cycle_index: 0,
+        edge_ids: vec!["edge-a".into()],
+        profit_token: WETH_ADDRESS,
+        amount_in_raw: U256::from(1_000_000_000_000_000_000u128),
+        gross_profit_weth: profit_a,
+        simulated_profit_weth: Some(profit_a),
+        raw_swap_gas_used: ver_a.gas_used,
+        pre_refund_inner_gas_used: ver_a.pre_refund_inner_gas_used,
+        standalone_tx_gas_measured: true,
+        pre_weth_balance: Some(U256::from(1_000_000_000_000_000u64)),
+        pre_balance_slot: Some(weth_balance_slot(BOTVM_EXECUTOR)),
+        execute_calldata_hex: cd_a,
+        conflict_resources: vec![format!("{pool_a:#x}")],
+        prop_amm_legs: Vec::new(),
+        flashloan_borrow: None,
+        dependencies: WaveDependencyVersions::default(),
+    };
+    let cand_b = SettlementCandidateInput {
+        cycle_index: 1,
+        edge_ids: vec!["edge-b".into()],
+        profit_token: WETH_ADDRESS,
+        amount_in_raw: U256::from(1_000_000_000_000_000_000u128),
+        gross_profit_weth: profit_b,
+        simulated_profit_weth: Some(profit_b),
+        raw_swap_gas_used: ver_b.gas_used,
+        pre_refund_inner_gas_used: ver_b.pre_refund_inner_gas_used,
+        standalone_tx_gas_measured: true,
+        pre_weth_balance: Some(U256::from(1_000_000_000_000_000u64)),
+        pre_balance_slot: Some(weth_balance_slot(BOTVM_EXECUTOR)),
+        execute_calldata_hex: cd_b,
+        conflict_resources: vec![format!("{pool_b:#x}")],
+        prop_amm_legs: Vec::new(),
+        flashloan_borrow: None,
+        dependencies: WaveDependencyVersions::default(),
+    };
+
+    // 1. Settle primary single-cycle baseline and packed 0x16 bundle on real BotVM v5 REVM!
+    let single_out = packer.settle_and_pack_wave(
+        Some(revm.as_ref()),
+        &ctx,
+        std::slice::from_ref(&cand_a),
+        &clock,
+    )?;
+    let single_win = single_out.winner.ok_or("expected single winner")?;
+    let packed_out = packer.settle_and_pack_wave(
+        Some(revm.as_ref()),
+        &ctx,
+        &[cand_a, cand_b],
+        &clock,
+    )?;
+    let packed_win = packed_out.winner.ok_or("expected packed winner")?;
+    assert_eq!(packed_win.kind, WaveSettlementWinnerKind::PackedMultiCycle0x16);
+    assert_eq!(packed_win.sweep_mode, Some(WethSweepEncodingMode::V5Dynamic0x17));
+
+    // 2. Execute real BotVM v5 bytecode on REVM for:
+    //    (a) single primary baseline,
+    //    (b) full packed 0x16+0x17 bundle,
+    //    (c) packed bundle when Secondary Pool B reverts early (ONLY Primary A survives!),
+    //    (d) packed bundle when Secondary Pool B OOGs (burns full child gas_limit!),
+    //    (e) packed bundle when Primary Pool A reverts early (ONLY Secondary B survives!),
+    //    (f) packed bundle when Primary Pool A OOGs (burns full child gas_limit!).
+    let (ok_single, _, cb_single, net_single) = simulate_real_botvm_v5_tx_balances(
+        revm.as_ref(),
+        base_fee,
+        single_win.wave_candidate.gas_limit,
+        &single_win.wave_candidate.calldata,
+        Vec::new(),
+    )?;
+    assert!(ok_single && net_single >= u256_to_bigint(min_net));
+
+    let (ok_full, gas_full, cb_full, net_full) = simulate_real_botvm_v5_tx_balances(
+        revm.as_ref(),
+        base_fee,
+        packed_win.wave_candidate.gas_limit,
+        &packed_win.wave_candidate.calldata,
+        Vec::new(),
+    )?;
+    assert!(ok_full, "full packed 0x17 tx must succeed on real BotVM v5");
+    assert!(
+        cb_full > cb_single,
+        "full pack real on-chain coinbase payout ({cb_full}) MUST strictly beat primary single ({cb_single})"
+    );
+    assert!(
+        net_full >= u256_to_bigint(min_net),
+        "full pack real on-chain owner net ({net_full}) MUST be >= min_net (zero-loss!)"
+    );
+
+    let early_revert_code = Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xfd]);
+    let oog_loop_code = Bytes::from_static(&[0x5b, 0x60, 0x00, 0x56]);
+    let mk_ov = |addr: Address, code: &Bytes| {
+        vec![WireMdbxAccountOverride {
+            address: addr,
+            balance: None,
+            nonce: None,
+            inline_code: Some(code.to_vec()),
+            code_bundle_id: None,
+            state_clear: false,
+            state_diff: Vec::new(),
+        }]
+    };
+
+    // Primary survives alone while Secondary B reverts early:
+    let (ok_p_early, gas_p_early, cb_p_early, net_p_early) = simulate_real_botvm_v5_tx_balances(
+        revm.as_ref(),
+        base_fee,
+        packed_win.wave_candidate.gas_limit,
+        &packed_win.wave_candidate.calldata,
+        mk_ov(pool_b, &early_revert_code),
+    )?;
+    assert!(ok_p_early, "primary-only (B early revert) must succeed on real BotVM v5");
+    assert!(
+        net_p_early >= u256_to_bigint(min_net),
+        "primary-only (B early revert) zero-loss violated: net={net_p_early}"
+    );
+    // Compute what OLD locked full-pack floor (`gas_full * base_fee`) would have paid to coinbase
+    // when only Primary A (160 µE) survived:
+    let old_locked_floor_wei = U256::from(gas_full) * U256::from(base_fee);
+    let old_locked_dist = profit_a.saturating_sub(old_locked_floor_wei);
+    let old_locked_cb_bid = ((old_locked_dist * U256::from(9_900u64)) / U256::from(10_000u64))
+        .min(old_locked_dist.saturating_sub(min_net));
+    let tax_saved = cb_p_early.saturating_sub(old_locked_cb_bid);
+    assert!(
+        tax_saved >= ueth(30),
+        "real BotVM v5 surviving primary coinbase bid ({cb_p_early}) MUST eliminate >= 30 µETH of old locked-floor tax (old={old_locked_cb_bid}, saved={tax_saved}, gas_p_early={gas_p_early}, gas_full={gas_full})"
+    );
+    // Surviving primary bid should stay within a small 0x16 dispatch/calldata delta of standalone single primary!
+    assert!(
+        cb_p_early + ueth(10) >= cb_single,
+        "surviving primary real 0x17 bid ({cb_p_early}) should not be taxed vs standalone primary single ({cb_single})"
+    );
+
+    // Verify remaining 3 failure/OOG survival subsets on REAL BotVM v5 bytecode!
+    for (label, ovs) in [
+        ("primary_only_b_oog", mk_ov(pool_b, &oog_loop_code)),
+        ("secondary_only_a_early_revert", mk_ov(pool_a, &early_revert_code)),
+        ("secondary_only_a_oog", mk_ov(pool_a, &oog_loop_code)),
+    ] {
+        let (ok, gas_used, cb_gain, owner_net) = simulate_real_botvm_v5_tx_balances(
+            revm.as_ref(),
+            base_fee,
+            packed_win.wave_candidate.gas_limit,
+            &packed_win.wave_candidate.calldata,
+            ovs,
+        )?;
+        assert!(ok, "{label}: real BotVM v5 0x17 must survive without reverting (gas={gas_used})");
+        assert!(cb_gain > U256::ZERO, "{label}: positive coinbase payout required");
+        assert!(
+            owner_net >= u256_to_bigint(min_net),
+            "{label}: zero-loss violated on real BotVM v5! owner_net={owner_net} < min_net={min_net} (gas={gas_used})"
+        );
+    }
+
+    // Razor-edge zero-loss proof at `bribe_bps = 10_000` (100% share -> `bribeWei == distributable - min_net`
+    // with ZERO percentage cushion on owner payout!): EVERY survival subset MUST still yield
+    // `owner_net >= min_net` on real 24,042-byte deployed BotVM v5 bytecode!
+    let packer_100pct = SettlementAndPacker::new(SettlementConfig {
+        bribe_bps: 10_000,
+        min_net_profit_wei: min_net,
+        multi_cycle_packing_enabled: true,
+        require_revm_verification_for_packed: true,
+        verify_final_sweep_on_revm: true,
+        ..SettlementConfig::default()
+    });
+    let cand_a_100 = SettlementCandidateInput {
+        cycle_index: 0,
+        edge_ids: vec!["edge-a".into()],
+        profit_token: WETH_ADDRESS,
+        amount_in_raw: U256::from(1_000_000_000_000_000_000u128),
+        gross_profit_weth: profit_a,
+        simulated_profit_weth: Some(profit_a),
+        raw_swap_gas_used: ver_a.gas_used,
+        pre_refund_inner_gas_used: ver_a.pre_refund_inner_gas_used,
+        standalone_tx_gas_measured: true,
+        pre_weth_balance: Some(U256::from(1_000_000_000_000_000u64)),
+        pre_balance_slot: Some(weth_balance_slot(BOTVM_EXECUTOR)),
+        execute_calldata_hex: mk_cd(pool_a, 1)?,
+        conflict_resources: vec![format!("{pool_a:#x}")],
+        prop_amm_legs: Vec::new(),
+        flashloan_borrow: None,
+        dependencies: WaveDependencyVersions::default(),
+    };
+    let cand_b_100 = SettlementCandidateInput {
+        cycle_index: 1,
+        edge_ids: vec!["edge-b".into()],
+        profit_token: WETH_ADDRESS,
+        amount_in_raw: U256::from(1_000_000_000_000_000_000u128),
+        gross_profit_weth: profit_b,
+        simulated_profit_weth: Some(profit_b),
+        raw_swap_gas_used: ver_b.gas_used,
+        pre_refund_inner_gas_used: ver_b.pre_refund_inner_gas_used,
+        standalone_tx_gas_measured: true,
+        pre_weth_balance: Some(U256::from(1_000_000_000_000_000u64)),
+        pre_balance_slot: Some(weth_balance_slot(BOTVM_EXECUTOR)),
+        execute_calldata_hex: mk_cd(pool_b, 2)?,
+        conflict_resources: vec![format!("{pool_b:#x}")],
+        prop_amm_legs: Vec::new(),
+        flashloan_borrow: None,
+        dependencies: WaveDependencyVersions::default(),
+    };
+    let packed_100 = packer_100pct
+        .settle_and_pack_wave(Some(revm.as_ref()), &ctx, &[cand_a_100, cand_b_100], &clock)?
+        .winner
+        .ok_or("expected 100%-share packed winner")?;
+    assert_eq!(packed_100.kind, WaveSettlementWinnerKind::PackedMultiCycle0x16);
+    for (label, ovs) in [
+        ("100pct_full_pack", Vec::new()),
+        ("100pct_primary_b_early_revert", mk_ov(pool_b, &early_revert_code)),
+        ("100pct_primary_b_oog", mk_ov(pool_b, &oog_loop_code)),
+        ("100pct_secondary_a_early_revert", mk_ov(pool_a, &early_revert_code)),
+        ("100pct_secondary_a_oog", mk_ov(pool_a, &oog_loop_code)),
+    ] {
+        let (ok, gas_used, cb_gain, owner_net) = simulate_real_botvm_v5_tx_balances(
+            revm.as_ref(),
+            base_fee,
+            packed_100.wave_candidate.gas_limit,
+            &packed_100.wave_candidate.calldata,
+            ovs,
+        )?;
+        assert!(ok, "{label}: 100%-share real BotVM v5 0x17 must survive (gas={gas_used})");
+        assert!(cb_gain > U256::ZERO, "{label}: positive coinbase payout required");
+        assert!(
+            owner_net >= u256_to_bigint(min_net),
+            "{label}: razor-edge zero-loss violated on real BotVM v5! owner_net={owner_net} < min_net={min_net} (gas={gas_used})"
+        );
+    }
 
     Ok(())
 }

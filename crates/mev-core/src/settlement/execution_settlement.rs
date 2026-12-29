@@ -13,7 +13,7 @@ use super::coinbase_bribe::{
     MAX_DYNAMIC_WETH_SWEEP_MIN_NET_WEI, MAX_DYNAMIC_WETH_SWEEP_SHARE_BPS, OptimalWethSweepCalldata,
     PRIORITY_FEE_GAS_VARIANCE_BUFFER, WETH_ADDRESS_LOWER, WETH_PROFIT_GUARD_GAS_OVERHEAD,
     WethSweepEncodingMode, build_optimal_weth_sweep_calldata, build_weth_profit_guard_calldata,
-    can_append_weth_profit_guard, can_use_fast_v3_weth_sweep,
+    can_append_weth_profit_guard, can_use_fast_v3_weth_sweep, dynamic_0x17_min_distributable_wei,
     has_top_level_weth_profit_delta_guard, resolve_bribe_payment_mode,
     resolve_coinbase_sweep_gas_overhead,
 };
@@ -271,10 +271,31 @@ pub fn compute_submission_fees(input: &SubmissionFeesInput<'_>) -> Result<Submis
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChildStandaloneSurvivalConstraint {
+    pub cycle_index: i64,
+    pub gross_profit_weth: BigInt,
+    pub worst_alone_gas_units: BigInt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackedDynamic0x17Override {
+    pub gas_budget_floor_wei: BigInt,
+    pub base_billed_gas: BigInt,
+    pub expected_inner_gas: BigInt,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MultiCycleSurvivalConstraint {
     pub primary_gross_profit_weth: BigInt,
     pub worst_primary_alone_gas_units: BigInt,
     pub primary_single_input: Option<Box<WethPaymentInput>>,
+    /// Gate 2 standalone survival bounds for EVERY packed child `c_i` (`i = 0..k-1`), enforcing
+    /// that each child independently survives on-chain `0x17` if all other children fail.
+    pub child_survivals: Vec<ChildStandaloneSurvivalConstraint>,
+    /// Optional dynamic `0x17` header parameterization for packed `0x16` bundles so single-child
+    /// survival pays only its actual realized gas (not the full packed multi-cycle floor) while
+    /// preserving zero-loss across every survival subset via `0x17`'s `gasleft()` measurement.
+    pub packed_0x17_override: Option<PackedDynamic0x17Override>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -427,11 +448,36 @@ pub fn select_optimal_weth_bribe_mode(
         let dynamic_total_gas =
             &input.raw_swap_gas_used + BigInt::from(DYNAMIC_WETH_SWEEP_GAS_OVERHEAD);
         let dynamic_base_cost = &dynamic_total_gas * &input.next_base_fee;
+        let packed_0x17_override = input
+            .multi_cycle_survival
+            .as_ref()
+            .and_then(|s| s.packed_0x17_override.as_ref());
+        let (dyn_floor_wei, dyn_base_billed, dyn_expected_inner) = match packed_0x17_override {
+            Some(ov) => (
+                ov.gas_budget_floor_wei.clone(),
+                ov.base_billed_gas.clone(),
+                ov.expected_inner_gas.clone(),
+            ),
+            None => (
+                dynamic_base_cost.clone(),
+                dynamic_total_gas.clone(),
+                resolve_dynamic_expected_inner_gas(
+                    &input.raw_swap_gas_used,
+                    input.pre_refund_inner_gas_used.as_ref(),
+                ),
+            ),
+        };
         let use_dynamic_0x17 = dynamic_supported
             && dynamic_share_bps >= one
             && dynamic_share_bps <= BigInt::from(MAX_DYNAMIC_WETH_SWEEP_SHARE_BPS)
             && dynamic_min_net >= one
             && dynamic_min_net <= BigInt::from(MAX_DYNAMIC_WETH_SWEEP_MIN_NET_WEI)
+            && dyn_base_billed >= one
+            && dyn_base_billed <= BigInt::from(MAX_DYNAMIC_WETH_SWEEP_GAS_U32)
+            && dyn_expected_inner >= zero
+            && dyn_expected_inner <= BigInt::from(MAX_DYNAMIC_WETH_SWEEP_GAS_U32)
+            && dyn_floor_wei >= zero
+            && dyn_floor_wei <= BigInt::from(MAX_DYNAMIC_WETH_SWEEP_GAS_FLOOR_WEI)
             && dynamic_total_gas >= one
             && dynamic_total_gas <= BigInt::from(MAX_DYNAMIC_WETH_SWEEP_GAS_U32)
             && dynamic_base_cost >= zero
@@ -470,12 +516,9 @@ pub fn select_optimal_weth_bribe_mode(
                     {
                         let dynamic_share_sweep = if use_dynamic_0x17 {
                             Some(DynamicWethSweepParams {
-                                gas_budget_floor_wei: base_gas_cost_wei.clone(),
-                                base_billed_gas: total_gas_used.clone(),
-                                expected_inner_gas: resolve_dynamic_expected_inner_gas(
-                                    &input.raw_swap_gas_used,
-                                    input.pre_refund_inner_gas_used.as_ref(),
-                                ),
+                                gas_budget_floor_wei: dyn_floor_wei,
+                                base_billed_gas: dyn_base_billed,
+                                expected_inner_gas: dyn_expected_inner,
                                 min_net_profit_wei: dynamic_min_net,
                                 share_bps: dynamic_share_bps,
                             })
@@ -620,26 +663,36 @@ pub fn plan_weth_payment(input: &WethPaymentInput) -> Option<WethPaymentPlan> {
     }
     if let Some(ref surv) = input.multi_cycle_survival {
         let zero = BigInt::from(0u8);
-        let one = BigInt::from(1u8);
-        let eff_min_net = if input.min_net_profit_wei > zero {
-            input.min_net_profit_wei.clone()
+        let req_dist = dynamic_0x17_min_distributable_wei(&input.min_net_profit_wei, &share_bps);
+        let eff_0x17_floor_wei = selection
+            .dynamic_share_sweep
+            .as_ref()
+            .map(|d| d.gas_budget_floor_wei.clone())
+            .unwrap_or(zero);
+        let primary_dyn_cost = &surv.worst_primary_alone_gas_units * &input.next_base_fee;
+        let primary_eff_cost = if primary_dyn_cost > eff_0x17_floor_wei {
+            primary_dyn_cost
         } else {
-            one.clone()
+            eff_0x17_floor_wei.clone()
         };
-        let min_bribe_dist = if share_bps > zero {
-            (BigInt::from(9_999u64) + &share_bps) / &share_bps
-        } else {
-            one.clone()
-        };
-        let eff_plus_1 = &eff_min_net + &one;
-        let req_dist = if eff_plus_1 >= min_bribe_dist {
-            eff_plus_1
-        } else {
-            min_bribe_dist
-        };
-        let min_primary = (&surv.worst_primary_alone_gas_units * &input.next_base_fee) + &req_dist;
+        let min_primary = primary_eff_cost + &req_dist;
         if surv.primary_gross_profit_weth < min_primary {
             return None;
+        }
+        // Gate 2 across EVERY packed child `c_i` (`i = 0..k-1`): every child must independently
+        // survive on-chain `0x17` (both worst-case alone gas and effective `gas_budget_floor_wei`)
+        // if all sibling cycles revert or burn their full subscript gas cap.
+        for child in &surv.child_survivals {
+            let child_dyn_cost = &child.worst_alone_gas_units * &input.next_base_fee;
+            let child_eff_cost = if child_dyn_cost > eff_0x17_floor_wei {
+                child_dyn_cost
+            } else {
+                eff_0x17_floor_wei.clone()
+            };
+            let min_child = child_eff_cost + &req_dist;
+            if child.gross_profit_weth < min_child {
+                return None;
+            }
         }
         if let Some(ref single_in) = surv.primary_single_input {
             let mut repriced = (**single_in).clone();

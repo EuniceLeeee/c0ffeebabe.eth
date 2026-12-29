@@ -48,14 +48,15 @@ pub use coinbase_bribe::{
 };
 pub use disjoint_cycle_packer::{
     EvaluatePackedMultiCycleInput, EvaluatedPackedMultiCycleResult, FlashloanBorrowUsage,
-    MultiCyclePackingMode, PackCompatibilityLedger, PackableCycleCandidate,
+    MultiCyclePackingMode, PackCompatibilityLedger, PackableCycleCandidate, Packed0x17GasProfile,
     PackedMultiCyclePayload, PropAmmLegUsage, MAX_PACKED_DISJOINT_CYCLES,
-    MAX_SHARED_PROP_AMM_PACK,
+    MAX_SHARED_PROP_AMM_PACK, PACKED_0X17_WRAPPER_GAS_OVERHEAD,
 };
 pub use execution_settlement::{
-    ExecutionPayment, ExecutionPaymentInput, MultiCycleSurvivalConstraint,
-    SettledExecutionDecision, VerifiedSettlementOutcome, VerifiedSettlementRejection,
-    WethPaymentInput, WethPaymentPlan, BRIBE_WALLET_RESERVE,
+    ChildStandaloneSurvivalConstraint, ExecutionPayment, ExecutionPaymentInput,
+    MultiCycleSurvivalConstraint, PackedDynamic0x17Override, SettledExecutionDecision,
+    VerifiedSettlementOutcome, VerifiedSettlementRejection, WethPaymentInput, WethPaymentPlan,
+    BRIBE_WALLET_RESERVE,
 };
 
 /// Canonical settled wave economics summary preserved across Wave R1–R4 contracts.

@@ -1031,9 +1031,37 @@ pub fn build_optimal_weth_sweep_calldata(
     })
 }
 
+/// Exact minimum `distributable = realized_profit - actual_gas_cost` required by deployed BotVM v5
+/// opcode `0x17` (`scripts/assemble-botvm-v5.mjs`) so neither `distributable > minNetProfitWei`
+/// nor `bribeWei > 0` reverts `"min profit"`.
+pub fn dynamic_0x17_min_distributable_wei(
+    min_net_profit_wei: &BigInt,
+    share_bps: &BigInt,
+) -> BigInt {
+    let zero = BigInt::from(0u8);
+    let one = BigInt::from(1u8);
+    let eff_min_net = if min_net_profit_wei > &zero {
+        min_net_profit_wei.clone()
+    } else {
+        one.clone()
+    };
+    let min_bribe_dist = if share_bps > &zero {
+        (BigInt::from(MAX_DYNAMIC_WETH_SWEEP_SHARE_BPS - 1) + share_bps) / share_bps
+    } else {
+        one.clone()
+    };
+    let eff_plus_1 = &eff_min_net + &one;
+    if eff_plus_1 >= min_bribe_dist {
+        eff_plus_1
+    } else {
+        min_bribe_dist
+    }
+}
+
 /// Evaluates BotVM v5 opcode `0x17` exact on-chain coinbase payout & owner sweep floor formula
 /// for realized WETH profit `realized_profit_wei` and observed `actual_base_fee_wei` /
-/// `actual_inner_gas`. Returns `None` if the on-chain `0x17` guard reverts (`profit < floor + min_net`).
+/// `actual_inner_gas`. Returns `None` if the on-chain `0x17` guard reverts (`profit <= floor + min_net`
+/// or `coinbase_bid == 0`).
 pub fn evaluate_dynamic_0x17_onchain_payout(
     params: &DynamicWethSweepParams,
     realized_profit_wei: &BigInt,
@@ -1041,7 +1069,17 @@ pub fn evaluate_dynamic_0x17_onchain_payout(
     actual_inner_gas: &BigInt,
 ) -> Option<(BigInt, BigInt)> {
     let zero = BigInt::from(0u8);
-    if realized_profit_wei <= &zero || actual_base_fee_wei < &zero {
+    let max_bps = BigInt::from(MAX_DYNAMIC_WETH_SWEEP_SHARE_BPS);
+    if realized_profit_wei <= &zero
+        || actual_base_fee_wei < &zero
+        || actual_inner_gas < &zero
+        || params.gas_budget_floor_wei < zero
+        || params.base_billed_gas <= zero
+        || params.expected_inner_gas < zero
+        || params.min_net_profit_wei <= zero
+        || params.share_bps <= zero
+        || params.share_bps > max_bps
+    {
         return None;
     }
     let extra_inner = if actual_inner_gas > &params.expected_inner_gas {
@@ -1057,14 +1095,16 @@ pub fn evaluate_dynamic_0x17_onchain_payout(
         params.gas_budget_floor_wei.clone()
     };
     let min_required = &floor_wei + &params.min_net_profit_wei;
-    if realized_profit_wei < &min_required {
+    if realized_profit_wei <= &min_required {
         return None;
     }
     let distributable = realized_profit_wei - &floor_wei;
     let max_bid = &distributable - &params.min_net_profit_wei;
-    let raw_bid =
-        (&distributable * &params.share_bps) / BigInt::from(MAX_DYNAMIC_WETH_SWEEP_SHARE_BPS);
+    let raw_bid = (&distributable * &params.share_bps) / &max_bps;
     let coinbase_bid = if raw_bid < max_bid { raw_bid } else { max_bid };
+    if coinbase_bid <= zero {
+        return None;
+    }
     let owner_payout = realized_profit_wei - &coinbase_bid;
     Some((coinbase_bid, owner_payout))
 }
@@ -1118,6 +1158,45 @@ mod tests {
             )
             .is_none()
         );
+        // Exact boundary: realized_profit == floor + min_net reverts on-chain (`!(distributable > minNet)`).
+        assert!(
+            evaluate_dynamic_0x17_onchain_payout(
+                &params,
+                &BigInt::from(101_000_000_000_000u64),
+                &BigInt::from(200_000_000u64),
+                &BigInt::from(380_198u64),
+            )
+            .is_none()
+        );
+        // Dynamic linear mode (expected_inner_gas = 0): actualGasCost scales purely with realized inner gas.
+        let linear_params = DynamicWethSweepParams {
+            gas_budget_floor_wei: BigInt::from(6_000_000_000_000u64),
+            base_billed_gas: BigInt::from(60_000u64),
+            expected_inner_gas: BigInt::from(0u64),
+            min_net_profit_wei: BigInt::from(1_000_000_000_000u64),
+            share_bps: BigInt::from(9_900u64),
+        };
+        let bf = BigInt::from(100_000_000u64); // 0.1 gwei
+        let (bid_single, owner_single) = evaluate_dynamic_0x17_onchain_payout(
+            &linear_params,
+            &BigInt::from(80_000_000_000_000u64),
+            &bf,
+            &BigInt::from(180_000u64), // single surviving cycle: effective gas = 240k -> 24 µE
+        )
+        .expect("single survival");
+        // distributable = 80 - 24 = 56 µE, cap = 55 µE, raw = 55.44 µE -> bid = 55 µE, owner = 25 µE
+        assert_eq!(bid_single, BigInt::from(55_000_000_000_000u64));
+        assert_eq!(owner_single, BigInt::from(25_000_000_000_000u64));
+        let (bid_full, owner_full) = evaluate_dynamic_0x17_onchain_payout(
+            &linear_params,
+            &BigInt::from(140_000_000_000_000u64),
+            &bf,
+            &BigInt::from(340_000u64), // full pack: effective gas = 400k -> 40 µE
+        )
+        .expect("full pack");
+        // distributable = 140 - 40 = 100 µE, raw = 99 µE == cap -> bid = 99 µE, owner = 41 µE
+        assert_eq!(bid_full, BigInt::from(99_000_000_000_000u64));
+        assert_eq!(owner_full, BigInt::from(41_000_000_000_000u64));
     }
 
     #[test]
