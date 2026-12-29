@@ -10,6 +10,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use alloy_primitives::{keccak256, Address, B256, U256};
@@ -418,24 +419,68 @@ pub fn standing_position_safety(
     Ok(())
 }
 
-/// Atomic session spend-budget reservation guard (`P0-12`).
+/// Identifies a mutually-exclusive on-chain nonce execution slot (`C13.3`):
+/// at most ONE transaction can execute on-chain for `(signer, target_block, nonce)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NonceSpendSlotKey {
+    pub signer: Address,
+    pub target_block: u64,
+    pub nonce: u64,
+}
+
+#[derive(Debug, Default, Clone)]
+struct NonceSpendSlotState {
+    committed_peak_wei: U256,
+    active_reservations: BTreeMap<u64, U256>,
+    finalized_confirmed: bool,
+}
+
+impl NonceSpendSlotState {
+    fn peak_active_wei(&self) -> U256 {
+        self.active_reservations
+            .values()
+            .copied()
+            .max()
+            .unwrap_or(U256::ZERO)
+    }
+
+    fn total_wei(&self) -> U256 {
+        self.committed_peak_wei.max(self.peak_active_wei())
+    }
+
+    fn reserved_wei(&self) -> U256 {
+        self.total_wei().saturating_sub(self.committed_peak_wei)
+    }
+
+    fn is_empty(&self) -> bool {
+        self.committed_peak_wei.is_zero() && self.active_reservations.is_empty()
+    }
+}
+
+/// Atomic session spend-budget reservation guard (`P0-12` + `C13.3` marginal-max per nonce slot).
 ///
 /// Reserves `worst_gas_cost_wei` atomically BEFORE broadcast dispatch:
+/// - For competing mutually-exclusive bundles sharing `(signer, target_block, nonce)`,
+///   [`SessionSpendBudget::try_reserve_for_nonce_slot`] charges ONLY the marginal positive delta
+///   above the slot's existing peak reserved/committed spend (`new_worst.saturating_sub(peak)`).
 /// - On pre-send abort or definite channel rejection (`remote_order_unknown == false`), call
 ///   [`SpendReservationGuard::refund_definite_rejection`] to restore the budget.
-/// - On `Submitted` or `RemoteOrderUnknown`, call [`SpendReservationGuard::commit`] — budget is
-///   NEVER refunded on `RemoteOrderUnknown`!
+/// - On `Submitted` or `RemoteOrderUnknown`, call [`SpendReservationGuard::commit`] or
+///   [`SpendReservationGuard::commit_returning_delta`] — budget is NEVER refunded on
+///   `RemoteOrderUnknown`!
 /// - Dropping an unresolved guard commits fail-closed so budget can never leak back on early return.
 #[derive(Debug, Clone)]
 pub struct SessionSpendBudget {
     inner: Arc<Mutex<SessionSpendBudgetInner>>,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct SessionSpendBudgetInner {
     remaining_wei: U256,
     reserved_wei: U256,
     committed_wei: U256,
+    next_reservation_id: u64,
+    nonce_slots: BTreeMap<NonceSpendSlotKey, NonceSpendSlotState>,
 }
 
 impl SessionSpendBudget {
@@ -445,6 +490,8 @@ impl SessionSpendBudget {
                 remaining_wei: initial_remaining_wei,
                 reserved_wei: U256::ZERO,
                 committed_wei: U256::ZERO,
+                next_reservation_id: 1,
+                nonce_slots: BTreeMap::new(),
             })),
         }
     }
@@ -459,6 +506,15 @@ impl SessionSpendBudget {
 
     pub fn committed_wei(&self) -> U256 {
         lock_budget(&self.inner).committed_wei
+    }
+
+    /// Returns the peak committed spend tracked for a mutually-exclusive nonce slot (`C13.3`).
+    pub fn slot_committed_peak_wei(&self, slot_key: NonceSpendSlotKey) -> U256 {
+        lock_budget(&self.inner)
+            .nonce_slots
+            .get(&slot_key)
+            .map(|s| s.committed_peak_wei)
+            .unwrap_or(U256::ZERO)
     }
 
     /// Atomically reserves `amount_wei` prior to live broadcast, failing closed if insufficient.
@@ -486,20 +542,185 @@ impl SessionSpendBudget {
         Ok(SpendReservationGuard {
             budget: self.clone(),
             amount_wei,
+            slot: None,
             resolved: false,
         })
     }
 
-    fn commit_amount(&self, amount_wei: U256) {
+    /// Atomically reserves marginal-max `amount_wei` for a mutually-exclusive `(signer, target_block,
+    /// nonce)` execution slot (`C13.3`).
+    ///
+    /// Physically at most ONE transaction can execute on-chain for `(signer, target_block, nonce)`,
+    /// so competing bundles sharing the same slot only draw `amount_wei.saturating_sub(existing_peak)`
+    /// from `remaining_wei`, while strictly enforcing the overall session spend cap!
+    pub fn try_reserve_for_nonce_slot(
+        &self,
+        slot_key: NonceSpendSlotKey,
+        amount_wei: U256,
+    ) -> Result<SpendReservationGuard, LiveSafetyViolation> {
+        let mut g = lock_budget(&self.inner);
+        let old_total = g
+            .nonce_slots
+            .get(&slot_key)
+            .map(NonceSpendSlotState::total_wei)
+            .unwrap_or(U256::ZERO);
+        let new_total = old_total.max(amount_wei);
+        let marginal_delta = new_total.saturating_sub(old_total);
+        if marginal_delta > g.remaining_wei {
+            let max_spend = g
+                .remaining_wei
+                .saturating_add(g.reserved_wei)
+                .saturating_add(g.committed_wei);
+            let would_be = g
+                .committed_wei
+                .saturating_add(g.reserved_wei)
+                .saturating_add(marginal_delta);
+            return Err(LiveSafetyViolation::SessionSpendBudgetExceeded {
+                cumulative_plus_worst_wei: would_be,
+                max_spend_wei: max_spend,
+            });
+        }
+        let res_id = g.next_reservation_id;
+        g.next_reservation_id = g.next_reservation_id.saturating_add(1);
+        g.remaining_wei = g.remaining_wei.saturating_sub(marginal_delta);
+        g.reserved_wei = g.reserved_wei.saturating_add(marginal_delta);
+        let slot = g.nonce_slots.entry(slot_key).or_default();
+        slot.active_reservations.insert(res_id, amount_wei);
+        Ok(SpendReservationGuard {
+            budget: self.clone(),
+            amount_wei,
+            slot: Some((slot_key, res_id)),
+            resolved: false,
+        })
+    }
+
+    fn commit_amount(&self, amount_wei: U256) -> U256 {
         let mut g = lock_budget(&self.inner);
         g.reserved_wei = g.reserved_wei.saturating_sub(amount_wei);
         g.committed_wei = g.committed_wei.saturating_add(amount_wei);
+        amount_wei
+    }
+
+    fn commit_slot_reservation(&self, slot_key: NonceSpendSlotKey, res_id: u64) -> U256 {
+        let mut g = lock_budget(&self.inner);
+        let (delta_committed, should_remove) = {
+            let Some(slot) = g.nonce_slots.get_mut(&slot_key) else {
+                return U256::ZERO;
+            };
+            let Some(amount_wei) = slot.active_reservations.remove(&res_id) else {
+                return U256::ZERO;
+            };
+            let old_committed = slot.committed_peak_wei;
+            slot.committed_peak_wei = slot.committed_peak_wei.max(amount_wei);
+            let delta = slot.committed_peak_wei.saturating_sub(old_committed);
+            let remove =
+                slot.is_empty() || (slot.finalized_confirmed && slot.active_reservations.is_empty());
+            (delta, remove)
+        };
+        g.reserved_wei = g.reserved_wei.saturating_sub(delta_committed);
+        g.committed_wei = g.committed_wei.saturating_add(delta_committed);
+        if should_remove {
+            g.nonce_slots.remove(&slot_key);
+        }
+        delta_committed
     }
 
     fn refund_amount(&self, amount_wei: U256) {
         let mut g = lock_budget(&self.inner);
         g.reserved_wei = g.reserved_wei.saturating_sub(amount_wei);
         g.remaining_wei = g.remaining_wei.saturating_add(amount_wei);
+    }
+
+    fn refund_slot_reservation(&self, slot_key: NonceSpendSlotKey, res_id: u64) {
+        let mut g = lock_budget(&self.inner);
+        let (refund_delta, should_remove) = {
+            let Some(slot) = g.nonce_slots.get_mut(&slot_key) else {
+                return;
+            };
+            let old_reserved = slot.reserved_wei();
+            if slot.active_reservations.remove(&res_id).is_none() {
+                return;
+            }
+            let new_reserved = slot.reserved_wei();
+            let delta = old_reserved.saturating_sub(new_reserved);
+            let remove =
+                slot.is_empty() || (slot.finalized_confirmed && slot.active_reservations.is_empty());
+            (delta, remove)
+        };
+        g.reserved_wei = g.reserved_wei.saturating_sub(refund_delta);
+        g.remaining_wei = g.remaining_wei.saturating_add(refund_delta);
+        if should_remove {
+            g.nonce_slots.remove(&slot_key);
+        }
+    }
+
+    /// Reconciles tracked `(signer, target_block, nonce)` slots against a newly observed canonical
+    /// head block and authoritative on-chain pending nonce (`C13.3`):
+    /// - Confirmed slots (`nonce < onchain_pending_nonce`): stay permanently committed and are
+    ///   pruned once no in-flight reservations remain.
+    /// - Missed-block slots (`target_block <= head_block && nonce >= onchain_pending_nonce`):
+    ///   refund their peak committed spend back into `remaining_wei` (conserving any still
+    ///   in-flight reservations until they settle) and return the exact wei refunded.
+    pub fn reconcile_nonce_slots(
+        &self,
+        signer: Address,
+        head_block: u64,
+        onchain_pending_nonce: u64,
+    ) -> U256 {
+        let mut g = lock_budget(&self.inner);
+        let keys: Vec<NonceSpendSlotKey> = g
+            .nonce_slots
+            .keys()
+            .copied()
+            .filter(|k| k.signer == signer)
+            .collect();
+        let mut total_refunded = U256::ZERO;
+        for key in keys {
+            if key.nonce < onchain_pending_nonce {
+                let should_remove = if let Some(slot) = g.nonce_slots.get_mut(&key) {
+                    slot.finalized_confirmed = true;
+                    slot.active_reservations.is_empty()
+                } else {
+                    false
+                };
+                if should_remove {
+                    g.nonce_slots.remove(&key);
+                }
+            } else if key.target_block <= head_block {
+                let (old_committed, old_reserved, new_reserved, refund_now, should_remove) = {
+                    let Some(slot) = g.nonce_slots.get_mut(&key) else {
+                        continue;
+                    };
+                    let old_committed = slot.committed_peak_wei;
+                    let old_total = slot.total_wei();
+                    let old_reserved = slot.reserved_wei();
+                    slot.committed_peak_wei = U256::ZERO;
+                    let new_total = slot.total_wei();
+                    let new_reserved = slot.reserved_wei();
+                    let refund_now = old_total.saturating_sub(new_total);
+                    (
+                        old_committed,
+                        old_reserved,
+                        new_reserved,
+                        refund_now,
+                        slot.is_empty(),
+                    )
+                };
+                let committed_drop = old_committed.min(g.committed_wei);
+                g.committed_wei = g.committed_wei.saturating_sub(committed_drop);
+                g.reserved_wei = g
+                    .reserved_wei
+                    .saturating_sub(old_reserved)
+                    .saturating_add(new_reserved);
+                let actual_refund = refund_now.min(committed_drop);
+                g.remaining_wei = g.remaining_wei.saturating_add(actual_refund);
+                total_refunded = total_refunded.saturating_add(actual_refund);
+                if should_remove {
+                    g.nonce_slots.remove(&key);
+                }
+            }
+        }
+        total_refunded
     }
 
     /// Refunds committed spend for dropped/missed-block orders that were never included on-chain.
@@ -517,11 +738,12 @@ impl SessionSpendBudget {
     }
 }
 
-/// RAII token for an atomically reserved session spend slice (`P0-12`).
+/// RAII token for an atomically reserved session spend slice (`P0-12` + `C13.3`).
 #[derive(Debug)]
 pub struct SpendReservationGuard {
     budget: SessionSpendBudget,
     amount_wei: U256,
+    slot: Option<(NonceSpendSlotKey, u64)>,
     resolved: bool,
 }
 
@@ -531,10 +753,22 @@ impl SpendReservationGuard {
     }
 
     /// Permanently commits the reserved spend (used on `Submitted` AND `RemoteOrderUnknown`).
-    pub fn commit(mut self) {
+    pub fn commit(self) {
+        let _ = self.commit_returning_delta();
+    }
+
+    /// Permanently commits the reserved spend and returns the exact marginal wei newly added to
+    /// `committed_wei` (equals `amount_wei` for non-slot reservations, or the marginal peak delta
+    /// for shared `(signer, target_block, nonce)` slots).
+    pub fn commit_returning_delta(mut self) -> U256 {
         if !self.resolved {
             self.resolved = true;
-            self.budget.commit_amount(self.amount_wei);
+            match self.slot {
+                Some((slot_key, res_id)) => self.budget.commit_slot_reservation(slot_key, res_id),
+                None => self.budget.commit_amount(self.amount_wei),
+            }
+        } else {
+            U256::ZERO
         }
     }
 
@@ -542,7 +776,10 @@ impl SpendReservationGuard {
     pub fn refund_definite_rejection(mut self) {
         if !self.resolved {
             self.resolved = true;
-            self.budget.refund_amount(self.amount_wei);
+            match self.slot {
+                Some((slot_key, res_id)) => self.budget.refund_slot_reservation(slot_key, res_id),
+                None => self.budget.refund_amount(self.amount_wei),
+            }
         }
     }
 }
@@ -551,7 +788,14 @@ impl Drop for SpendReservationGuard {
     fn drop(&mut self) {
         if !self.resolved {
             self.resolved = true;
-            self.budget.commit_amount(self.amount_wei);
+            match self.slot {
+                Some((slot_key, res_id)) => {
+                    let _ = self.budget.commit_slot_reservation(slot_key, res_id);
+                }
+                None => {
+                    let _ = self.budget.commit_amount(self.amount_wei);
+                }
+            }
         }
     }
 }
@@ -925,5 +1169,91 @@ mod tests {
         // Subsequent refund on zero committed_wei returns zero cleanly.
         assert_eq!(budget.refund_committed_spend(slice), U256::ZERO);
         assert_eq!(budget.remaining_wei(), initial);
+    }
+
+    #[test]
+    fn c13_3_marginal_max_spend_per_nonce_slot_and_missed_block_refund() {
+        let signer = Address::repeat_byte(0xaa);
+        let slot = NonceSpendSlotKey {
+            signer,
+            target_block: 26_740_100,
+            nonce: 42,
+        };
+        let cap = U256::from(60_000_000_000_000_000u128); // 0.06 ETH
+        let c03 = U256::from(30_000_000_000_000_000u128); // 0.03 ETH
+        let c05 = U256::from(50_000_000_000_000_000u128); // 0.05 ETH
+        let c04 = U256::from(40_000_000_000_000_000u128); // 0.04 ETH
+        let c07 = U256::from(70_000_000_000_000_000u128); // 0.07 ETH
+        let budget = SessionSpendBudget::new(cap);
+
+        // 1. Wave 1 (0.03 ETH) -> charges 0.03 ETH.
+        let g1 = budget
+            .try_reserve_for_nonce_slot(slot, c03)
+            .expect("reserve 0.03");
+        assert_eq!(budget.reserved_wei(), c03);
+        assert_eq!(budget.remaining_wei(), cap - c03);
+        assert_eq!(g1.commit_returning_delta(), c03);
+        assert_eq!(budget.committed_wei(), c03);
+        assert_eq!(budget.reserved_wei(), U256::ZERO);
+
+        // 2. Wave 2 (0.05 ETH) on SAME (signer, target_block, nonce) -> charges ONLY +0.02 ETH!
+        let g2 = budget
+            .try_reserve_for_nonce_slot(slot, c05)
+            .expect("reserve 0.05");
+        assert_eq!(budget.reserved_wei(), c05 - c03);
+        assert_eq!(budget.remaining_wei(), cap - c05);
+        assert_eq!(g2.commit_returning_delta(), c05 - c03);
+        assert_eq!(budget.committed_wei(), c05);
+        assert_eq!(budget.reserved_wei(), U256::ZERO);
+
+        // 3. Wave 3 (0.04 ETH) on SAME slot -> charges 0 marginal delta (peak remains 0.05 ETH, NOT 0.12 ETH)!
+        let g3 = budget
+            .try_reserve_for_nonce_slot(slot, c04)
+            .expect("reserve 0.04");
+        assert_eq!(budget.reserved_wei(), U256::ZERO);
+        assert_eq!(budget.remaining_wei(), cap - c05);
+        assert_eq!(g3.commit_returning_delta(), U256::ZERO);
+        assert_eq!(budget.committed_wei(), c05);
+        assert_eq!(budget.slot_committed_peak_wei(slot), c05);
+
+        // 4. Wave 4 (0.07 ETH) exceeds cap (0.06 ETH) -> fails closed!
+        let err = budget
+            .try_reserve_for_nonce_slot(slot, c07)
+            .expect_err("0.07 ETH must exceed 0.06 ETH cap");
+        assert!(matches!(
+            err,
+            LiveSafetyViolation::SessionSpendBudgetExceeded { .. }
+        ));
+        assert_eq!(budget.committed_wei(), c05);
+        assert_eq!(budget.remaining_wei(), cap - c05);
+
+        // 5. Missed block reconciliation refunds the exact 0.05 ETH peak back to remaining_wei!
+        let refunded = budget.reconcile_nonce_slots(signer, slot.target_block, slot.nonce);
+        assert_eq!(refunded, c05);
+        assert_eq!(budget.committed_wei(), U256::ZERO);
+        assert_eq!(budget.reserved_wei(), U256::ZERO);
+        assert_eq!(budget.remaining_wei(), cap);
+
+        // 6. Concurrent peak reservation definite rejection restores only the marginal delta!
+        let ga = budget
+            .try_reserve_for_nonce_slot(slot, c03)
+            .expect("reserve a");
+        let gb = budget
+            .try_reserve_for_nonce_slot(slot, c05)
+            .expect("reserve b");
+        assert_eq!(budget.reserved_wei(), c05);
+        assert_eq!(ga.commit_returning_delta(), c03);
+        assert_eq!(budget.committed_wei(), c03);
+        assert_eq!(budget.reserved_wei(), c05 - c03);
+        gb.refund_definite_rejection();
+        assert_eq!(budget.committed_wei(), c03);
+        assert_eq!(budget.reserved_wei(), U256::ZERO);
+        assert_eq!(budget.remaining_wei(), cap - c03);
+
+        // 7. Confirmed nonce reconciliation keeps committed spend permanently (0 refund)!
+        let conf_refund = budget.reconcile_nonce_slots(signer, slot.target_block, slot.nonce + 1);
+        assert_eq!(conf_refund, U256::ZERO);
+        assert_eq!(budget.committed_wei(), c03);
+        assert_eq!(budget.remaining_wei(), cap - c03);
     }
 }

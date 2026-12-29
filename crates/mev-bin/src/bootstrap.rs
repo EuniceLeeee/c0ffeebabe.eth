@@ -17356,6 +17356,7 @@ mod tests {
             victim_tx_hashes: vec![hint_hash_from_json],
             target_channels: vec![WaveChannelKind::MevShare, WaveChannelKind::BuilderBundle],
             requires_victim_context: true,
+            overlay_builder_stream: None,
         };
 
         let cand = WaveCandidate {
@@ -17454,6 +17455,7 @@ mod tests {
             victim_tx_hashes: Vec::new(),
             target_channels: vec![WaveChannelKind::MevShare],
             requires_victim_context: true,
+            overlay_builder_stream: None,
         };
         let mut cand_missing = cand.clone();
         cand_missing.seq = 43;
@@ -17759,6 +17761,7 @@ mod tests {
             victim_tx_hashes: vec![victim_hash],
             target_channels: vec![WaveChannelKind::MevShare, WaveChannelKind::BuilderBundle],
             requires_victim_context: true,
+            overlay_builder_stream: None,
         };
 
         let cand1 = WaveCandidate {

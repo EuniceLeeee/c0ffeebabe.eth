@@ -426,11 +426,25 @@ mod tests {
                 SubmissionChannelKind::MevShare,
             ],
             requires_victim_context: true,
+            overlay_builder_stream: None,
         };
         let ctx_json = serde_json::to_string(&ctx).expect("serialize SubmissionContext");
+        assert!(
+            !ctx_json.contains("overlayBuilderStream"),
+            "None overlay_builder_stream should be omitted via skip_serializing_if"
+        );
         let ctx_back: SubmissionContext =
             serde_json::from_str(&ctx_json).expect("deserialize SubmissionContext");
         assert_eq!(ctx_back, ctx);
+
+        let mut overlay_ctx = ctx.clone();
+        overlay_ctx.overlay_builder_stream = Some("titan-eu".to_string());
+        let overlay_json =
+            serde_json::to_string(&overlay_ctx).expect("serialize overlay SubmissionContext");
+        assert!(overlay_json.contains("\"overlayBuilderStream\":\"titan-eu\""));
+        let overlay_back: SubmissionContext =
+            serde_json::from_str(&overlay_json).expect("deserialize overlay SubmissionContext");
+        assert_eq!(overlay_back, overlay_ctx);
 
         let qv = QuoteVersionSyncSnapshot {
             venue_versions: std::collections::BTreeMap::from([("v1".into(), 2)]),

@@ -51,6 +51,11 @@ pub struct SubmissionContext {
     /// (fail-closed if victim raw txs / hashes are absent).
     #[serde(default)]
     pub requires_victim_context: bool,
+    /// When `Some(stream)`, this wave depends on private builder PropAMM state from `stream`
+    /// (e.g. `"titan-eu"` or `"bombora"`) and MUST fail-closed route EXCLUSIVELY to matching
+    /// origin builder endpoint(s) even when `requires_victim_context == true` (`C13.3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub overlay_builder_stream: Option<String>,
 }
 
 /// Settled profitable wave candidate entering [`WaveSink`].

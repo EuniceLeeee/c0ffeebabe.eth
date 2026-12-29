@@ -67,6 +67,7 @@ use mev_graph_enum::{
 };
 use mev_revm::exec_facts::{
     parse_address_strict, parse_b256_strict, CanonicalStateDiff, OverlayFreshnessQuery,
+    PropAmmOverlayQuote, PropAmmPublishInput, PropAmmPublishedOverlay, WitnessCacheEpochToken,
 };
 use mev_revm::revm_core::{
     hot_pool_threads, process_rss_kb, BatchExecAccounting, R3aFrameSession, RevmCoreInner,
@@ -105,8 +106,9 @@ use crate::r2_overlay::probe_exec::R2ExecutionMetadata;
 use crate::r2_overlay::{
     build_botvm_execute_calldata, is_excluded_expansion_address,
     merge_r2_overrides_with_state_diff, parse_canonical_hex_diff, resolve_aligned_fee_recipient,
-    resolve_canonical_fee_recipient_address, CommittedBlockBundle, R2ProbeBatchRequest,
-    StateStreamAddressIndex, DEFAULT_MAX_R2_PROBE_EDGES, DEFAULT_SELF_HEAL_DRIFT_BPS,
+    resolve_canonical_fee_recipient_address, CommittedBlockBundle, QuoteDependencySet,
+    QuoteDependencyValidationRequest, R2ProbeBatchRequest, StateStreamAddressIndex,
+    DEFAULT_MAX_R2_PROBE_EDGES, DEFAULT_SELF_HEAL_DRIFT_BPS,
 };
 use crate::ready::{
     ClaimInstanceRow, LoadedReadyRuntime, ProgramBindingEntry, ReadyEdgeMeta, WETH_ADDRESS,
@@ -599,6 +601,12 @@ pub struct FrameR2QuoteBundle {
     pub raw_disabled_edge_ids: BTreeSet<String>,
     pub ownership: FrameEdgeOwnership,
     pub touched_accounts_by_edge: HashMap<String, Vec<Address>>,
+    /// Victim-touched candidate edges identified during victim R1 -> TouchIndex/AddressIndex
+    /// expansion (`P0-08` + `C13.3` Pass B exclusion).
+    pub victim_touched_edge_ids: BTreeSet<String>,
+    /// All contract/pool addresses touched during victim R1 simulation & logs (`P0-08` + `C13.3`:
+    /// ensures even standby PropAMM pools mutated by the victim NEVER reuse pre-victim overlay quotes!).
+    pub victim_touched_addresses: BTreeSet<Address>,
     pub r2_quote_facts: Vec<RecordedR2QuoteFact>,
     pub r2_probed_count: usize,
     pub r2_cap_hits: usize,
@@ -624,6 +632,8 @@ impl Default for FrameR2QuoteBundle {
                 suppressed_ever_priced_diff_edge_ids: BTreeSet::new(),
             },
             touched_accounts_by_edge: HashMap::new(),
+            victim_touched_edge_ids: BTreeSet::new(),
+            victim_touched_addresses: BTreeSet::new(),
             r2_quote_facts: Vec::new(),
             r2_probed_count: 0,
             r2_cap_hits: 0,
@@ -3909,6 +3919,123 @@ struct EmittedWaveSnapshot {
     cycle_exec_facts: Vec<RecordedCycleExecutionFact>,
 }
 
+enum BuiltFrameOverlay {
+    Slots(mev_graph_enum::FrameSlotOverlayLayer),
+    Legacy(mev_graph_enum::FrameOverlayLayer),
+    BlockScan,
+}
+
+struct BuiltOverlayArtifacts {
+    built: BuiltFrameOverlay,
+    active_quote_map: HashMap<String, (U256, U256)>,
+    effective_disabled: BTreeSet<String>,
+    frame_extra_marks: BTreeMap<Address, mev_contracts::TokenMarkRate>,
+    enum_overlay_us: u64,
+}
+
+fn build_frame_overlay_for_bundle(
+    table: &UnifiedEnumTable,
+    r2_bundle: &FrameR2QuoteBundle,
+    self_heal_disabled_set: &BTreeSet<String>,
+    has_overlay: bool,
+) -> Result<BuiltOverlayArtifacts, String> {
+    if !has_overlay {
+        return Ok(BuiltOverlayArtifacts {
+            built: BuiltFrameOverlay::BlockScan,
+            active_quote_map: HashMap::new(),
+            effective_disabled: BTreeSet::new(),
+            frame_extra_marks: BTreeMap::new(),
+            enum_overlay_us: 0,
+        });
+    }
+    let ov_t0 = Instant::now();
+    if let Some(slot_input) =
+        try_build_frame_slot_overlay_input(table, r2_bundle, self_heal_disabled_set)
+    {
+        let slot_ov = table.build_frame_overlay_from_slots(&slot_input)?;
+        let ov_us = u64::try_from(ov_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let mut active_map = HashMap::with_capacity(slot_ov.admitted_edges.len());
+        for adm in &slot_ov.admitted_edges {
+            if let Some(eid) = table.slot_edge_id(adm.slot) {
+                active_map.insert(eid.to_string(), (adm.amount_in, adm.amount_out));
+            }
+        }
+        let eff_dis: BTreeSet<String> = slot_ov
+            .effective_disabled_slots
+            .iter()
+            .filter_map(|&slot| table.slot_edge_id(slot).map(str::to_string))
+            .collect();
+        Ok(BuiltOverlayArtifacts {
+            built: BuiltFrameOverlay::Slots(slot_ov),
+            active_quote_map: active_map,
+            effective_disabled: eff_dis,
+            frame_extra_marks: BTreeMap::new(),
+            enum_overlay_us: ov_us,
+        })
+    } else {
+        let ov = table.build_frame_overlay(&FrameOverlayInput {
+            active_quotes: r2_bundle.active_quotes.clone(),
+            passive_quotes: r2_bundle.passive_quotes.clone(),
+            withdrawn_edge_ids: r2_bundle.withdrawn_edge_ids.clone(),
+            suppressed_ever_priced_diff_edge_ids: r2_bundle
+                .suppressed_ever_priced_diff_edge_ids
+                .clone(),
+            self_heal_disabled_edge_ids: self_heal_disabled_set.clone(),
+            raw_disabled_edge_ids: r2_bundle.raw_disabled_edge_ids.clone(),
+            include_execution_resources: false,
+        })?;
+        let ov_us = u64::try_from(ov_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        let mut active_map = HashMap::with_capacity(ov.admitted_edges.len());
+        for adm in &ov.admitted_edges {
+            active_map.insert(adm.edge_id.clone(), (adm.amount_in, adm.amount_out));
+        }
+        let eff_dis = ov.effective_disabled.clone();
+        let extra_marks = ov.extra_marks.clone();
+        Ok(BuiltOverlayArtifacts {
+            built: BuiltFrameOverlay::Legacy(ov),
+            active_quote_map: active_map,
+            effective_disabled: eff_dis,
+            frame_extra_marks: extra_marks,
+            enum_overlay_us: ov_us,
+        })
+    }
+}
+
+struct VictimOverlayBoostContext<'a> {
+    task: &'a OpportunityTask,
+    bundle: &'a Arc<CommittedBlockBundle>,
+    table: &'a Arc<UnifiedEnumTable>,
+    r2_bundle_a: &'a FrameR2QuoteBundle,
+    victim_state_diff: &'a CanonicalStateDiff,
+    self_heal_disabled_set: &'a BTreeSet<String>,
+    sub_ctx: &'a SubmissionContext,
+    stream_name: &'a str,
+    seq: u64,
+    target_block: u64,
+    victim_tx8: Option<&'a str>,
+    target_env: &'a WireTargetEnv,
+    funding_ids: &'a [u32],
+    funding_empty: bool,
+    effective_max_hops: usize,
+    profile: &'a SourceExecutionProfile,
+    task_priority_tier: ComputePriorityTier,
+    task_stream_weight: u32,
+    quote_expiry_ms: u64,
+    frame_deadline_ms: u64,
+    received_at_ms: u64,
+    eval_started_at_ms: u64,
+    pass_a_emitted_net_wei: U256,
+}
+
+#[derive(Default)]
+struct VictimOverlayBoostOutcome {
+    waves_submitted: u64,
+    enum_cycles_found: usize,
+    selected_seat_count: usize,
+    sized_cycle_count: usize,
+    best_emitted: Option<(SettledWaveResult, WaveDisposition, U256)>,
+}
+
 fn try_build_frame_slot_overlay_input(
     table: &UnifiedEnumTable,
     r2_bundle: &FrameR2QuoteBundle,
@@ -5406,28 +5533,14 @@ impl UnifiedOpportunityEvaluator {
             .unwrap_or_default();
         merge_canonical_state_diffs(&mut effective_state_diff, &r1.state_diff);
 
-        let mut out = FrameR2QuoteBundle::default();
-
-        // Read fresh Bucket B passive overlay quotes ONLY for non-victim-touched context edges
-        // (P0-08: pre-victim passive quotes MUST NEVER be used for victim-touched edges!).
-        if let Some(ov) = ctx.r2_overlay.read_fresh_overlay_validated(
-            None,
-            &OverlayFreshnessQuery {
-                head_number: bundle.snapshot.block_number,
-                head_hash: bundle.snapshot.block_hash,
-                graph_generation: bundle.snapshot.graph_generation,
-                now_ms: ctx.clock.now_unix_ms(),
-                max_age_ms: Some(1_500),
-                require_trusted_metadata: false,
-            },
-        ) {
-            for q in &ov.quotes {
-                if !candidate_edges.contains(&q.edge_id) {
-                    out.passive_quotes
-                        .push(EdgeQuote::new(q.edge_id.clone(), q.amount_in, q.amount_out));
-                }
-            }
-        }
+        // C13.3 Part 5.1: Decontaminated Pass A runs strictly on pure public-pool state
+        // (`passive_quotes = empty`, `state_diff = victim_r1.state_diff`), recording exact
+        // victim-touched `candidate_edges` & `all_touched_addrs` for Pass B's P0-08 exclusion!
+        let mut out = FrameR2QuoteBundle {
+            victim_touched_edge_ids: candidate_edges.clone(),
+            victim_touched_addresses: all_touched_addrs,
+            ..FrameR2QuoteBundle::default()
+        };
 
         // Split victim-touched candidate edges into registered R2 probes (lock-free read from
         // `CommittedBlockBundle`) vs unprobed/capped edges.
@@ -6688,6 +6801,811 @@ impl UnifiedOpportunityEvaluator {
         }
         ctx.telemetry.record_wave_disposition(disp)?;
         Ok(())
+    }
+
+    /// `C13.3` Part 4 (R-14): Publishes a fresh `StateStream` R2 overlay snapshot atomically into
+    /// `GuardedOverlayStore` via `publish_overlay_guarded`, bound to the pre-R2 witness epoch token,
+    /// `bundle.execution_epoch`, and live `QuoteVersionTracker` venue/shared-state versions.
+    #[allow(clippy::too_many_arguments)]
+    fn publish_state_stream_r2_overlay(
+        &self,
+        bundle: &CommittedBlockBundle,
+        frame: &StreamFrameSnapshot,
+        parsed_state_diff: &CanonicalStateDiff,
+        r2_bundle: &FrameR2QuoteBundle,
+        target_block: u64,
+        expected_witness_epoch: WitnessCacheEpochToken,
+        cancel_flag: &AtomicBool,
+        ctx: &OpportunityEvalContext<'_>,
+    ) {
+        if r2_bundle.r2_cancelled
+            || r2_bundle.active_quotes.is_empty()
+            || cancel_flag.load(Ordering::Acquire)
+        {
+            return;
+        }
+        let now_ms = ctx.clock.now_unix_ms();
+
+        let mut disabled_edge_ids = r2_bundle.raw_disabled_edge_ids.clone();
+        disabled_edge_ids.extend(r2_bundle.withdrawn_edge_ids.iter().cloned());
+        disabled_edge_ids.extend(
+            r2_bundle
+                .suppressed_ever_priced_diff_edge_ids
+                .iter()
+                .cloned(),
+        );
+
+        let quotes: Vec<PropAmmOverlayQuote> = r2_bundle
+            .active_quotes
+            .iter()
+            .filter(|q| {
+                !q.amount_in.is_zero()
+                    && !q.amount_out.is_zero()
+                    && !disabled_edge_ids.contains(&q.edge_id)
+            })
+            .map(|q| PropAmmOverlayQuote {
+                edge_id: q.edge_id.clone(),
+                amount_in: q.amount_in,
+                amount_out: q.amount_out,
+            })
+            .collect();
+        if quotes.is_empty() {
+            return;
+        }
+
+        let active_edge_ids: Vec<String> = quotes.iter().map(|q| q.edge_id.clone()).collect();
+        let dep_addrs = ctx.r2_overlay.collect_wave_dependency_addresses(
+            bundle,
+            &active_edge_ids,
+            &r2_bundle.touched_accounts_by_edge,
+        );
+        let tracked = ctx
+            .r2_overlay
+            .overlay_store()
+            .with_tracker(&frame.stream_name, |tracker| {
+                if !tracker.is_connected() || tracker.connection_epoch() != frame.connection_epoch {
+                    return None;
+                }
+                let pinned_venue_versions = tracker.active_venue_versions_map();
+                let mut shared_state_versions = tracker.active_shared_versions_map();
+                for addr in &dep_addrs {
+                    shared_state_versions
+                        .entry(*addr)
+                        .or_insert_with(|| tracker.shared_state_version_or_sentinel(*addr));
+                }
+                Some((pinned_venue_versions, shared_state_versions))
+            })
+            .flatten();
+        let Some((pinned_venue_versions, shared_state_versions)) = tracked else {
+            return;
+        };
+
+        // Fail closed if any quote's owning venue key is no longer active in live tracker.
+        for q in &quotes {
+            if let Some(vks) = r2_bundle.ownership.venue_keys_by_edge.get(&q.edge_id) {
+                if vks.iter().any(|vk| !pinned_venue_versions.contains_key(vk)) {
+                    return;
+                }
+            }
+        }
+
+        let mut earliest_expires_at_ms =
+            if frame.earliest_expires_at_ms.is_finite() && frame.earliest_expires_at_ms > 0.0 {
+                frame.earliest_expires_at_ms.floor() as u64
+            } else {
+                0
+            };
+        let mut venue_expires_at_ms: BTreeMap<String, u64> = BTreeMap::new();
+        let mut venue_input_digests: BTreeMap<String, B256> = BTreeMap::new();
+        for v in &frame.venues {
+            let exp = if v.expires_at_ms.is_finite() && v.expires_at_ms > 0.0 {
+                v.expires_at_ms.floor() as u64
+            } else {
+                earliest_expires_at_ms
+            };
+            venue_expires_at_ms.insert(v.venue_key.clone(), exp);
+            if exp > 0 && (earliest_expires_at_ms == 0 || exp < earliest_expires_at_ms) {
+                earliest_expires_at_ms = exp;
+            }
+            if !v.input_digest.is_empty() {
+                venue_input_digests
+                    .insert(v.venue_key.clone(), keccak256(v.input_digest.as_bytes()));
+            }
+        }
+        if let Some(ref pairs) = frame.venue_input_digests {
+            for (vk, d) in pairs {
+                if !d.is_empty() {
+                    venue_input_digests
+                        .entry(vk.clone())
+                        .or_insert_with(|| keccak256(d.as_bytes()));
+                }
+            }
+        }
+        if earliest_expires_at_ms <= now_ms {
+            return;
+        }
+
+        let active_venue_count = if frame.active_venue_count > 0 {
+            frame.active_venue_count
+        } else if !frame.venues.is_empty() {
+            frame.venues.len()
+        } else {
+            pinned_venue_versions.len()
+        };
+        if active_venue_count == 0 {
+            return;
+        }
+
+        let aligned_fee = resolve_aligned_fee_recipient(FeeRecipientSpec::DefaultCoinbase, frame);
+        let state_diff_digest = parse_b256_strict(&frame.state_diff_digest)
+            .unwrap_or_else(|| parsed_state_diff.compute_full_digest());
+        let resolved_target_block = frame.target_block.unwrap_or(target_block);
+
+        let input = PropAmmPublishInput {
+            resp_ok: true,
+            overlay: PropAmmPublishedOverlay {
+                stream_name: frame.stream_name.clone(),
+                connection_epoch: frame.connection_epoch,
+                snapshot_seq: frame.seq,
+                head_number: bundle.snapshot.block_number,
+                head_hash: bundle.snapshot.block_hash,
+                target_block: resolved_target_block,
+                target_slot: frame.target_slot,
+                graph_generation: bundle.snapshot.graph_generation,
+                fee_recipient: aligned_fee,
+                has_trusted_metadata: frame.has_trusted_metadata,
+                state_diff_digest,
+                merged_state_diff: parsed_state_diff.clone(),
+                quotes,
+                disabled_edge_ids,
+                published_at_ms: now_ms,
+                earliest_expires_at_ms,
+                venue_expires_at_ms,
+                venue_input_digests,
+                venue_keys_by_edge_id: r2_bundle.ownership.venue_keys_by_edge.clone(),
+                active_venue_count,
+                execution_epoch: bundle.execution_epoch,
+                pinned_venue_versions,
+                shared_state_versions,
+            },
+        };
+        let _ = ctx.r2_overlay.publish_overlay_guarded(
+            input,
+            expected_witness_epoch,
+            cancel_flag,
+            ctx.clock,
+        );
+    }
+
+    /// `C13.3` Part 5.2: Per-stream PropAMM boost Pass B for `PublicMempool` direct-to-builder
+    /// victim backrun bundles (`target_channels == [BuilderBundle]` && `!victim_raw_txs.is_empty()`).
+    ///
+    /// Reuses Pass A's post-victim R2 quotes (0 extra R1, 0 extra R2), evaluates each fresh
+    /// `StateStream` overlay independently (NEVER mixing streams!), merges `ov.merged_state_diff`
+    /// FIRST then `victim_r1.state_diff` ON TOP, and enforces all 3 mandatory emission gates plus
+    /// fail-closed `overlay_builder_stream = Some(ov.stream_name)` routing.
+    fn run_victim_overlay_boost_passes(
+        &self,
+        p: &VictimOverlayBoostContext<'_>,
+        ctx: &OpportunityEvalContext<'_>,
+    ) -> Result<VictimOverlayBoostOutcome, String> {
+        const PASS_B_MIN_REMAINING_BUDGET_MS: u64 = 15;
+        const PASS_B_OVERLAY_MAX_AGE_MS: u64 = 500;
+        const PASS_B_MAX_HOPS_CAP: usize = 4;
+
+        if p.sub_ctx.target_channels.as_slice() != [WaveChannelKind::BuilderBundle]
+            || p.sub_ctx.victim_raw_txs.is_empty()
+            || p.r2_bundle_a.active_quotes.is_empty()
+            || p.task.cancel_token.load(Ordering::Acquire)
+            || !ctx.r2_overlay.is_context_committed()
+        {
+            return Ok(VictimOverlayBoostOutcome::default());
+        }
+        let Some(compiler) = self.route_compiler.as_ref() else {
+            return Ok(VictimOverlayBoostOutcome::default());
+        };
+        let now_ms = ctx.clock.now_unix_ms();
+        if p.frame_deadline_ms > 0
+            && p.frame_deadline_ms.saturating_sub(now_ms) < PASS_B_MIN_REMAINING_BUDGET_MS
+        {
+            return Ok(VictimOverlayBoostOutcome::default());
+        }
+
+        let fresh_overlays = ctx.r2_overlay.overlay_store().read_fresh_overlays_validated(
+            &OverlayFreshnessQuery {
+                head_number: p.bundle.snapshot.block_number,
+                head_hash: p.bundle.snapshot.block_hash,
+                graph_generation: p.bundle.snapshot.graph_generation,
+                now_ms,
+                max_age_ms: Some(PASS_B_OVERLAY_MAX_AGE_MS),
+                require_trusted_metadata: true,
+            },
+            p.bundle.execution_epoch,
+        );
+        if fresh_overlays.is_empty() {
+            return Ok(VictimOverlayBoostOutcome::default());
+        }
+
+        let victim_active_edge_ids: HashSet<&str> = p
+            .r2_bundle_a
+            .active_quotes
+            .iter()
+            .filter(|q| !q.amount_in.is_zero() && !q.amount_out.is_zero())
+            .map(|q| q.edge_id.as_str())
+            .collect();
+        let topo_index = p.table.topology_index();
+        let mut victim_active_instances: HashSet<&str> = HashSet::new();
+        let mut victim_active_resources: HashSet<&str> = HashSet::new();
+        for eid in &victim_active_edge_ids {
+            if let Some(rec) = topo_index.get_edge(eid) {
+                victim_active_instances.insert(rec.instance_key.as_str());
+                for res in &rec.resources {
+                    victim_active_resources.insert(res.as_str());
+                }
+            }
+        }
+
+        let _ = self.sync_compiler_token_marks(p.bundle, p.table, compiler);
+        self.sizing_engine
+            .settlement_packer()
+            .set_block_quote_overlay_marks(
+                p.bundle.snapshot.block_number,
+                p.bundle.snapshot.block_hash,
+                p.bundle.snapshot.graph_generation,
+                Arc::clone(&p.bundle.snapshot.quote_overlay),
+            );
+
+        let compiler_authority_epoch = p.bundle.execution_epoch.max(1);
+        let pass_b_max_hops = p.effective_max_hops.clamp(2, PASS_B_MAX_HOPS_CAP);
+        let empty_priced_addrs: HashSet<Address> = HashSet::new();
+        let mut compiled_seat_cache_b: HashMap<String, CachedSeatCompileOutcome> = HashMap::new();
+        let mut tpl_hit = 0u32;
+        let mut tpl_cold = 0u32;
+        let mut tpl_us = 0u64;
+        let mut tpl_ms = 0.0f64;
+
+        let mut out = VictimOverlayBoostOutcome::default();
+        for ov in fresh_overlays {
+            let loop_now_ms = ctx.clock.now_unix_ms();
+            if p.task.cancel_token.load(Ordering::Acquire)
+                || (p.frame_deadline_ms > 0
+                    && p.frame_deadline_ms.saturating_sub(loop_now_ms)
+                        < PASS_B_MIN_REMAINING_BUDGET_MS)
+                || loop_now_ms >= ov.earliest_expires_at_ms
+            {
+                continue;
+            }
+
+            // Build Pass B R2 bundle reusing Pass A's post-victim active_quotes & raw_disabled.
+            let mut r2_bundle_b = FrameR2QuoteBundle {
+                active_quotes: p.r2_bundle_a.active_quotes.clone(),
+                passive_quotes: Vec::new(),
+                withdrawn_edge_ids: p.r2_bundle_a.withdrawn_edge_ids.clone(),
+                suppressed_ever_priced_diff_edge_ids: p
+                    .r2_bundle_a
+                    .suppressed_ever_priced_diff_edge_ids
+                    .clone(),
+                raw_disabled_edge_ids: p.r2_bundle_a.raw_disabled_edge_ids.clone(),
+                ownership: FrameEdgeOwnership {
+                    venue_keys_by_edge: ov.venue_keys_by_edge_id.clone(),
+                    priced_edge_ids: BTreeSet::new(),
+                    diff_only_edge_ids: Vec::new(),
+                    ever_priced_edge_ids: BTreeSet::new(),
+                    suppressed_ever_priced_diff_edge_ids: BTreeSet::new(),
+                },
+                touched_accounts_by_edge: p.r2_bundle_a.touched_accounts_by_edge.clone(),
+                victim_touched_edge_ids: p.r2_bundle_a.victim_touched_edge_ids.clone(),
+                victim_touched_addresses: p.r2_bundle_a.victim_touched_addresses.clone(),
+                ..FrameR2QuoteBundle::default()
+            };
+            r2_bundle_b
+                .raw_disabled_edge_ids
+                .extend(ov.disabled_edge_ids.iter().cloned());
+
+            // Inject `ov.quotes` ONLY for edges NOT in victim-touched `candidate_edges` (P0-08),
+            // not disabled, and not conflicting with victim-touched physical pool resources.
+            let mut ov_injected_edge_ids: HashSet<&str> = HashSet::new();
+            for q in &ov.quotes {
+                if q.amount_in.is_zero() || q.amount_out.is_zero() {
+                    continue;
+                }
+                if p.r2_bundle_a.victim_touched_edge_ids.contains(&q.edge_id)
+                    || victim_active_edge_ids.contains(q.edge_id.as_str())
+                    || r2_bundle_b.raw_disabled_edge_ids.contains(&q.edge_id)
+                {
+                    continue;
+                }
+                if let Some(&eidx) = p
+                    .bundle
+                    .snapshot
+                    .static_topology
+                    .edge_index_by_id
+                    .get(&q.edge_id)
+                {
+                    let pool_addr = p.bundle.snapshot.static_topology.edges[eidx].pool_address;
+                    if !pool_addr.is_zero()
+                        && (p
+                            .r2_bundle_a
+                            .victim_touched_addresses
+                            .contains(&pool_addr)
+                            || p.victim_state_diff.accounts.contains_key(&pool_addr))
+                    {
+                        continue;
+                    }
+                }
+                if let Some(rec) = topo_index.get_edge(&q.edge_id) {
+                    if victim_active_instances.contains(rec.instance_key.as_str())
+                        || rec
+                            .resources
+                            .iter()
+                            .any(|r| victim_active_resources.contains(r.as_str()))
+                    {
+                        continue;
+                    }
+                }
+                ov_injected_edge_ids.insert(q.edge_id.as_str());
+                let eq = EdgeQuote::new(q.edge_id.clone(), q.amount_in, q.amount_out);
+                if p.table.is_base_disabled_or_standby(&q.edge_id) {
+                    // Wake up base-disabled / standby PropAMM edges; post-enum filtering enforces
+                    // every cycle contains BOTH a victim-touched edge AND an `ov.quotes` edge.
+                    r2_bundle_b.active_quotes.push(eq);
+                } else {
+                    r2_bundle_b.passive_quotes.push(eq);
+                }
+            }
+            if ov_injected_edge_ids.is_empty() {
+                continue;
+            }
+            for pq in &p.r2_bundle_a.passive_quotes {
+                if !ov_injected_edge_ids.contains(pq.edge_id.as_str())
+                    && !p.r2_bundle_a.victim_touched_edge_ids.contains(&pq.edge_id)
+                    && !r2_bundle_b.raw_disabled_edge_ids.contains(&pq.edge_id)
+                {
+                    r2_bundle_b.passive_quotes.push(pq.clone());
+                }
+            }
+
+            // Merge `ov.merged_state_diff` FIRST, then `victim_r1.state_diff` ON TOP
+            // matching on-chain order `[PropAMM update] -> [Victim tx] -> [Backrun]`.
+            let mut effective_state_diff_b = ov.merged_state_diff.clone();
+            merge_canonical_state_diffs(&mut effective_state_diff_b, p.victim_state_diff);
+
+            let ov_artifacts = build_frame_overlay_for_bundle(
+                p.table,
+                &r2_bundle_b,
+                p.self_heal_disabled_set,
+                true,
+            )?;
+            let enum_deadline_b = ctx
+                .clock
+                .now_unix_ms()
+                .saturating_add(p.profile.enum_budget_ms)
+                .min(p.frame_deadline_ms);
+            let enum_hint_b = FlatExecHint::enum_stage()
+                .with_tier(p.task_priority_tier)
+                .with_stream_weight(p.task_stream_weight)
+                .fast_path();
+            let enum_res_b = match &ov_artifacts.built {
+                BuiltFrameOverlay::Slots(slot_ov) => with_flat_exec_hint(enum_hint_b, || {
+                    UnifiedEnumKernel::enumerate_fast_slots(
+                        p.table,
+                        UnifiedEnumSlotQuery {
+                            overlay: slot_ov,
+                            require_overlay_edge: true,
+                            required_role_mask: 1,
+                            funding_tokens: p.funding_ids,
+                            funding_empty: p.funding_empty,
+                            min_spread_bps: self.config.min_spread_bps,
+                            max_hops: pass_b_max_hops,
+                            allow_repeated_pools: false,
+                            allow_repeated_tokens: false,
+                            allow_protocol_repeats: true,
+                            prefix_pruning_enabled: true,
+                            max_prefix_drawdown_bps: 500.0,
+                            max_results: Some(self.config.raw_search_cap),
+                            threads: self.config.enum_threads,
+                            memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
+                            deadline_at_ms: enum_deadline_b as f64,
+                            cancel_flag: Some(&p.task.cancel_token),
+                            clock: Some(ctx.clock),
+                        },
+                    )
+                })?,
+                BuiltFrameOverlay::Legacy(ov_layer) => with_flat_exec_hint(enum_hint_b, || {
+                    UnifiedEnumKernel::enumerate(
+                        p.table,
+                        UnifiedEnumQuery {
+                            mode: UnifiedEnumMode::OverlayAnchored {
+                                overlay: ov_layer,
+                                require_overlay_edge: true,
+                                required_role_mask: 1,
+                            },
+                            funding_tokens: p.funding_ids,
+                            funding_empty: p.funding_empty,
+                            min_spread_bps: self.config.min_spread_bps,
+                            max_hops: pass_b_max_hops,
+                            allow_repeated_pools: false,
+                            allow_repeated_tokens: false,
+                            allow_protocol_repeats: true,
+                            prefix_pruning_enabled: true,
+                            max_prefix_drawdown_bps: 500.0,
+                            max_results: Some(self.config.raw_search_cap),
+                            threads: self.config.enum_threads,
+                            memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
+                            deadline_at_ms: enum_deadline_b as f64,
+                            cancel_flag: Some(&p.task.cancel_token),
+                            clock: Some(ctx.clock),
+                        },
+                    )
+                })?,
+                BuiltFrameOverlay::BlockScan => continue,
+            };
+            if enum_res_b.cancelled || p.task.cancel_token.load(Ordering::Acquire) {
+                break;
+            }
+            let boost_cycles: Vec<UnifiedEnumCycle> = enum_res_b
+                .cycles
+                .into_iter()
+                .filter(|c| {
+                    c.edge_ids
+                        .iter()
+                        .any(|eid| victim_active_edge_ids.contains(eid.as_str()))
+                        && c.edge_ids
+                            .iter()
+                            .any(|eid| ov_injected_edge_ids.contains(eid.as_str()))
+                })
+                .collect();
+            out.enum_cycles_found = out.enum_cycles_found.max(boost_cycles.len());
+            if boost_cycles.is_empty() {
+                continue;
+            }
+
+            let diff_digest_b = effective_state_diff_b.compute_full_digest();
+            let rejected_pool_instance_keys_b: HashSet<String> = ctx
+                .r2_overlay
+                .probe_executor()
+                .map(|pe| {
+                    pe.rejected_pool_instance_keys_for_scope(
+                        p.bundle.snapshot.block_hash,
+                        p.bundle.snapshot.graph_generation,
+                        diff_digest_b,
+                    )
+                })
+                .unwrap_or_default();
+            let mut touched_instance_keys_b = HashSet::new();
+            for eid in ov_artifacts.active_quote_map.keys() {
+                if let Some(rec) = topo_index.get_edge(eid) {
+                    touched_instance_keys_b.insert(rec.instance_key.clone());
+                }
+            }
+            let seat_res_b = UnifiedSeatSelector::select(&UnifiedSeatSelectionRequest {
+                cycles: &boost_cycles,
+                index: topo_index,
+                active_quotes: &ov_artifacts.active_quote_map,
+                base_quotes: p.table.base_quotes(),
+                token_marks: p.table.base_marks(),
+                extra_marks: &ov_artifacts.frame_extra_marks,
+                weth_address: self.config.weth_address,
+                disabled_edge_ids: &ov_artifacts.effective_disabled,
+                rejected_pool_instance_keys: &rejected_pool_instance_keys_b,
+                touched_instance_keys: &touched_instance_keys_b,
+                incumbent_route_edge_ids: None,
+                max_cycles: self.config.max_seats,
+                distinct_scan_cap: self.config.scan_cap,
+                multi_cycle_packing_enabled: self.config.multi_cycle_packing_enabled,
+                requested_fine_top_k: None,
+                use_two_sided_capacity: false,
+            });
+            let selected_seats_b = &seat_res_b.finalized.selected_seats;
+            out.selected_seat_count = out.selected_seat_count.max(selected_seats_b.len());
+            if selected_seats_b.is_empty() {
+                continue;
+            }
+
+            let (sizing_cycles_b, _, _) = self.compile_seats_batch_cached(
+                selected_seats_b,
+                p.bundle,
+                p.table,
+                compiler,
+                &ov_artifacts.active_quote_map,
+                &ov_artifacts.effective_disabled,
+                &empty_priced_addrs,
+                None,
+                &r2_bundle_b,
+                false,
+                &FrameDepCheckState::NotStateStream,
+                p.task_priority_tier,
+                p.task_stream_weight,
+                EXEC_LANE_FAST_PATH,
+                p.stream_name,
+                &p.task.cancel_token,
+                ctx.clock,
+                &mut compiled_seat_cache_b,
+                &mut tpl_hit,
+                &mut tpl_cold,
+                &mut tpl_us,
+                &mut tpl_ms,
+            );
+            if sizing_cycles_b.is_empty() || p.task.cancel_token.load(Ordering::Acquire) {
+                continue;
+            }
+
+            let r3a_overrides_b = merge_r3a_overrides_with_state_diff_r12(
+                &self.config.base_r3a_overrides,
+                &effective_state_diff_b,
+                self.config.owner_address,
+                self.config.executor_address,
+                &self.config.forbidden_r2_harness_addresses,
+            )?;
+            crate::settlement::assert_r3a_overrides_clean(
+                &r3a_overrides_b,
+                self.config.owner_address,
+                &self.config.forbidden_r2_harness_addresses,
+            )?;
+            let mut target_env_b = p.target_env.clone();
+            target_env_b.fee_recipient =
+                resolve_canonical_fee_recipient_address(ov.fee_recipient, &ov.stream_name);
+            let session_owner = self
+                .config
+                .wallet_balance_wei
+                .is_none()
+                .then_some(self.config.owner_address);
+            let r3a_session_b = self
+                .revm_core
+                .open_r3a_frame_session(
+                    self.config.chain_id,
+                    p.bundle.snapshot.block_hash,
+                    &target_env_b,
+                    None,
+                    &self.config.required_code_bundle_ids,
+                    &r3a_overrides_b,
+                    session_owner,
+                )
+                .map_err(|e| format!("revm_infra_error:open_r3a_session_pass_b:{e}"))?;
+
+            let r3a_deadline_b = ctx
+                .clock
+                .now_unix_ms()
+                .saturating_add(p.profile.r3a_budget_ms)
+                .min(p.frame_deadline_ms);
+            let sizing_req_b = SizingRequest {
+                source: p.task.source,
+                chain_id: self.config.chain_id,
+                parent_hash: p.bundle.snapshot.block_hash,
+                compiler_authority_epoch,
+                target_env: target_env_b.clone(),
+                blob_base_fee: None,
+                executor_address: self.config.executor_address,
+                owner_address: self.config.owner_address,
+                base_r3a_overrides: r3a_overrides_b.clone(),
+                forbidden_r2_harness_addresses: self.config.forbidden_r2_harness_addresses.clone(),
+                required_code_bundle_ids: self.config.required_code_bundle_ids.clone(),
+                cycles: sizing_cycles_b,
+                deadline_ms: r3a_deadline_b,
+                cancel_flag: Arc::clone(&p.task.cancel_token),
+            };
+            let r3a_exec_ctx_b =
+                R3aExecutionContext::new(p.task_priority_tier, p.task_stream_weight)
+                    .with_exec_lane_priority(EXEC_LANE_FAST_PATH);
+            let mut seat_cache_b = R3aPerHopSeatCache::default();
+            let sizing_b = self
+                .sizing_engine
+                .size_cycles_with_session_context_and_cache(
+                    &sizing_req_b,
+                    Some(topo_index),
+                    Some(&r3a_session_b),
+                    r3a_exec_ctx_b,
+                    R3aCoarseGridPolicy::AuthoritativeFinal,
+                    Some(&mut seat_cache_b),
+                    ctx.clock,
+                )?;
+            out.sized_cycle_count = out.sized_cycle_count.max(sizing_b.cycles.len());
+            if sizing_b.cancelled || sizing_b.stale_tip {
+                break;
+            }
+            if sizing_b.settlement_inputs.is_empty() {
+                continue;
+            }
+
+            let uuid_b = match p.victim_tx8 {
+                Some(tx8) => format!(
+                    "victim:{}:{tx8}:overlay:{}:{}",
+                    p.stream_name, ov.stream_name, p.target_block
+                ),
+                None => format!(
+                    "victim:{}:overlay:{}:{}",
+                    p.stream_name, ov.stream_name, p.target_block
+                ),
+            };
+            let effective_quote_expiry_b = p.quote_expiry_ms.min(ov.earliest_expires_at_ms);
+            let settlement_ctx_b = SettlementExecutionContext {
+                chain_id: self.config.chain_id,
+                stream_name: p.stream_name.to_string(),
+                connection_epoch: ov.connection_epoch,
+                seq: p.seq,
+                target_block: p.target_block,
+                parent_block: p.bundle.snapshot.block_number,
+                head_hash: p.bundle.snapshot.block_hash,
+                graph_generation: p.bundle.snapshot.graph_generation,
+                execution_epoch: p.bundle.execution_epoch,
+                logical_replacement_uuid: uuid_b.clone(),
+                cancel_gen: 0,
+                revision: 0,
+                wave_index: 1,
+                executor_address: self.config.executor_address,
+                owner_address: self.config.owner_address,
+                nonce: 0,
+                next_base_fee_wei: p.bundle.snapshot.next_base_fee_wei,
+                wallet_balance_wei: self.config.wallet_balance_wei,
+                target_env: target_env_b,
+                blob_base_fee: None,
+                base_r3a_overrides: r3a_overrides_b,
+                forbidden_r2_harness_addresses: self.config.forbidden_r2_harness_addresses.clone(),
+                required_code_bundle_ids: self.config.required_code_bundle_ids.clone(),
+                quote_expiry_ms: effective_quote_expiry_b,
+                frame_deadline_ms: p.frame_deadline_ms,
+                received_at_ms: p.received_at_ms,
+                eval_started_at_ms: p.eval_started_at_ms,
+                cancel_flag: Some(Arc::clone(&p.task.cancel_token)),
+            };
+            let settle_compute_ctx_b =
+                SettlementComputeContext::new(p.task_priority_tier, p.task_stream_weight);
+            let settle_b = self
+                .sizing_engine
+                .settlement_packer()
+                .settle_and_pack_wave_with_session_and_compute(
+                    Some(self.revm_core.as_ref()),
+                    Some(&r3a_session_b),
+                    &settlement_ctx_b,
+                    settle_compute_ctx_b,
+                    &sizing_b.settlement_inputs,
+                    ctx.clock,
+                )?;
+            drop(r3a_session_b);
+            if settle_b.cancelled {
+                break;
+            }
+            let Some(mut winner_b) = settle_b.winner else {
+                continue;
+            };
+
+            // Gate 1: Winner MUST contain at least 1 edge from `ov.quotes`.
+            let uses_overlay_edge = winner_b
+                .wave_candidate
+                .edge_ids
+                .iter()
+                .any(|eid| ov_injected_edge_ids.contains(eid.as_str()));
+            if !uses_overlay_edge {
+                continue;
+            }
+
+            // Gate 2: Economic boost gate (`>= 1.20x` AND strictly `>` Pass A when Pass A emitted).
+            let pass_b_net = winner_b.wave_candidate.net_profit_wei;
+            let beats_pass_a = if p.pass_a_emitted_net_wei.is_zero() {
+                !pass_b_net.is_zero()
+            } else {
+                pass_b_net > p.pass_a_emitted_net_wei
+                    && pass_b_net.saturating_mul(U256::from(100u64))
+                        >= p.pass_a_emitted_net_wei.saturating_mul(U256::from(120u64))
+            };
+            if !beats_pass_a {
+                continue;
+            }
+
+            // Populate pinned_venue_versions & shared_state_versions from `ov` for winner_b.
+            let mut pinned_venues_map: BTreeMap<String, u64> = BTreeMap::new();
+            let mut missing_venue_pin = false;
+            for eid in &winner_b.wave_candidate.edge_ids {
+                if let Some(vks) = ov.venue_keys_by_edge_id.get(eid) {
+                    for vk in vks {
+                        if let Some(&ver) = ov.pinned_venue_versions.get(vk) {
+                            pinned_venues_map.insert(vk.clone(), ver);
+                        } else {
+                            missing_venue_pin = true;
+                            break;
+                        }
+                    }
+                }
+                if missing_venue_pin {
+                    break;
+                }
+            }
+            if missing_venue_pin {
+                continue;
+            }
+            if pinned_venues_map.is_empty() {
+                pinned_venues_map = ov.pinned_venue_versions.clone();
+            }
+            if pinned_venues_map.is_empty() {
+                continue;
+            }
+            let shared_versions_map = ov.shared_state_versions.clone();
+
+            // Gate 3: Pre-sign secondary validation against live `QuoteVersionTracker` + expiry!
+            let pre_sign_now_ms = ctx.clock.now_unix_ms();
+            if pre_sign_now_ms >= ov.earliest_expires_at_ms
+                || pre_sign_now_ms >= effective_quote_expiry_b
+                || p.task.cancel_token.load(Ordering::Acquire)
+                || !ctx.r2_overlay.is_context_committed()
+                || ctx.r2_overlay.current_execution_epoch() != p.bundle.execution_epoch
+            {
+                continue;
+            }
+            let val_req = QuoteDependencyValidationRequest {
+                connection_epoch: ov.connection_epoch,
+                execution_epoch: Some(p.bundle.execution_epoch),
+                head_hash: Some(p.bundle.snapshot.block_hash),
+                graph_generation: Some(p.bundle.snapshot.graph_generation),
+                target_block: Some(p.target_block),
+                target_slot: ov.target_slot,
+                deadline_ms: (p.frame_deadline_ms > 0).then_some(p.frame_deadline_ms),
+                quote_expiry_ms: Some(effective_quote_expiry_b),
+                require_trusted_metadata: true,
+                deps: QuoteDependencySet {
+                    pinned_venue_versions: pinned_venues_map.clone(),
+                    shared_state_versions: shared_versions_map.clone(),
+                },
+            };
+            if ctx
+                .r2_overlay
+                .overlay_store()
+                .validate_quote_dependencies(&ov.stream_name, &val_req, ctx.clock)
+                .is_err()
+            {
+                continue;
+            }
+
+            let rev = self.next_revision.fetch_add(1, Ordering::Relaxed);
+            winner_b.wave_candidate.logical_replacement_uuid = uuid_b;
+            winner_b.wave_candidate.connection_epoch = ov.connection_epoch;
+            winner_b.wave_candidate.wave_index = 1;
+            winner_b.wave_candidate.revision = rev;
+            winner_b.wave_candidate.quote_expiry_ms = effective_quote_expiry_b;
+            winner_b.wave_candidate.pinned_venue_versions =
+                pinned_venues_map.into_iter().collect();
+            winner_b.wave_candidate.shared_state_versions = shared_versions_map
+                .into_iter()
+                .map(|(addr, ver)| (format!("{addr:#x}"), ver))
+                .collect();
+
+            let mut sub_ctx_b = p.sub_ctx.clone();
+            sub_ctx_b.overlay_builder_stream = Some(ov.stream_name.clone());
+
+            let disp_b = self.submit_settled_wave_wire(
+                ctx,
+                &winner_b,
+                &sub_ctx_b,
+                p.task.task_id,
+                p.bundle.snapshot.block_number,
+                p.bundle.snapshot.block_hash,
+                p.stream_name,
+                p.seq,
+                false,
+                false,
+            )?;
+            ctx.telemetry.record_wave_disposition(&disp_b)?;
+
+            if matches!(
+                disp_b.kind,
+                WaveDispositionKind::Submitted | WaveDispositionKind::DryRunSignedReady
+            ) {
+                out.waves_submitted = out.waves_submitted.saturating_add(1);
+                let opt_amt_b = sizing_b
+                    .cycles
+                    .iter()
+                    .find(|c| winner_b.selected_cycle_indices.first() == Some(&c.cycle_index))
+                    .map(|c| c.optimal_amount_in_raw)
+                    .unwrap_or(winner_b.optimal_amount_in_raw);
+                let replace_best = out.best_emitted.as_ref().is_none_or(|(prev, _, _)| {
+                    winner_b.wave_candidate.net_profit_wei > prev.wave_candidate.net_profit_wei
+                });
+                if replace_best {
+                    out.best_emitted = Some((winner_b, disp_b, opt_amt_b));
+                }
+            }
+        }
+
+        Ok(out)
     }
 
     /// `C12.3C-2`: Compiles (or retrieves from per-frame `compiled_seat_cache` / `CycleTemplateCache`)
@@ -8314,6 +9232,13 @@ impl UnifiedOpportunityEvaluator {
                 | OpportunitySource::MevShare
         );
         let (mut r2_bundle, effective_state_diff) = if let Some(frame) = frame_opt {
+            // C13.3 Part 4 (R-14): Capture witness epoch BEFORE running R2 probes so any
+            // concurrent `clear_overlay` / withdrawal / disconnect during R2 rejects publication!
+            let expected_witness_epoch = ctx
+                .r2_overlay
+                .overlay_store()
+                .inner_store()
+                .current_witness_epoch(&frame.stream_name);
             // C11: Reuse the pre-parsed `Arc<CanonicalStateDiff>` cached during WS ingest
             // (`GuardedOverlayStore::cached_state_diff`, ~10ns), falling back to a single parse
             // only if evicted/absent, and pass it directly into cancellable R2 probes +
@@ -8339,6 +9264,18 @@ impl UnifiedOpportunityEvaluator {
                     &task.cancel_token,
                 )?
             };
+            if is_state_stream && !b.r2_cancelled && !b.active_quotes.is_empty() {
+                self.publish_state_stream_r2_overlay(
+                    &bundle,
+                    frame,
+                    frame_state_diff_arc.as_ref(),
+                    &b,
+                    target_block,
+                    expected_witness_epoch,
+                    &task.cancel_token,
+                    ctx,
+                );
+            }
             let effective_sd = if b.r2_cancelled {
                 CanonicalStateDiff::default()
             } else if task.source == OpportunitySource::StateStream {
@@ -8529,11 +9466,16 @@ impl UnifiedOpportunityEvaluator {
                 .map(|q| q.edge_id.clone())
                 .collect();
             for (eid, (ai, ao)) in sh_passive_refreshed {
-                if !existing.contains(&eid) && !ai.is_zero() && !ao.is_zero() {
+                if !existing.contains(&eid)
+                    && !r2_bundle.victim_touched_edge_ids.contains(&eid)
+                    && !ai.is_zero()
+                    && !ao.is_zero()
+                {
                     r2_bundle.passive_quotes.push(EdgeQuote::new(eid, ai, ao));
                 }
             }
         }
+        let r2_quote_facts = std::mem::take(&mut r2_bundle.r2_quote_facts);
 
         // Step 3–6 (`C12.3C-2`): `P4` zero-serde `u32` slot overlay + uniform per-hop streaming
         // R3a (`h = 2 -> 3 -> 4 -> 5 -> 6`) on ONE lazy `R3aFrameSession` & ONE `R3aPerHopSeatCache`,
@@ -8553,76 +9495,18 @@ impl UnifiedOpportunityEvaluator {
             || !r2_bundle.active_quotes.is_empty()
             || !r2_bundle.passive_quotes.is_empty();
 
-        enum BuiltFrameOverlay {
-            Slots(mev_graph_enum::FrameSlotOverlayLayer),
-            Legacy(mev_graph_enum::FrameOverlayLayer),
-            BlockScan,
-        }
-
-        let (built_overlay, active_quote_map, effective_disabled, frame_extra_marks, enum_overlay_us) =
-            if has_overlay {
-                let ov_t0 = Instant::now();
-                if let Some(slot_input) = try_build_frame_slot_overlay_input(
-                    &table,
-                    &r2_bundle,
-                    &self_heal_disabled_set,
-                ) {
-                    let slot_ov = table.build_frame_overlay_from_slots(&slot_input)?;
-                    let ov_us = u64::try_from(ov_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    let mut active_map = HashMap::with_capacity(slot_ov.admitted_edges.len());
-                    for adm in &slot_ov.admitted_edges {
-                        if let Some(eid) = table.slot_edge_id(adm.slot) {
-                            active_map.insert(eid.to_string(), (adm.amount_in, adm.amount_out));
-                        }
-                    }
-                    let eff_dis: BTreeSet<String> = slot_ov
-                        .effective_disabled_slots
-                        .iter()
-                        .filter_map(|&slot| table.slot_edge_id(slot).map(str::to_string))
-                        .collect();
-                    (
-                        BuiltFrameOverlay::Slots(slot_ov),
-                        active_map,
-                        eff_dis,
-                        BTreeMap::new(),
-                        ov_us,
-                    )
-                } else {
-                    let ov = table.build_frame_overlay(&FrameOverlayInput {
-                        active_quotes: r2_bundle.active_quotes.clone(),
-                        passive_quotes: r2_bundle.passive_quotes.clone(),
-                        withdrawn_edge_ids: r2_bundle.withdrawn_edge_ids.clone(),
-                        suppressed_ever_priced_diff_edge_ids: r2_bundle
-                            .suppressed_ever_priced_diff_edge_ids
-                            .clone(),
-                        self_heal_disabled_edge_ids: self_heal_disabled_set,
-                        raw_disabled_edge_ids: r2_bundle.raw_disabled_edge_ids.clone(),
-                        include_execution_resources: false,
-                    })?;
-                    let ov_us = u64::try_from(ov_t0.elapsed().as_micros()).unwrap_or(u64::MAX);
-                    let mut active_map = HashMap::with_capacity(ov.admitted_edges.len());
-                    for adm in &ov.admitted_edges {
-                        active_map.insert(adm.edge_id.clone(), (adm.amount_in, adm.amount_out));
-                    }
-                    let eff_dis = ov.effective_disabled.clone();
-                    let extra_marks = ov.extra_marks.clone();
-                    (
-                        BuiltFrameOverlay::Legacy(ov),
-                        active_map,
-                        eff_dis,
-                        extra_marks,
-                        ov_us,
-                    )
-                }
-            } else {
-                (
-                    BuiltFrameOverlay::BlockScan,
-                    HashMap::new(),
-                    BTreeSet::new(),
-                    BTreeMap::new(),
-                    0u64,
-                )
-            };
+        let BuiltOverlayArtifacts {
+            built: built_overlay,
+            active_quote_map,
+            effective_disabled,
+            frame_extra_marks,
+            enum_overlay_us,
+        } = build_frame_overlay_for_bundle(
+            &table,
+            &r2_bundle,
+            &self_heal_disabled_set,
+            has_overlay,
+        )?;
 
         let frame_diff_digest = if effective_state_diff.accounts.is_empty() {
             frame_opt
@@ -8653,15 +9537,34 @@ impl UnifiedOpportunityEvaluator {
         let skip_block_scan_sizing =
             task.source == OpportunitySource::BlockScan && !self.config.run_block_scan_sizing;
         let can_size = self.route_compiler.is_some() && !skip_block_scan_sizing;
-        let logical_replacement_uuid =
-            format_logical_replacement_uuid(&stream_name, target_block, 0);
+        let sub_ctx = Self::build_submission_context_for_task(task);
+        let victim_tx8: Option<String> = if is_victim_backrun {
+            sub_ctx
+                .victim_tx_hashes
+                .first()
+                .filter(|h| !h.is_zero())
+                .copied()
+                .or_else(|| {
+                    sub_ctx
+                        .victim_raw_txs
+                        .first()
+                        .filter(|b| !b.is_empty())
+                        .map(keccak256)
+                })
+                .map(|h| hex::encode(&h.as_slice()[..4]))
+        } else {
+            None
+        };
+        let logical_replacement_uuid = match victim_tx8.as_deref() {
+            Some(tx8) => format!("victim:{stream_name}:{tx8}:base:{target_block}"),
+            None => format_logical_replacement_uuid(&stream_name, target_block, 0),
+        };
         let has_active_or_venue_provenance = frame_opt.is_some_and(|frame| {
             !r2_bundle.active_quotes.is_empty()
                 || !frame.venues.is_empty()
                 || frame.active_venue_count > 0
                 || !r2_bundle.ownership.venue_keys_by_edge.is_empty()
         });
-        let sub_ctx = Self::build_submission_context_for_task(task);
         let target_env = Self::build_target_env_for_snapshot(
             &bundle.snapshot,
             target_block,
@@ -9728,9 +10631,18 @@ impl UnifiedOpportunityEvaluator {
             } else {
                 best.winner.wave_candidate.gas_limit
             };
-            let waves_emitted = u64::from(st.emitted_wave_count.max(1));
+            let mut waves_emitted = u64::from(st.emitted_wave_count.max(1));
             let _ = st.r3a_session.take();
-            let rec = UnifiedEvalRecord {
+            let pass_a_accepted = matches!(
+                best.disposition.kind,
+                WaveDispositionKind::Submitted | WaveDispositionKind::DryRunSignedReady
+            );
+            let pass_a_net_wei = if pass_a_accepted {
+                best.winner.wave_candidate.net_profit_wei
+            } else {
+                U256::ZERO
+            };
+            let mut rec = UnifiedEvalRecord {
                 task_id: task.task_id,
                 source: task.source,
                 stream_name: stream_name.clone(),
@@ -9752,6 +10664,58 @@ impl UnifiedOpportunityEvaluator {
                 eval_ms: ctx.clock.now_unix_ms().saturating_sub(eval_started_at_ms),
                 outcome_label: format!("{:?}", best.disposition.kind),
             };
+            // C13.3 Part 5.2: Run per-stream PropAMM boost Pass B strictly AFTER Pass A emitted!
+            if is_victim_backrun && !st.preempted_after_emit {
+                let boost = self.run_victim_overlay_boost_passes(
+                    &VictimOverlayBoostContext {
+                        task,
+                        bundle: &bundle,
+                        table: &table,
+                        r2_bundle_a: &r2_bundle,
+                        victim_state_diff: &effective_state_diff,
+                        self_heal_disabled_set: &self_heal_disabled_set,
+                        sub_ctx: &sub_ctx,
+                        stream_name: &stream_name,
+                        seq,
+                        target_block,
+                        victim_tx8: victim_tx8.as_deref(),
+                        target_env: &target_env,
+                        funding_ids: &funding_ids,
+                        funding_empty,
+                        effective_max_hops,
+                        profile: &profile,
+                        task_priority_tier,
+                        task_stream_weight,
+                        quote_expiry_ms,
+                        frame_deadline_ms,
+                        received_at_ms,
+                        eval_started_at_ms,
+                        pass_a_emitted_net_wei: pass_a_net_wei,
+                    },
+                    ctx,
+                )?;
+                if boost.waves_submitted > 0 {
+                    waves_emitted = if pass_a_accepted {
+                        waves_emitted.saturating_add(boost.waves_submitted)
+                    } else {
+                        boost.waves_submitted
+                    };
+                    if let Some((winner_b, disp_b, opt_amt_b)) = boost.best_emitted {
+                        if !pass_a_accepted
+                            || winner_b.wave_candidate.net_profit_wei > rec.net_profit_wei
+                        {
+                            rec.gross_profit_wei = winner_b.wave_candidate.gross_profit_wei;
+                            rec.net_profit_wei = winner_b.wave_candidate.net_profit_wei;
+                            rec.coinbase_bid_wei = winner_b.wave_candidate.coinbase_bid_wei;
+                            rec.optimal_amount_in_raw = opt_amt_b;
+                            rec.winning_edge_ids = winner_b.wave_candidate.edge_ids.clone();
+                            rec.disposition_kind = Some(disp_b.kind);
+                            rec.outcome_label = format!("{:?}", disp_b.kind);
+                        }
+                    }
+                    rec.eval_ms = ctx.clock.now_unix_ms().saturating_sub(eval_started_at_ms);
+                }
+            }
             self.record_eval_metric(&rec, ctx.entry_mode);
             Ok((
                 OpportunityEvalOutcome {
@@ -9762,6 +10726,90 @@ impl UnifiedOpportunityEvaluator {
                 },
                 rec,
             ))
+        };
+
+        let try_pass_b_without_pass_a = |enum_cycles_cnt: usize,
+                                         selected_seats_cnt: usize,
+                                         sized_cycles_cnt: usize|
+         -> Result<Option<(OpportunityEvalOutcome, UnifiedEvalRecord)>, String> {
+            if !is_victim_backrun || !can_size {
+                return Ok(None);
+            }
+            let boost = self.run_victim_overlay_boost_passes(
+                &VictimOverlayBoostContext {
+                    task,
+                    bundle: &bundle,
+                    table: &table,
+                    r2_bundle_a: &r2_bundle,
+                    victim_state_diff: &effective_state_diff,
+                    self_heal_disabled_set: &self_heal_disabled_set,
+                    sub_ctx: &sub_ctx,
+                    stream_name: &stream_name,
+                    seq,
+                    target_block,
+                    victim_tx8: victim_tx8.as_deref(),
+                    target_env: &target_env,
+                    funding_ids: &funding_ids,
+                    funding_empty,
+                    effective_max_hops,
+                    profile: &profile,
+                    task_priority_tier,
+                    task_stream_weight,
+                    quote_expiry_ms,
+                    frame_deadline_ms,
+                    received_at_ms,
+                    eval_started_at_ms,
+                    pass_a_emitted_net_wei: U256::ZERO,
+                },
+                ctx,
+            )?;
+            let Some((winner_b, disp_b, opt_amt_b)) = boost.best_emitted else {
+                return Ok(None);
+            };
+            if boost.waves_submitted == 0 {
+                return Ok(None);
+            }
+            let measured_total_gas = if bundle.snapshot.next_base_fee_wei > 0 {
+                u64::try_from(
+                    winner_b.economics.base_gas_cost_wei
+                        / U256::from(bundle.snapshot.next_base_fee_wei),
+                )
+                .unwrap_or(winner_b.wave_candidate.gas_limit)
+            } else {
+                winner_b.wave_candidate.gas_limit
+            };
+            let rec = UnifiedEvalRecord {
+                task_id: task.task_id,
+                source: task.source,
+                stream_name: stream_name.clone(),
+                seq,
+                parent_block: bundle.snapshot.block_number,
+                target_block,
+                enum_cycles_found: enum_cycles_cnt.max(boost.enum_cycles_found),
+                selected_seat_count: selected_seats_cnt.max(boost.selected_seat_count),
+                sized_cycle_count: sized_cycles_cnt.max(boost.sized_cycle_count),
+                profitable: true,
+                cancelled: false,
+                gross_profit_wei: winner_b.wave_candidate.gross_profit_wei,
+                net_profit_wei: winner_b.wave_candidate.net_profit_wei,
+                coinbase_bid_wei: winner_b.wave_candidate.coinbase_bid_wei,
+                optimal_amount_in_raw: opt_amt_b,
+                gas_used: measured_total_gas,
+                winning_edge_ids: winner_b.wave_candidate.edge_ids.clone(),
+                disposition_kind: Some(disp_b.kind),
+                eval_ms: ctx.clock.now_unix_ms().saturating_sub(eval_started_at_ms),
+                outcome_label: format!("{:?}", disp_b.kind),
+            };
+            self.record_eval_metric(&rec, ctx.entry_mode);
+            Ok(Some((
+                OpportunityEvalOutcome {
+                    evaluated: true,
+                    skipped_cancelled: false,
+                    waves_submitted: boost.waves_submitted,
+                    reason: Some(rec.outcome_label.clone()),
+                },
+                rec,
+            )))
         };
 
         // Preemption-After-First-Emit Preservation: if Wave 1 already shipped during `h = 2..5`
@@ -9789,13 +10837,19 @@ impl UnifiedOpportunityEvaluator {
                 best,
                 &reports,
                 BTreeSet::new(),
-                r2_bundle.r2_quote_facts,
+                r2_quote_facts,
             );
         }
 
         if cycles.is_empty() {
             let was_cancelled = task.cancel_token.load(Ordering::Acquire)
                 || per_hop_state.cancelled_in_callback_sizing;
+            if !was_cancelled && !per_hop_state.saw_stale_tip {
+                let _ = per_hop_state.r3a_session.take();
+                if let Some(boost_res) = try_pass_b_without_pass_a(0, 0, 0)? {
+                    return Ok(boost_res);
+                }
+            }
             let now_ms = ctx.clock.now_unix_ms();
             let reason_label = if per_hop_state.cancelled_in_callback_sizing {
                 "cancelled_in_sizing"
@@ -9937,8 +10991,14 @@ impl UnifiedOpportunityEvaluator {
                     best,
                     &reports,
                     BTreeSet::new(),
-                    r2_bundle.r2_quote_facts,
+                    r2_quote_facts,
                 );
+            }
+            if selected_seats.is_empty() && can_size && !per_hop_state.saw_stale_tip {
+                let _ = per_hop_state.r3a_session.take();
+                if let Some(boost_res) = try_pass_b_without_pass_a(enum_cycles_found, 0, 0)? {
+                    return Ok(boost_res);
+                }
             }
             let reason = if skip_block_scan_sizing {
                 "block_scan_sizing_disabled"
@@ -9979,7 +11039,7 @@ impl UnifiedOpportunityEvaluator {
                     enum_candidate_count,
                     0,
                     RecordedEvaluationFacts {
-                        r2_quotes: r2_bundle.r2_quote_facts,
+                        r2_quotes: r2_quote_facts,
                         enum_candidates: enum_candidate_facts,
                         ..empty_recording_facts()
                     },
@@ -10068,8 +11128,16 @@ impl UnifiedOpportunityEvaluator {
                     best,
                     &reports,
                     BTreeSet::new(),
-                    r2_bundle.r2_quote_facts,
+                    r2_quote_facts,
                 );
+            }
+            if !task.cancel_token.load(Ordering::Acquire) && !per_hop_state.saw_stale_tip {
+                let _ = per_hop_state.r3a_session.take();
+                if let Some(boost_res) =
+                    try_pass_b_without_pass_a(enum_cycles_found, selected_seat_count, 0)?
+                {
+                    return Ok(boost_res);
+                }
             }
             let r3a_ms = per_hop_state.r3a_wall_us as f64 / 1_000.0;
             let seat_template_build_ms = per_hop_state.seat_template_build_ms_total;
@@ -10116,7 +11184,7 @@ impl UnifiedOpportunityEvaluator {
                         enum_candidate_count,
                         0,
                         RecordedEvaluationFacts {
-                            r2_quotes: r2_bundle.r2_quote_facts,
+                            r2_quotes: r2_quote_facts,
                             enum_candidates: enum_candidate_facts,
                             ..empty_recording_facts()
                         },
@@ -10191,7 +11259,7 @@ impl UnifiedOpportunityEvaluator {
                     enum_candidate_count,
                     0,
                     RecordedEvaluationFacts {
-                        r2_quotes: r2_bundle.r2_quote_facts,
+                        r2_quotes: r2_quote_facts,
                         enum_candidates: enum_candidate_facts,
                         ..empty_recording_facts()
                     },
@@ -10304,7 +11372,7 @@ impl UnifiedOpportunityEvaluator {
                     best,
                     &reports,
                     BTreeSet::new(),
-                    r2_bundle.r2_quote_facts,
+                    r2_quote_facts,
                 );
             }
         }
@@ -10388,7 +11456,7 @@ impl UnifiedOpportunityEvaluator {
                     best,
                     &final_sizing.cycles,
                     BTreeSet::new(),
-                    r2_bundle.r2_quote_facts,
+                    r2_quote_facts,
                 );
             }
         }
@@ -10505,7 +11573,7 @@ impl UnifiedOpportunityEvaluator {
                 best,
                 &final_sizing.cycles,
                 suspected_self_heal_edges,
-                r2_bundle.r2_quote_facts,
+                r2_quote_facts,
             );
         }
 
@@ -10524,7 +11592,7 @@ impl UnifiedOpportunityEvaluator {
                 rej,
                 &final_sizing.cycles,
                 suspected_self_heal_edges,
-                r2_bundle.r2_quote_facts,
+                r2_quote_facts,
             );
         }
 
@@ -10539,7 +11607,7 @@ impl UnifiedOpportunityEvaluator {
 
         let cycle_exec_facts = build_cycle_exec_facts_from_reports(&final_sizing.cycles);
         let mut recording_facts = RecordedEvaluationFacts {
-            r2_quotes: r2_bundle.r2_quote_facts,
+            r2_quotes: r2_quote_facts,
             enum_table: None,
             enum_candidates: enum_candidate_facts,
             cycle_executions: cycle_exec_facts,
@@ -10700,6 +11768,16 @@ impl UnifiedOpportunityEvaluator {
                 ctx.clock,
                 Some(&fin),
             );
+        }
+        if !final_sizing.stale_tip && !per_hop_state.saw_stale_tip {
+            let _ = per_hop_state.r3a_session.take();
+            if let Some(boost_res) = try_pass_b_without_pass_a(
+                enum_cycles_found,
+                selected_seat_count,
+                sized_cycle_count,
+            )? {
+                return Ok(boost_res);
+            }
         }
         let outcome_label = match &settlement_reject_reason {
             Some(rr) if has_positive_gross => format!("{}:{rr}", ss_outcome.as_str()),
@@ -25341,6 +26419,1177 @@ mod tests {
         );
         assert_eq!(evaluator.metrics.waves_submitted.load(Ordering::Relaxed), 6);
         assert_eq!(evaluator.metrics.packed_waves.load(Ordering::Relaxed), 4);
+        Ok(())
+    }
+
+    /// Tiny self-contained EVM contract returning an exact 448-byte `StartupPrefixBatchProbe`
+    /// success envelope (`BATCH_PROBE_MAGIC`, `processed=1`, `ok=1`, 2 receipts) for in-memory
+    /// victim R2 testing with ZERO external SQLite dependency.
+    fn build_c13_3_mock_batch_probe_owner_code(amount_in: U256, amount_out: U256) -> Vec<u8> {
+        let mut payload = vec![0u8; 448];
+        payload[0..32].copy_from_slice(&U256::from(1u64).to_be_bytes::<32>()); // processed = 1
+        payload[32..64].copy_from_slice(&U256::from(384u64).to_be_bytes::<32>()); // rsize = 384
+        payload[64..96]
+            .copy_from_slice(&U256::from(mev_revm::exec_facts::BATCH_PROBE_MAGIC).to_be_bytes::<32>());
+        payload[96..128].copy_from_slice(&U256::from(1u64).to_be_bytes::<32>()); // item_ok = 1
+        payload[128..160].copy_from_slice(&U256::from(50_000u64).to_be_bytes::<32>()); // gas_used
+        payload[160..192].copy_from_slice(&U256::from(2u64).to_be_bytes::<32>()); // 2 receipts
+        // Receipt 0: funding hop (`funding_context = legs.len() = 1`)
+        payload[192..224].copy_from_slice(&U256::from(1u64).to_be_bytes::<32>());
+        payload[224..256].copy_from_slice(&amount_in.to_be_bytes::<32>());
+        payload[256..288].copy_from_slice(&amount_in.to_be_bytes::<32>());
+        payload[288..320].copy_from_slice(&amount_in.to_be_bytes::<32>());
+        // Receipt 1: leg 0 -> amount_out
+        payload[320..352].copy_from_slice(&U256::ZERO.to_be_bytes::<32>());
+        payload[352..384].copy_from_slice(&amount_in.to_be_bytes::<32>());
+        payload[384..416].copy_from_slice(&amount_out.to_be_bytes::<32>());
+        payload[416..448].copy_from_slice(&amount_in.to_be_bytes::<32>());
+
+        // 15-byte EVM stub: PUSH2 448; PUSH1 15; PUSH1 0; CODECOPY; PUSH2 448; PUSH1 0; RETURN
+        let mut code = Vec::with_capacity(15 + payload.len());
+        code.extend_from_slice(&[
+            0x61, 0x01, 0xc0, // PUSH2 448
+            0x60, 0x0f, // PUSH1 15 (body offset)
+            0x60, 0x00, // PUSH1 0 (destOffset)
+            0x39, // CODECOPY
+            0x61, 0x01, 0xc0, // PUSH2 448
+            0x60, 0x00, // PUSH1 0
+            0xf3, // RETURN
+            0x00, // pad to byte 15
+        ]);
+        assert_eq!(code.len(), 15);
+        code.extend_from_slice(&payload);
+        code
+    }
+
+    struct ContextRecordingWaveSink {
+        submitted: Mutex<Vec<(WaveCandidate, SubmissionContext)>>,
+    }
+
+    impl ContextRecordingWaveSink {
+        fn new() -> Self {
+            Self {
+                submitted: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn snapshot(&self) -> Vec<(WaveCandidate, SubmissionContext)> {
+            self.submitted
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .clone()
+        }
+    }
+
+    impl WaveSink for ContextRecordingWaveSink {
+        fn channel_kind(&self) -> WaveChannelKind {
+            WaveChannelKind::DryRun
+        }
+
+        fn validate_quote_dependencies(
+            &self,
+            _req: &QuoteDependencyCheckRequest,
+        ) -> QuoteDependencyCheckResult {
+            QuoteDependencyCheckResult::ok()
+        }
+
+        fn sign_wave(
+            &self,
+            candidate: &WaveCandidate,
+            clock: &dyn RuntimeClock,
+        ) -> Result<SignedWavePayload, String> {
+            let now_ms = clock.now_unix_ms();
+            Ok(SignedWavePayload {
+                raw_tx: candidate.calldata.clone(),
+                tx_hash: keccak256(candidate.calldata.as_ref()),
+                nonce: candidate.nonce,
+                signed_at_ms: now_ms,
+                first_wave_ready_at_ms: now_ms,
+            })
+        }
+
+        fn submit_wave(
+            &self,
+            candidate: &WaveCandidate,
+            clock: &dyn RuntimeClock,
+        ) -> WaveDisposition {
+            self.submit_wave_with_context(candidate, &SubmissionContext::default(), clock)
+        }
+
+        fn submit_wave_with_context(
+            &self,
+            candidate: &WaveCandidate,
+            ctx: &SubmissionContext,
+            clock: &dyn RuntimeClock,
+        ) -> WaveDisposition {
+            self.submitted
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .push((candidate.clone(), ctx.clone()));
+            WaveDisposition {
+                kind: WaveDispositionKind::DryRunSignedReady,
+                channel: WaveChannelKind::DryRun,
+                stream_name: candidate.stream_name.clone(),
+                connection_epoch: candidate.connection_epoch,
+                seq: candidate.seq,
+                target_block: candidate.target_block,
+                logical_replacement_uuid: candidate.logical_replacement_uuid.clone(),
+                cancel_gen: candidate.cancel_gen,
+                wave_index: candidate.wave_index,
+                revision: candidate.revision,
+                submission_id: Some(format!("ctx-sub-{}", candidate.revision)),
+                signed_tx_hash: Some(keccak256(candidate.calldata.as_ref())),
+                first_wave_ready_at_ms: Some(clock.now_unix_ms()),
+                remote_order_unknown: false,
+                reason: None,
+            }
+        }
+
+        fn revoke_or_replace(
+            &self,
+            _req: &RevokeOrReplaceRequest,
+            _clock: &dyn RuntimeClock,
+        ) -> Result<RevokeOrReplaceOutcome, String> {
+            Ok(RevokeOrReplaceOutcome::DryRunRecorded)
+        }
+    }
+
+    /// 12-byte mock oracle contract: reads 32-byte slot key from calldata[0..32] and returns `SLOAD(slot)`.
+    fn build_c13_3_mock_slot_oracle_code() -> Vec<u8> {
+        vec![
+            0x60, 0x00, 0x35, // PUSH1 0; CALLDATALOAD -> [slot]
+            0x54, // SLOAD -> [val]
+            0x60, 0x00, 0x52, // PUSH1 0; MSTORE
+            0x60, 0x20, 0x60, 0x00, 0xf3, // PUSH1 32; PUSH1 0; RETURN
+        ]
+    }
+
+    /// Mock BotVM executor scanning CALLDATA for `0xde 0xad 0xbe <tag>`, reading `delta` via
+    /// `STATICCALL(oracle, abi.encode(tag))` (so R-12 protects `BOTVM_EXECUTOR` while pool/oracle
+    /// `stateDiff` slots drive realized profits!), and crediting `WETH_ADDRESS` with total `delta`.
+    fn build_c13_3_mock_oracle_tag_executor_code(weth: Address, oracle: Address) -> Vec<u8> {
+        let mut code = Vec::with_capacity(200);
+        // mem[0x00] = 0 (total_delta), mem[0x20] = 0 (found_flag), stack: [i = 0]
+        code.extend_from_slice(&[
+            0x60, 0x00, 0x60, 0x00, 0x52, // MSTORE(0x00, 0)
+            0x60, 0x00, 0x60, 0x20, 0x52, // MSTORE(0x20, 0)
+            0x60, 0x00, // PUSH1 0 (i)
+        ]);
+        let loop_pc = code.len() as u16;
+        code.push(0x5b); // JUMPDEST [i]
+        code.extend_from_slice(&[
+            0x80, 0x60, 0x04, 0x01, 0x36, 0x10, // LT(CALLDATASIZE, i+4)
+        ]);
+        let j_done = code.len();
+        code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+
+        code.extend_from_slice(&[
+            0x80, 0x35, 0x60, 0xe0, 0x1c, // w = CALLDATALOAD(i) >> 224
+            0x80, 0x60, 0x08, 0x1c, 0x62, 0xde, 0xad, 0xbe, 0x14, 0x15, // !(w>>8 == 0xdeadbe)
+        ]);
+        let j_next = code.len();
+        code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+
+        // Matched: tag = w & 0xff; MSTORE(0x40, tag); STATICCALL(gas, oracle, 0x40, 0x20, 0x40, 0x20)
+        code.extend_from_slice(&[
+            0x60, 0xff, 0x16, // [i, tag]
+            0x60, 0x40, 0x52, // MSTORE(0x40, tag) -> [i]
+            0x60, 0x20, // retSize = 32
+            0x60, 0x40, // retOffset = 0x40
+            0x60, 0x20, // argsSize = 32
+            0x60, 0x40, // argsOffset = 0x40
+            0x73, // PUSH20 oracle
+        ]);
+        code.extend_from_slice(oracle.as_slice());
+        code.extend_from_slice(&[
+            0x5a, // GAS
+            0xfa, // STATICCALL -> [i, ok]
+            0x15, // ISZERO
+        ]);
+        let j_rev_oracle = code.len();
+        code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+
+        // d = MLOAD(0x40); if d == 0 -> revert
+        code.extend_from_slice(&[
+            0x60, 0x40, 0x51, // [i, d]
+            0x80, 0x15, // [i, d, d==0]
+        ]);
+        let j_rev_zero = code.len();
+        code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+
+        code.extend_from_slice(&[
+            0x60, 0x00, 0x51, 0x01, 0x60, 0x00, 0x52, // mem[0x00] += d
+            0x60, 0x01, 0x60, 0x20, 0x52, // mem[0x20] = 1
+            0x60, 0x04, 0x01, // i += 4
+        ]);
+        let j_loop_after_hit = code.len();
+        code.extend_from_slice(&[0x61, 0x00, 0x00, 0x56]);
+
+        let next_pc = code.len() as u16;
+        code.extend_from_slice(&[0x5b, 0x50, 0x60, 0x01, 0x01]);
+        let j_loop_next = code.len();
+        code.extend_from_slice(&[0x61, 0x00, 0x00, 0x56]);
+
+        let done_pc = code.len() as u16;
+        code.extend_from_slice(&[0x5b, 0x50, 0x60, 0x20, 0x51, 0x15]);
+        let j_rev_none = code.len();
+        code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+
+        // CALL(gas, weth, 0, 0x00, 0x20, 0, 0)
+        code.extend_from_slice(&[
+            0x60, 0x00, 0x60, 0x00, 0x60, 0x20, 0x60, 0x00, 0x60, 0x00, 0x73,
+        ]);
+        code.extend_from_slice(weth.as_slice());
+        code.extend_from_slice(&[0x5a, 0xf1, 0x15]);
+        let j_rev_call = code.len();
+        code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+        code.push(0x00);
+
+        let rev_pc = code.len() as u16;
+        code.extend_from_slice(&[0x5b, 0x60, 0x00, 0x60, 0x00, 0xfd]);
+
+        let patch = |buf: &mut Vec<u8>, pos: usize, pc: u16| {
+            let be = pc.to_be_bytes();
+            buf[pos + 1] = be[0];
+            buf[pos + 2] = be[1];
+        };
+        patch(&mut code, j_done, done_pc);
+        patch(&mut code, j_next, next_pc);
+        patch(&mut code, j_rev_oracle, rev_pc);
+        patch(&mut code, j_rev_zero, rev_pc);
+        patch(&mut code, j_loop_after_hit, loop_pc);
+        patch(&mut code, j_loop_next, loop_pc);
+        patch(&mut code, j_rev_none, rev_pc);
+        patch(&mut code, j_rev_call, rev_pc);
+        code
+    }
+
+    struct C13VictimOverlayHarness {
+        snapshot: Arc<BlockSnapshot>,
+        revm: Arc<RevmCoreInner>,
+        compiler: Arc<BackrunRouteCompiler>,
+        r2_overlay: Arc<R2OverlayCoordinator>,
+        addr_index: Arc<StateStreamAddressIndex>,
+        base_r2_overrides: Vec<WireMdbxAccountOverride>,
+        recorder_addr: Address,
+        oracle_addr: Address,
+        pool_victim: Address,
+        pool_prop_titan: Address,
+        pool_prop_bombora: Address,
+        target_block: u64,
+        bh: B256,
+    }
+
+    fn build_c13_3_victim_overlay_harness(
+        public_return_quote_out: U256,
+    ) -> Result<C13VictimOverlayHarness, String> {
+        let block_number = 26_740_500u64;
+        let target_block = block_number + 1;
+        let bh = B256::repeat_byte(0x3c);
+        let one_eth = U256::from(1_000_000_000_000_000_000u128);
+        let tok_x = address!("c133000000000000000000000000000000000001");
+        let pool_victim = address!("c133000000000000000000000000000000000011");
+        let pool_public_ret = address!("c133000000000000000000000000000000000012");
+        let pool_prop_titan = address!("c133000000000000000000000000000000000013");
+        let pool_prop_bombora = address!("c133000000000000000000000000000000000014");
+
+        // `pool_prop_titan` & `pool_prop_bombora` are STANDBY PropAMM edges with 0 base quote!
+        let e_victim = mk_static_edge("victim_edge", pool_victim, WETH_ADDRESS, tok_x);
+        let e_public = mk_static_edge("public_ret_edge", pool_public_ret, tok_x, WETH_ADDRESS);
+        let mut e_titan = mk_static_edge("propamm_titan_edge", pool_prop_titan, tok_x, WETH_ADDRESS);
+        e_titan.is_standby = true;
+        let mut e_bombora =
+            mk_static_edge("propamm_bombora_edge", pool_prop_bombora, tok_x, WETH_ADDRESS);
+        e_bombora.is_standby = true;
+
+        let topo = StaticTopology::build(
+            1,
+            "c13-3-victim-overlay-fp",
+            bh,
+            vec![e_victim, e_public, e_titan, e_bombora],
+        );
+        let mut overlay = QuoteOverlay {
+            block_number,
+            block_hash: bh,
+            ..QuoteOverlay::default()
+        };
+        overlay.quotes.insert(
+            "victim_edge".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: one_eth,
+                amount_out_raw: one_eth,
+            },
+        );
+        if !public_return_quote_out.is_zero() {
+            overlay.quotes.insert(
+                "public_ret_edge".into(),
+                EdgeQuoteEntry {
+                    amount_in_raw: one_eth,
+                    amount_out_raw: public_return_quote_out,
+                },
+            );
+        }
+        overlay
+            .token_to_weth_ratios
+            .insert(WETH_ADDRESS, TokenMarkRate::one());
+        overlay
+            .token_to_weth_ratios
+            .insert(tok_x, TokenMarkRate::one());
+
+        let snapshot = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number,
+            block_hash: bh,
+            parent_hash: B256::ZERO,
+            timestamp_sec: 1_798_950_000,
+            base_fee_per_gas_wei: 1_000_000_000,
+            next_base_fee_wei: 1_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: Arc::clone(&topo),
+            quote_overlay: Arc::new(overlay),
+        });
+
+        let oracle_addr = address!("c133000000000000000000000000000000000099");
+        let mock_weth_code = build_c12_3c_mock_weth_credit_code(BOTVM_EXECUTOR);
+        let mock_oracle_code = build_c13_3_mock_slot_oracle_code();
+        let mock_exec_code =
+            build_c13_3_mock_oracle_tag_executor_code(WETH_ADDRESS, oracle_addr);
+        let weth_exec_slot = weth_balance_slot(BOTVM_EXECUTOR);
+        let revm = seed_memory_revm(
+            bh,
+            block_number,
+            &[
+                (
+                    BOTVM_EXECUTOR,
+                    1,
+                    U256::ZERO,
+                    Some(&mock_exec_code),
+                    Vec::new(),
+                ),
+                (
+                    oracle_addr,
+                    1,
+                    U256::ZERO,
+                    Some(&mock_oracle_code),
+                    Vec::new(),
+                ),
+                (
+                    BOTVM_OWNER,
+                    10,
+                    U256::from(50_000_000_000_000_000_000u128),
+                    None,
+                    Vec::new(),
+                ),
+                (
+                    WETH_ADDRESS,
+                    1,
+                    U256::ZERO,
+                    Some(&mock_weth_code),
+                    vec![(weth_exec_slot, U256::from(100_000_000_000_000_000_000u128))],
+                ),
+            ],
+        )?;
+
+        // Register a real StartupPrefixBatchProbe for `victim_edge` with a tiny in-memory owner
+        // mock returning `amount_out = 1.05 ETH` on post-victim R2!
+        let probe_in = one_eth;
+        let probe_out = U256::from(1_050_000_000_000_000_000u128);
+        let mut leg_b = BotVmRuntimeAmountProgram::new();
+        leg_b.direct_call(&format!("{pool_victim:#x}"), &[0x11, 0x22, 0x33, 0x44])?;
+        let compiled_probe = compile_startup_prefix_batch_probe(
+            "victim_edge",
+            pool_victim,
+            &format!("{pool_victim:#x}"),
+            BOTVM_EXECUTOR,
+            BOTVM_OWNER,
+            probe_in,
+            &[StartupPrefixLegSpec {
+                token_in: WETH_ADDRESS,
+                token_out: tok_x,
+                program_bytes: leg_b.bytes()?,
+            }],
+            1_500_000,
+            false,
+            Some(0),
+            vec![format!("{pool_victim:#x}")],
+            None,
+        )?;
+        let recorder_addr = compiled_probe.recorder;
+        let base_r2_overrides = vec![WireMdbxAccountOverride {
+            address: BOTVM_OWNER,
+            balance: Some(U256::from(100_000_000_000_000_000_000u128)),
+            nonce: Some(0),
+            inline_code: Some(build_c13_3_mock_batch_probe_owner_code(probe_in, probe_out)),
+            code_bundle_id: None,
+            state_clear: false,
+            state_diff: Vec::new(),
+        }];
+
+        // Compile execution legs where the return leg carries tag `0x01` (public), `0x02` (titan),
+        // or `0x03` (bombora). `BOTVM_EXECUTOR` reads `SLOAD(tag)` to compute realized profit!
+        let mut legs_map = HashMap::new();
+        let mut route_descs = Vec::new();
+        let edge_defs: [(&str, Address, Address, Address, [u8; 4]); 4] = [
+            ("victim_edge", pool_victim, WETH_ADDRESS, tok_x, [0x11, 0x22, 0x33, 0x44]),
+            ("public_ret_edge", pool_public_ret, tok_x, WETH_ADDRESS, [0xde, 0xad, 0xbe, 0x01]),
+            ("propamm_titan_edge", pool_prop_titan, tok_x, WETH_ADDRESS, [0xde, 0xad, 0xbe, 0x02]),
+            ("propamm_bombora_edge", pool_prop_bombora, tok_x, WETH_ADDRESS, [0xde, 0xad, 0xbe, 0x03]),
+        ];
+        for (eid, pool, tin, tout, marker) in edge_defs {
+            let mut b = BotVmRuntimeAmountProgram::new();
+            b.direct_call(&format!("{pool:#x}"), &marker)?;
+            let prog = b.bytes()?;
+            legs_map.insert(
+                eid.to_string(),
+                CompiledExecutionLeg {
+                    token_in: format!("{tin:#x}"),
+                    token_out: format!("{tout:#x}"),
+                    program_hex: format!("0x{}", hex::encode(&prog)),
+                    program: prog,
+                    input_mode: None,
+                    is_dynamic_signed: false,
+                    used_rate_fallback: false,
+                    variant_id: None,
+                },
+            );
+            route_descs.push(RouteEdgeDescriptor {
+                edge_id: eid.to_string(),
+                pool_address: format!("{pool:#x}"),
+                token_in: format!("{tin:#x}"),
+                token_out: format!("{tout:#x}"),
+                instance_key: format!("{pool:#x}"),
+                resources: vec![format!("{pool:#x}")],
+                conflict_resources: vec![format!("{pool:#x}")],
+                leaves_standing_position: false,
+                is_dynamic_rfq: false,
+                is_credit: false,
+            });
+        }
+
+        struct SimpleLegSession {
+            executor: String,
+            legs: HashMap<String, CompiledExecutionLeg>,
+        }
+        impl ExecutionLegSession for SimpleLegSession {
+            fn executor(&self) -> &str {
+                &self.executor
+            }
+            fn is_prepared(&self, edge_id: &str) -> bool {
+                self.legs.contains_key(edge_id)
+            }
+            fn prepare_edges(&self, edge_ids: &[String]) -> Result<usize, String> {
+                Ok(edge_ids.iter().filter(|id| self.legs.contains_key(*id)).count())
+            }
+            fn execution_variant_ids(&self, _edge_id: &str) -> Vec<String> {
+                Vec::new()
+            }
+            fn compile_execution_leg(
+                &self,
+                edge_id: &str,
+                _executor: &str,
+                _variant_id: Option<&str>,
+            ) -> Option<CompiledExecutionLeg> {
+                self.legs.get(edge_id).cloned()
+            }
+        }
+
+        let leg_sess = Arc::new(SimpleLegSession {
+            executor: format!("{BOTVM_EXECUTOR:#x}"),
+            legs: legs_map,
+        });
+        let tpl_cache = Arc::new(CycleTemplateCache::new(64));
+        let mut compiler = BackrunRouteCompiler::new(
+            format!("{BOTVM_EXECUTOR:#x}"),
+            format!("{BOTVM_OWNER:#x}"),
+            None,
+            true,
+            leg_sess,
+            tpl_cache,
+        );
+        for d in route_descs {
+            compiler.register_edge(d);
+        }
+        compiler.register_funding(
+            &format!("{WETH_ADDRESS:#x}"),
+            FundingChoice::morpho_default(BigInt::from(100_000_000_000_000_000_000u128)),
+        );
+        let compiler = Arc::new(compiler);
+
+        let snapshots = Arc::new(BlockSnapshotStore::new(Arc::clone(&snapshot)));
+        let r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
+            Arc::clone(&snapshots),
+            Arc::clone(&revm),
+        ));
+        r2_overlay.commit_block_snapshot(Arc::clone(&snapshot), CommitSnapshotMeta::default())?;
+        let audit = r2_overlay.register_probes(&[compiled_probe.spec]);
+        assert_eq!(audit.succeeded_edges, 1);
+
+        let addr_index = Arc::new(StateStreamAddressIndex::from_static_topology(
+            Arc::clone(&topo),
+            BTreeSet::new(),
+            None,
+        ));
+
+        Ok(C13VictimOverlayHarness {
+            snapshot,
+            revm,
+            compiler,
+            r2_overlay,
+            addr_index,
+            base_r2_overrides,
+            recorder_addr,
+            oracle_addr,
+            pool_victim,
+            pool_prop_titan,
+            pool_prop_bombora,
+            target_block,
+            bh,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_stream_via_evaluator_part4(
+        h: &C13VictimOverlayHarness,
+        stream_name: &str,
+        conn_epoch: u64,
+        seq: u64,
+        venue_key: &str,
+        prop_edge_id: &str,
+        prop_pool: Address,
+        slot_tag: u64,
+        profit_wei: U256,
+        extra_slot_override: Option<(u64, U256)>,
+        disabled_edge: Option<&str>,
+        clear_mid_r2: bool,
+        clock: &VirtualClock,
+    ) -> Result<(), String> {
+        let now_ms = clock.now_unix_ms();
+        let exp_ms = now_ms + 3_000;
+        let one_eth = U256::from(1_000_000_000_000_000_000u128);
+        let quote_out = U256::from(1_080_000_000_000_000_000u128);
+
+        let mut exec_slots: BTreeMap<String, String> = BTreeMap::new();
+        let slot_key_hex = format!("{:#x}", B256::from(U256::from(slot_tag).to_be_bytes::<32>()));
+        let slot_val_hex = format!("{:#x}", B256::from(profit_wei.to_be_bytes::<32>()));
+        exec_slots.insert(slot_key_hex, slot_val_hex);
+        if let Some((extra_tag, extra_val)) = extra_slot_override {
+            exec_slots.insert(
+                format!("{:#x}", B256::from(U256::from(extra_tag).to_be_bytes::<32>())),
+                format!("{:#x}", B256::from(extra_val.to_be_bytes::<32>())),
+            );
+        }
+        let mut merged_diff = BTreeMap::new();
+        merged_diff.insert(format!("{:#x}", h.oracle_addr), exec_slots);
+
+        let digest_hex = format!("{:#x}", keccak256(format!("{stream_name}:{seq}:{slot_tag}")));
+        let snap = StreamFrameSnapshot {
+            stream_name: stream_name.to_string(),
+            ws_url: "wss://example.invalid".to_string(),
+            connection_epoch: conn_epoch,
+            seq,
+            target_block: Some(h.target_block),
+            target_slot: Some(900_001),
+            fee_recipient: None,
+            has_trusted_metadata: true,
+            received_at_ms: now_ms as f64,
+            earliest_expires_at_ms: exp_ms as f64,
+            active_venue_count: 1,
+            venues: vec![mev_contracts::StreamVenueSnapshot {
+                venue_key: venue_key.to_string(),
+                quote_address: Some(format!("{prop_pool:#x}")),
+                maker: Some("maker-test".to_string()),
+                priced_addresses: vec![format!("{prop_pool:#x}")],
+                state_diff_addresses: vec![format!("{:#x}", h.oracle_addr)],
+                state_diff: BTreeMap::new(),
+                input_digest: format!("digest-{stream_name}-{seq}"),
+                updated_at_ms: now_ms as f64,
+                expires_at_ms: exp_ms as f64,
+            }],
+            priced_addresses: vec![format!("{prop_pool:#x}")],
+            state_diff_addresses: vec![format!("{:#x}", h.oracle_addr)],
+            withdrawn_addresses: Vec::new(),
+            conflicting_addresses: Vec::new(),
+            merged_state_diff: merged_diff,
+            state_diff_digest: digest_hex,
+            slot_count: 1,
+            venue_input_digests: None,
+        };
+
+        let store = h.r2_overlay.overlay_store();
+        store.on_stream_connect(stream_name, conn_epoch);
+        store.set_execution_context_all(
+            h.bh,
+            h.snapshot.graph_generation,
+            h.r2_overlay.current_execution_epoch(),
+        );
+        store
+            .apply_snapshot(&snap)
+            .map_err(|e| format!("apply_snapshot failed: {e:?}"))?;
+
+        struct Part4MockR2Provider {
+            edge_id: String,
+            venue_key: String,
+            amount_in: U256,
+            amount_out: U256,
+            disabled_edge: Option<String>,
+            clear_stream: Option<String>,
+        }
+        impl FrameR2QuoteProvider for Part4MockR2Provider {
+            fn resolve_frame_r2_quotes(
+                &self,
+                _bundle: &CommittedBlockBundle,
+                _frame: &StreamFrameSnapshot,
+                _table: &UnifiedEnumTable,
+                ctx: &OpportunityEvalContext<'_>,
+            ) -> Result<FrameR2QuoteBundle, String> {
+                if let Some(ref s) = self.clear_stream {
+                    let _ = ctx.r2_overlay.overlay_store().inner_store().clear_overlay(Some(s));
+                }
+                let mut ownership = FrameEdgeOwnership {
+                    venue_keys_by_edge: BTreeMap::new(),
+                    priced_edge_ids: BTreeSet::from([self.edge_id.clone()]),
+                    diff_only_edge_ids: Vec::new(),
+                    ever_priced_edge_ids: BTreeSet::from([self.edge_id.clone()]),
+                    suppressed_ever_priced_diff_edge_ids: BTreeSet::new(),
+                };
+                ownership
+                    .venue_keys_by_edge
+                    .insert(self.edge_id.clone(), BTreeSet::from([self.venue_key.clone()]));
+                let mut raw_disabled = BTreeSet::new();
+                let mut active_quotes =
+                    vec![EdgeQuote::new(self.edge_id.clone(), self.amount_in, self.amount_out)];
+                if let Some(ref dis) = self.disabled_edge {
+                    raw_disabled.insert(dis.clone());
+                    active_quotes.push(EdgeQuote::new(dis.clone(), self.amount_in, self.amount_out));
+                }
+                Ok(FrameR2QuoteBundle {
+                    active_quotes,
+                    raw_disabled_edge_ids: raw_disabled,
+                    ownership,
+                    ..FrameR2QuoteBundle::default()
+                })
+            }
+        }
+
+        let ss_eval = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                chain_id: 1,
+                executor_address: BOTVM_EXECUTOR,
+                owner_address: BOTVM_OWNER,
+                weth_address: WETH_ADDRESS,
+                funding_tokens: vec![WETH_ADDRESS],
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&h.revm),
+            None,
+            None,
+            None,
+        )
+        .with_r2_quote_provider(Arc::new(Part4MockR2Provider {
+            edge_id: prop_edge_id.to_string(),
+            venue_key: venue_key.to_string(),
+            amount_in: one_eth,
+            amount_out: quote_out,
+            disabled_edge: disabled_edge.map(str::to_string),
+            clear_stream: clear_mid_r2.then(|| stream_name.to_string()),
+        }));
+
+        let sink = ContextRecordingWaveSink::new();
+        let telemetry = NoopTestTelemetry::new("c13_3_part4");
+        let ctx = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock,
+            r2_overlay: &h.r2_overlay,
+            wave_sink: &sink,
+            telemetry: &telemetry,
+            admission_pre_verified: true,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+        let task = OpportunityTask {
+            task_id: 7000 + seq,
+            source: OpportunitySource::StateStream,
+            stream_name: stream_name.to_string(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&h.snapshot),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::StateStream(Box::new(snap))),
+            channel_hint: None,
+            target_block: Some(h.target_block),
+            received_at_ms: now_ms,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        let _ = ss_eval.evaluate_opportunity_task_detailed(&task, &ctx)?;
+        Ok(())
+    }
+
+    #[test]
+    fn c13_3_part4_state_stream_r2_publishes_guarded_overlay_and_rejects_concurrent_clear()
+    -> Result<(), String> {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+        let clock = VirtualClock::new(1_798_950_000_000);
+        let h = build_c13_3_victim_overlay_harness(U256::from(1_050_000_000_000_000_000u128))?;
+
+        // 1. Concurrent `clear_overlay` during R2 MUST reject publication atomically (R-14)!
+        publish_stream_via_evaluator_part4(
+            &h,
+            "titan-eu",
+            7,
+            1,
+            "venue:titan-prop",
+            "propamm_titan_edge",
+            h.pool_prop_titan,
+            2,
+            U256::from(40_000_000_000_000_000u128),
+            None,
+            Some("propamm_bombora_edge"),
+            true,
+            &clock,
+        )?;
+        let q = OverlayFreshnessQuery {
+            head_number: h.snapshot.block_number,
+            head_hash: h.bh,
+            graph_generation: h.snapshot.graph_generation,
+            now_ms: clock.now_unix_ms(),
+            max_age_ms: Some(500),
+            require_trusted_metadata: true,
+        };
+        assert!(
+            h.r2_overlay
+                .overlay_store()
+                .read_fresh_overlays_validated(&q, h.r2_overlay.current_execution_epoch())
+                .is_empty(),
+            "R-14: concurrent clear_overlay mid-R2 MUST reject publication atomically"
+        );
+
+        // 2. Clean StateStream R2 frame publishes canonical guarded overlay with disabled stripped!
+        publish_stream_via_evaluator_part4(
+            &h,
+            "titan-eu",
+            7,
+            2,
+            "venue:titan-prop",
+            "propamm_titan_edge",
+            h.pool_prop_titan,
+            2,
+            U256::from(40_000_000_000_000_000u128),
+            None,
+            Some("propamm_bombora_edge"),
+            false,
+            &clock,
+        )?;
+        let fresh = h
+            .r2_overlay
+            .overlay_store()
+            .read_fresh_overlays_validated(&q, h.r2_overlay.current_execution_epoch());
+        assert_eq!(fresh.len(), 1);
+        let ov = &fresh[0];
+        assert_eq!(ov.stream_name, "titan-eu");
+        assert_eq!(ov.connection_epoch, 7);
+        assert_eq!(ov.snapshot_seq, 2);
+        assert_eq!(ov.target_block, h.target_block);
+        assert!(ov.has_trusted_metadata);
+        assert_eq!(ov.quotes.len(), 1);
+        assert_eq!(ov.quotes[0].edge_id, "propamm_titan_edge");
+        assert!(ov.disabled_edge_ids.contains("propamm_bombora_edge"));
+        assert!(ov.merged_state_diff.accounts.contains_key(&h.oracle_addr));
+        assert_eq!(
+            ov.pinned_venue_versions.get("venue:titan-prop").copied(),
+            Some(2),
+            "version 1 was consumed by the mid-R2 cleared seq=1 frame; seq=2 with new digest is v2"
+        );
+        assert_eq!(
+            ov.shared_state_versions.get(&h.oracle_addr).copied(),
+            Some(2),
+            "on_stream_connect + re-apply advances shared_high_water monotonically to v2"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn c13_3_part5_public_mempool_pass_a_decontaminated_and_pass_b_propamm_boost_e2e()
+    -> Result<(), String> {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+        let clock = VirtualClock::new(1_798_951_000_000);
+        let one_eth = U256::from(1_000_000_000_000_000_000u128);
+        let h = build_c13_3_victim_overlay_harness(one_eth)?;
+
+        let profit_a = U256::from(20_000_000_000_000_000u128); // 0.02 ETH (Pass A pure public)
+        let profit_titan = U256::from(40_000_000_000_000_000u128); // 0.04 ETH (2.0x -> passes Gate 2!)
+        let profit_bombora = U256::from(21_000_000_000_000_000u128); // 0.021 ETH (1.05x -> blocked by Gate 2!)
+
+        // Publish TWO independent builder overlays via Part 4:
+        // - titan-eu: sets slot(2) = 0.04 ETH AND sets slot(1) = 0.001 ETH (victim diff MUST
+        //   overwrite slot(1) on top to prove `[ov.merged_state_diff] -> [victim_r1.state_diff]`!)
+        // - bombora: sets slot(3) = 0.021 ETH (below 1.20x Gate 2 threshold -> MUST NOT emit!)
+        publish_stream_via_evaluator_part4(
+            &h,
+            "titan-eu",
+            7,
+            1,
+            "venue:titan-prop",
+            "propamm_titan_edge",
+            h.pool_prop_titan,
+            2,
+            profit_titan,
+            Some((1, U256::from(1_000_000_000_000_000u128))),
+            None,
+            false,
+            &clock,
+        )?;
+        publish_stream_via_evaluator_part4(
+            &h,
+            "bombora",
+            9,
+            1,
+            "venue:bombora-prop",
+            "propamm_bombora_edge",
+            h.pool_prop_bombora,
+            3,
+            profit_bombora,
+            None,
+            None,
+            false,
+            &clock,
+        )?;
+
+        // Victim R1 diff sets slot(1) = 0.02 ETH (public return pool profit) on `oracle_addr`.
+        let mut victim_diff = CanonicalStateDiff::default();
+        let mut victim_slots = BTreeMap::new();
+        victim_slots.insert(
+            B256::from(U256::from(1u64).to_be_bytes::<32>()),
+            B256::from(profit_a.to_be_bytes::<32>()),
+        );
+        victim_diff.accounts.insert(
+            h.oracle_addr,
+            StateDiffAccountOverride {
+                slots: victim_slots,
+                ..StateDiffAccountOverride::default()
+            },
+        );
+
+        let evaluator = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                chain_id: 1,
+                executor_address: BOTVM_EXECUTOR,
+                owner_address: BOTVM_OWNER,
+                weth_address: WETH_ADDRESS,
+                funding_tokens: vec![WETH_ADDRESS],
+                base_r2_overrides: h.base_r2_overrides.clone(),
+                forbidden_r2_harness_addresses: vec![h.recorder_addr],
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&h.revm),
+            Some(Arc::clone(&h.compiler)),
+            None,
+            None,
+        )
+        .with_address_index(Arc::clone(&h.addr_index))
+        .with_victim_tx_simulator(Arc::new(MockVictimSim {
+            outcome: VictimTxR1Outcome {
+                ok: true,
+                status: true,
+                r1_executed: true,
+                victim_provenance: VictimR1Provenance::SignedRawTx,
+                gas_used: 70_000,
+                state_diff: victim_diff,
+                touched_addresses: vec![h.pool_victim],
+                logs: Vec::new(),
+                reason: None,
+            },
+        }));
+
+        let sink = ContextRecordingWaveSink::new();
+        let telemetry = NoopTestTelemetry::new("c13_3_part5_e2e");
+        let ctx = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: &clock,
+            r2_overlay: &h.r2_overlay,
+            wave_sink: &sink,
+            telemetry: &telemetry,
+            admission_pre_verified: true,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+
+        let victim_tx_hash =
+            b256!("deadbeef0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c");
+        let victim_raw = Bytes::from_static(&[0x02, 0xf8, 0x05, 0xaa, 0xbb, 0xcc]);
+        let task = OpportunityTask {
+            task_id: 8001,
+            source: OpportunitySource::PublicMempool,
+            stream_name: "public-mempool".into(),
+            tier: HotPoolTier::BestEffortMempool,
+            block_snapshot: Arc::clone(&h.snapshot),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::PublicMempool {
+                tx_hash: victim_tx_hash,
+                raw_tx: victim_raw,
+                from: Address::repeat_byte(0x99),
+                to: None,
+            }),
+            channel_hint: None,
+            target_block: Some(h.target_block),
+            received_at_ms: clock.now_unix_ms(),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+
+        let (outcome, rec) = evaluator.evaluate_opportunity_task_detailed(&task, &ctx)?;
+        let submitted = sink.snapshot();
+        assert_eq!(
+            outcome.waves_submitted, 2,
+            "outcome={outcome:?} rec={rec:?} submitted={:?}",
+            submitted
+                .iter()
+                .map(|(w, c)| (&w.logical_replacement_uuid, &c.overlay_builder_stream))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            submitted.len(),
+            2,
+            "expected exactly Pass A + Titan Pass B (Bombora 1.05x blocked by Gate 2), got {:?}",
+            submitted
+                .iter()
+                .map(|(w, c)| (&w.logical_replacement_uuid, &c.overlay_builder_stream))
+                .collect::<Vec<_>>()
+        );
+
+        // Wave 0 = Decontaminated Pass A (pure public pools, multi-builder fan-out).
+        let (w_a, ctx_a) = &submitted[0];
+        assert_eq!(
+            w_a.logical_replacement_uuid,
+            format!("victim:public-mempool:deadbeef:base:{}", h.target_block)
+        );
+        assert_eq!(
+            w_a.edge_ids,
+            vec!["victim_edge".to_string(), "public_ret_edge".to_string()]
+        );
+        assert_eq!(ctx_a.overlay_builder_stream, None);
+        assert!(w_a.pinned_venue_versions.is_empty());
+
+        // Wave 1 = Per-Stream PropAMM Boost Pass B (`titan-eu`, >= 1.20x Pass A, pinned!).
+        let (w_b, ctx_b) = &submitted[1];
+        assert_eq!(
+            w_b.logical_replacement_uuid,
+            format!(
+                "victim:public-mempool:deadbeef:overlay:titan-eu:{}",
+                h.target_block
+            )
+        );
+        assert_eq!(
+            w_b.edge_ids,
+            vec!["victim_edge".to_string(), "propamm_titan_edge".to_string()]
+        );
+        assert_eq!(ctx_b.overlay_builder_stream.as_deref(), Some("titan-eu"));
+        assert_eq!(w_b.connection_epoch, 7);
+        assert!(
+            w_b.net_profit_wei * U256::from(100u64) >= w_a.net_profit_wei * U256::from(120u64)
+                && w_b.net_profit_wei > w_a.net_profit_wei
+        );
+        assert_eq!(
+            w_b.pinned_venue_versions,
+            vec![("venue:titan-prop".to_string(), 1)]
+        );
+        assert!(!w_b.shared_state_versions.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn c13_3_part5_pass_b_zero_pass_a_and_gateway_and_withdrawal_and_p0_08_guards()
+    -> Result<(), String> {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+        let clock = VirtualClock::new(1_798_952_000_000);
+        // Subcase A: Public return edge has NO base quote (`pass_a_net == 0`), ONLY Titan PropAMM
+        // is profitable -> Pass B MUST still fire when Pass A emitted 0 waves!
+        let h_zero_a = build_c13_3_victim_overlay_harness(U256::ZERO)?;
+        publish_stream_via_evaluator_part4(
+            &h_zero_a,
+            "titan-eu",
+            7,
+            1,
+            "venue:titan-prop",
+            "propamm_titan_edge",
+            h_zero_a.pool_prop_titan,
+            2,
+            U256::from(30_000_000_000_000_000u128),
+            None,
+            None,
+            false,
+            &clock,
+        )?;
+        let make_eval = |h: &C13VictimOverlayHarness, touched: Vec<Address>| {
+            UnifiedOpportunityEvaluator::new(
+                UnifiedEvaluatorConfig {
+                    chain_id: 1,
+                    executor_address: BOTVM_EXECUTOR,
+                    owner_address: BOTVM_OWNER,
+                    weth_address: WETH_ADDRESS,
+                    funding_tokens: vec![WETH_ADDRESS],
+                    base_r2_overrides: h.base_r2_overrides.clone(),
+                    forbidden_r2_harness_addresses: vec![h.recorder_addr],
+                    ..UnifiedEvaluatorConfig::default()
+                },
+                Arc::clone(&h.revm),
+                Some(Arc::clone(&h.compiler)),
+                None,
+                None,
+            )
+            .with_address_index(Arc::clone(&h.addr_index))
+            .with_victim_tx_simulator(Arc::new(MockVictimSim {
+                outcome: VictimTxR1Outcome {
+                    ok: true,
+                    status: true,
+                    r1_executed: true,
+                    victim_provenance: VictimR1Provenance::SignedRawTx,
+                    gas_used: 70_000,
+                    state_diff: CanonicalStateDiff::default(),
+                    touched_addresses: touched,
+                    logs: Vec::new(),
+                    reason: None,
+                },
+            }))
+        };
+
+        let eval_zero_a = make_eval(&h_zero_a, vec![h_zero_a.pool_victim]);
+        let sink_a = ContextRecordingWaveSink::new();
+        let telemetry_a = NoopTestTelemetry::new("c13_3_zero_a");
+        let ctx_a = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: &clock,
+            r2_overlay: &h_zero_a.r2_overlay,
+            wave_sink: &sink_a,
+            telemetry: &telemetry_a,
+            admission_pre_verified: true,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+        let tx_hash = b256!("cafebabe0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c");
+        let pm_task = OpportunityTask {
+            task_id: 8101,
+            source: OpportunitySource::PublicMempool,
+            stream_name: "public-mempool".into(),
+            tier: HotPoolTier::BestEffortMempool,
+            block_snapshot: Arc::clone(&h_zero_a.snapshot),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::PublicMempool {
+                tx_hash,
+                raw_tx: Bytes::from_static(&[0x02, 0xf8, 0x05, 0x11, 0x22]),
+                from: Address::repeat_byte(0x99),
+                to: None,
+            }),
+            channel_hint: None,
+            target_block: Some(h_zero_a.target_block),
+            received_at_ms: clock.now_unix_ms(),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        let (out_a, rec_a) = eval_zero_a.evaluate_opportunity_task_detailed(&pm_task, &ctx_a)?;
+        assert_eq!(
+            out_a.waves_submitted, 1,
+            "out_a={out_a:?} rec_a={rec_a:?}"
+        );
+        assert!(rec_a.profitable);
+        let sub_a = sink_a.snapshot();
+        assert_eq!(sub_a.len(), 1);
+        assert_eq!(
+            sub_a[0].0.logical_replacement_uuid,
+            format!(
+                "victim:public-mempool:cafebabe:overlay:titan-eu:{}",
+                h_zero_a.target_block
+            )
+        );
+        assert_eq!(sub_a[0].1.overlay_builder_stream.as_deref(), Some("titan-eu"));
+
+        // Subcase B: `MevBlocker` auction gateway MUST NEVER trigger Pass B!
+        let sink_mb = ContextRecordingWaveSink::new();
+        let telemetry_mb = NoopTestTelemetry::new("c13_3_mb");
+        let ctx_mb = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: &clock,
+            r2_overlay: &h_zero_a.r2_overlay,
+            wave_sink: &sink_mb,
+            telemetry: &telemetry_mb,
+            admission_pre_verified: true,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+        let mb_task = OpportunityTask {
+            task_id: 8102,
+            source: OpportunitySource::MevBlocker,
+            stream_name: "mev-blocker".into(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&h_zero_a.snapshot),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::MevBlocker {
+                tx_hash,
+                hint_json: r#"{"txs":["0x02f8051122"]}"#.to_string(),
+            }),
+            channel_hint: None,
+            target_block: Some(h_zero_a.target_block),
+            received_at_ms: clock.now_unix_ms(),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        let (out_mb, _) = eval_zero_a.evaluate_opportunity_task_detailed(&mb_task, &ctx_mb)?;
+        assert_eq!(
+            out_mb.waves_submitted, 0,
+            "Pass B MUST NEVER trigger on MevBlocker auction gateway"
+        );
+        assert!(sink_mb.snapshot().is_empty());
+
+        // Subcase C: P0-08 — if victim ALSO touched `pool_prop_titan`, Pass B MUST NOT inject
+        // pre-victim `ov.quotes` for `propamm_titan_edge`!
+        let eval_p08 = make_eval(&h_zero_a, vec![h_zero_a.pool_victim, h_zero_a.pool_prop_titan]);
+        let sink_p08 = ContextRecordingWaveSink::new();
+        let telemetry_p08 = NoopTestTelemetry::new("c13_3_p08");
+        let ctx_p08 = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: &clock,
+            r2_overlay: &h_zero_a.r2_overlay,
+            wave_sink: &sink_p08,
+            telemetry: &telemetry_p08,
+            admission_pre_verified: true,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+        let (out_p08, _) = eval_p08.evaluate_opportunity_task_detailed(&pm_task, &ctx_p08)?;
+        assert_eq!(
+            out_p08.waves_submitted, 0,
+            "P0-08: victim-touched PropAMM edge MUST NOT use pre-victim overlay quote in Pass B"
+        );
+
+        // Subcase D: Withdrawing `"venue:titan-prop"` invalidates Pass B via Gate 3 / read-side validation!
+        assert!(
+            h_zero_a
+                .r2_overlay
+                .overlay_store()
+                .withdraw_venue("titan-eu", "venue:titan-prop")
+        );
+        let sink_wd = ContextRecordingWaveSink::new();
+        let telemetry_wd = NoopTestTelemetry::new("c13_3_wd");
+        let ctx_wd = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: &clock,
+            r2_overlay: &h_zero_a.r2_overlay,
+            wave_sink: &sink_wd,
+            telemetry: &telemetry_wd,
+            admission_pre_verified: true,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+        let (out_wd, _) = eval_zero_a.evaluate_opportunity_task_detailed(&pm_task, &ctx_wd)?;
+        assert_eq!(
+            out_wd.waves_submitted, 0,
+            "withdrawn venue MUST prevent Pass B from emitting stale overlay wave"
+        );
         Ok(())
     }
 }

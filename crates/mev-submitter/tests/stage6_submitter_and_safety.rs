@@ -1829,6 +1829,7 @@ fn astra_p0_14_multi_channel_routing_all_four_channels_and_fail_closed_private_g
         victim_tx_hashes: Vec::new(),
         target_channels: vec![WaveChannelKind::MevShare],
         requires_victim_context: true,
+        overlay_builder_stream: None,
     };
     assert_eq!(
         sink.submit_wave_with_context(&cand, &missing_share_ctx, &clock).kind,
@@ -1840,6 +1841,7 @@ fn astra_p0_14_multi_channel_routing_all_four_channels_and_fail_closed_private_g
         victim_tx_hashes: vec![victim_hash],
         target_channels: vec![WaveChannelKind::BuilderBundle],
         requires_victim_context: true,
+        overlay_builder_stream: None,
     };
     assert_eq!(
         sink.submit_wave_with_context(&cand, &missing_builder_victim_ctx, &clock)
@@ -1863,6 +1865,7 @@ fn astra_p0_14_multi_channel_routing_all_four_channels_and_fail_closed_private_g
         victim_tx_hashes: vec![victim_hash],
         target_channels: vec![WaveChannelKind::Servo],
         requires_victim_context: true,
+        overlay_builder_stream: None,
     };
     assert_eq!(
         no_key_servo
@@ -1886,6 +1889,7 @@ fn astra_p0_14_multi_channel_routing_all_four_channels_and_fail_closed_private_g
             WaveChannelKind::Servo,
         ],
         requires_victim_context: true,
+        overlay_builder_stream: None,
     };
     let disp = sink.submit_wave_with_context(&cand, &full_ctx, &clock);
     assert_eq!(disp.kind, WaveDispositionKind::Submitted);
@@ -2403,6 +2407,7 @@ fn astra_r2_p0_14_replacement_inherits_stored_submission_context_channels_and_vi
             WaveChannelKind::Servo,
         ],
         requires_victim_context: true,
+        overlay_builder_stream: None,
     };
     let disp1 = sink.submit_wave_with_context(&cand, &orig_ctx, &clock);
     assert_eq!(disp1.kind, WaveDispositionKind::Submitted);
@@ -2506,6 +2511,7 @@ fn astra_r2_p0_14_replacement_inherits_stored_submission_context_channels_and_vi
         victim_tx_hashes: vec![victim_hash_ms],
         target_channels: vec![WaveChannelKind::MevShare],
         requires_victim_context: true,
+        overlay_builder_stream: None,
     };
     let disp_ms = sink.submit_wave_with_context(&ms_cand, &ms_ctx, &clock);
     assert_eq!(disp_ms.kind, WaveDispositionKind::Submitted);
