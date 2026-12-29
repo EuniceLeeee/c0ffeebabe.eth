@@ -1,7 +1,8 @@
 //! Pure deterministic port of `listener/src/searcher/execution/disjoint-cycle-packer.ts`
-//! (`0x16 TRY_SUBSCRIPT` multi-cycle packing, conflict-resource disjointness, Gate 1 EIP-3529
-//! refund-evaporation & 1.3x OOG headroom, Gate 2 primary-alone worst-case gas survival guard,
-//! and Gate 3 strict Pareto dominance).
+//! (`0x16 TRY_SUBSCRIPT` multi-cycle packing, pair-scoped independent-oracle PropAMM + public
+//! conflict-resource disjointness, Gate 1 EIP-3529 refund-evaporation & 1.3x OOG headroom,
+//! Gate 2 primary worst-case OOG + secondary standalone/compact-sibling survival guard, and
+//! Gate 3 strict Pareto dominance).
 //!
 //! Hard invariants: `#![forbid(unsafe_code)]`, ZERO `serde_json::Value`, ZERO `napi`,
 //! ZERO `SystemTime::now()`, ZERO runtime `.unwrap()`/`.expect()`.
@@ -36,6 +37,21 @@ const MIN_SECONDARY_SUBSCRIPT_GAS_CAP: u64 = 80_000;
 const WORST_CASE_0X17_POST_HOOK_GAS: u64 = 68_000;
 const BATCH_PROBE_COLD_INNER_ALLOWANCE: u64 = 20_000;
 const PER_SUBSCRIPT_DISPATCH_OVERHEAD: u64 = 8_000;
+/// Realistic early-revert gas allowance for a compact/homogeneous sibling cycle when checking
+/// Secondary `c_i` (`i >= 1`) Gate 2 survival (`~100k` gas + `8k` dispatch = `108k` gas).
+///
+/// Mainnet empirical early-revert gas across unlanded/stale PropAMM cycles (`Wilbrr` 72k–94k,
+/// `ElZorro` 79k–86k, `Goliath` inactive pair 108k, `Bebop` 124k–133k, `Tempest` 148k) sits
+/// around `~100k` gas. Applying this realistic early-revert bound to compact/comparable siblings
+/// rejects thin secondaries paired with comparable-gas siblings (`CL-26735302`) while avoiding
+/// forcing a compact secondary (`~161k` gas) to absorb a heavy heterogeneous primary's entire
+/// `1.25x + 35k` OOG cap (`26737452`: `c0` `709.6k` inner / `922k` cap vs `c1` `161.3k` inner).
+const SECONDARY_COMPACT_SIBLING_EARLY_REVERT_GAS: u64 = 100_000;
+/// Ratio above which a sibling cycle (`sibling.estimated_inner_gas >= 2 * c_i.estimated_inner_gas`)
+/// is treated as a heavy heterogeneous sibling for Secondary `c_i` (`i >= 1`) Gate 2 survival:
+/// dynamic `0x17` guarantees zero-loss atomic revert if the heavy sibling burns beyond `c_i`'s
+/// headroom, while `C14.1 ②b` (`slot1`) independently submits `c_i` standalone on the same nonce.
+const HETEROGENEOUS_HEAVY_SIBLING_INNER_GAS_MULTIPLIER: u64 = 2;
 /// Conservative upper bound on BotVM v5 opcode `0x17` wrapper gas executed OUTSIDE the
 /// `[g_pre, g_post]` `gasleft()` bracket (entry dispatch + `onlyOwner` + cold pre-WETH
 /// `balanceOf` ~5.8k + warm post-WETH `balanceOf` ~0.6k + `0x17` math & `TSTORE` ~0.7k +
@@ -292,6 +308,212 @@ pub fn compute_child_worst_case_inner_alone(
     }
 }
 
+/// Computes the principled C14.2 Gate 2 required `0x16` inner gas for a Secondary child `c_i`
+/// (`child_idx >= 1`). Returns `None` for `child_idx == 0` (Primary `c0` MUST ALWAYS use strict
+/// worst-case OOG [`compute_child_worst_case_inner_alone`]) or out-of-bounds indices.
+///
+/// ## 4-State Dominance Proof `(c0, c1) ∈ {0, 1}²` with `slot0 (0x16)` + `slot1 (standalone c1)`
+///
+/// 1. **State `(1, 1)` (`c0` and `c1` both succeed)**:
+///    `slot0 (0x16 + dynamic 0x17)` captures `gross(c0) + gross(c1)` over a single tx intrinsic
+///    and single `0x17` sweep; Gate 3 enforces `packed_bid > primary_single_bid` and
+///    `packed_net >= primary_single_net` (e.g. `26737452`: `+105 µE` / `+41.7%` bid lift).
+/// 2. **State `(1, 0)` (`c0` succeeds, `c1` fails via early revert OR full OOG burn)**:
+///    Primary `c0` (`i == 0`) retains strict worst-case OOG Gate 2 AND Gate 1 reserves `1.3x`
+///    outer `gasLimit` headroom across all children's worst-case caps, so `slot0` ALWAYS lands
+///    `c0` cleanly with `owner_net >= min_net_profit_wei` (zero loss) and dynamic `0x17` bills
+///    only realized gas (zero locked-floor bid tax on early revert).
+/// 3. **State `(0, 1)` (`c0` fails, `c1` succeeds)**:
+///    - If `c0` reverts within `c1`'s gas headroom, dynamic `0x17` lands `c1` directly inside
+///      `slot0` with `owner_net >= min_net_profit_wei` (zero loss).
+///    - If a heavy heterogeneous `c0` burns more gas than `c1` can cover (e.g. `26737452` `c0`
+///      `922k` cap vs `c1` `228 µE`), BotVM v5 `0x17` atomically reverts `"min profit"` at 0 wei
+///      private-builder cost (zero loss, outer gas guaranteed by Gate 1) while `C14.1 ②b`
+///      (`slot1`) independently submits standalone `c1` on the same EOA nonce!
+/// 4. **State `(0, 0)` (both fail)**:
+///    `0x16` reverts `"no successful group"` at 0 wei private-builder cost.
+///
+/// Therefore Secondary `c_i` (`i >= 1`) enforces:
+/// - **(a) Strict standalone `0x17` viability** (`c_i.estimated_inner_gas + PER_SUBSCRIPT_DISPATCH_OVERHEAD`),
+///   rejecting negative or micro-margin dust;
+/// - **(b) Realistic early-revert survival for compact/homogeneous siblings**
+///   (`sibling.estimated_inner_gas < 2 * c_i.estimated_inner_gas`), adding
+///   `min(sibling.estimated_inner_gas, 100_000) + PER_SUBSCRIPT_DISPATCH_OVERHEAD` per compact
+///   sibling so thin secondaries paired with comparable-gas siblings (`CL-26735302`) are still
+///   rejected while genuinely profitable heterogeneous packs (`26737452`) are admitted cleanly.
+pub fn compute_secondary_gate2_required_inner(
+    payload: &PackedMultiCyclePayload,
+    child_idx: usize,
+) -> Option<BigInt> {
+    if child_idx == 0 {
+        return None;
+    }
+    let child = payload.children.get(child_idx)?;
+    let zero = BigInt::from(0u8);
+    let per_disp = BigInt::from(PER_SUBSCRIPT_DISPATCH_OVERHEAD);
+    let early_rev_cap = BigInt::from(SECONDARY_COMPACT_SIBLING_EARLY_REVERT_GAS);
+    let heavy_threshold =
+        &child.estimated_inner_gas * BigInt::from(HETEROGENEOUS_HEAVY_SIBLING_INNER_GAS_MULTIPLIER);
+    let mut required_inner = &child.estimated_inner_gas + &per_disp;
+    for (j, sibling) in payload.children.iter().enumerate() {
+        if j == child_idx {
+            continue;
+        }
+        if child.estimated_inner_gas > zero && sibling.estimated_inner_gas >= heavy_threshold {
+            continue;
+        }
+        let sib_early_rev = if sibling.estimated_inner_gas < early_rev_cap {
+            &sibling.estimated_inner_gas
+        } else {
+            &early_rev_cap
+        };
+        required_inner += sib_early_rev + &per_disp;
+    }
+    Some(required_inner)
+}
+
+/// Canonical pair-scoped conflict token `(pool_key, sorted_token_pair)` for a PropAMM leg.
+///
+/// Multi-pair independent-oracle PropAMM routers (e.g., `Goliath 0x4367985a` exposing separate
+/// per-pair oracle contracts for `WETH/USDC` vs `WETH/USDT` behind one router address) emit the
+/// same coarse `pool_key` across all pairs. Scoping the router's own `pool_key` by the unordered
+/// sorted token pair `(min(token_in, token_out), max(token_in, token_out))` allows disjoint pairs
+/// on the same router to pack independently (`26737134`: `Goliath:WETH/USDT` + `Goliath:WETH/USDC`)
+/// while mapping both directions of the SAME pair (`WETH->USDT` and `USDT->WETH`) onto the exact
+/// same conflict token.
+pub fn pair_scoped_prop_amm_pool_key(
+    pool_key: &str,
+    token_in: alloy_primitives::Address,
+    token_out: alloy_primitives::Address,
+) -> String {
+    let (t0, t1) = if token_in <= token_out {
+        (token_in, token_out)
+    } else {
+        (token_out, token_in)
+    };
+    format!("{pool_key}|pair:{t0:#x}:{t1:#x}")
+}
+
+fn scope_prop_amm_legs_by_pair(legs: &[PropAmmLegUsage]) -> Vec<PropAmmLegUsage> {
+    legs.iter()
+        .map(|leg| {
+            if leg.pool_key.is_empty() || leg.token_in == leg.token_out {
+                return leg.clone();
+            }
+            let scoped_key =
+                pair_scoped_prop_amm_pool_key(&leg.pool_key, leg.token_in, leg.token_out);
+            let write_conflict_resources = leg
+                .write_conflict_resources
+                .iter()
+                .map(|wr| {
+                    if wr.eq_ignore_ascii_case(&leg.pool_key) {
+                        scoped_key.clone()
+                    } else {
+                        wr.clone()
+                    }
+                })
+                .collect();
+            PropAmmLegUsage {
+                pool_key: scoped_key,
+                token_in: leg.token_in,
+                token_out: leg.token_out,
+                write_conflict_resources,
+            }
+        })
+        .collect()
+}
+
+/// Pair-scoped wrapper over [`PackCompatibilityLedger`] preserving every `U2` invariant while
+/// allowing independent-oracle multi-pair PropAMM routers to pack across distinct sorted pairs:
+/// - Public-pool `conflict_resources` (UniV2/V3/V4/Curve/Balancer/shared vaults) remain strictly
+///   mutually exclusive and never collide with raw PropAMM router keys;
+/// - Same-pair PropAMM legs share the identical pair-scoped key: opposite directions are strictly
+///   rejected and same-direction sharing remains capped at [`MAX_SHARED_PROP_AMM_PACK`] (`= 3`);
+/// - Any non-router shared write resource (`wr != pool_key`, e.g. shared liquidity vault) stays
+///   un-scoped and strictly conflicts across distinct pairs/pools;
+/// - Cumulative flashloan borrow caps remain enforced identically via `PackCompatibilityLedger`.
+#[derive(Debug, Default)]
+struct PairScopedPackLedger {
+    inner: PackCompatibilityLedger,
+    claimed_public: HashSet<String>,
+    claimed_raw_prop_pools: HashSet<String>,
+    claimed_non_self_prop_wrs: HashSet<String>,
+}
+
+impl PairScopedPackLedger {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn can_admit(
+        &self,
+        public_conflict_resources: &[String],
+        prop_amm_legs: &[PropAmmLegUsage],
+        flashloan: Option<&FlashloanBorrowUsage>,
+    ) -> bool {
+        for r in public_conflict_resources {
+            if !r.is_empty() && self.claimed_raw_prop_pools.contains(r.as_str()) {
+                return false;
+            }
+        }
+        for leg in prop_amm_legs {
+            if leg.pool_key.is_empty() || leg.token_in == leg.token_out {
+                return false;
+            }
+            if self.claimed_public.contains(leg.pool_key.as_str())
+                || self.claimed_non_self_prop_wrs.contains(leg.pool_key.as_str())
+            {
+                return false;
+            }
+            for wr in &leg.write_conflict_resources {
+                if !wr.is_empty()
+                    && !wr.eq_ignore_ascii_case(&leg.pool_key)
+                    && self.claimed_raw_prop_pools.contains(wr.as_str())
+                {
+                    return false;
+                }
+            }
+        }
+        let scoped_legs = scope_prop_amm_legs_by_pair(prop_amm_legs);
+        self.inner
+            .can_admit(public_conflict_resources, &scoped_legs, flashloan)
+    }
+
+    fn try_admit(
+        &mut self,
+        public_conflict_resources: &[String],
+        prop_amm_legs: &[PropAmmLegUsage],
+        flashloan: Option<&FlashloanBorrowUsage>,
+    ) -> bool {
+        if !self.can_admit(public_conflict_resources, prop_amm_legs, flashloan) {
+            return false;
+        }
+        let scoped_legs = scope_prop_amm_legs_by_pair(prop_amm_legs);
+        if !self
+            .inner
+            .try_admit(public_conflict_resources, &scoped_legs, flashloan)
+        {
+            return false;
+        }
+        for r in public_conflict_resources {
+            if !r.is_empty() {
+                self.claimed_public.insert(r.clone());
+            }
+        }
+        for leg in prop_amm_legs {
+            if !leg.pool_key.is_empty() {
+                self.claimed_raw_prop_pools.insert(leg.pool_key.clone());
+            }
+            for wr in &leg.write_conflict_resources {
+                if !wr.is_empty() && !wr.eq_ignore_ascii_case(&leg.pool_key) {
+                    self.claimed_non_self_prop_wrs.insert(wr.clone());
+                }
+            }
+        }
+        true
+    }
+}
+
 pub fn estimate_candidate_inner_gas(
     gas_used: &BigInt,
     pre_refund_inner_gas_used: Option<&BigInt>,
@@ -453,7 +675,7 @@ pub fn select_disjoint_weth_cycles(
         return None;
     }
 
-    let mut ledger = PackCompatibilityLedger::new();
+    let mut ledger = PairScopedPackLedger::new();
     if !ledger.try_admit(
         &primary.conflict_resources,
         &primary.prop_amm_legs,
@@ -627,17 +849,22 @@ pub fn passes_gate2_pre_revm_lower_bound(
     };
     let req_dist = &eff_min_net + &one;
 
-    // Gate 2 pre-REVM exact necessary condition across EVERY packed child `c_i` (`i = 0..k-1`):
-    // every child (Primary AND every Secondary) must independently survive on-chain `0x17` even
-    // when all sibling children burn their full subscript gas cap via OOG!
+    // Gate 2 pre-REVM exact necessary condition:
+    // - Primary `c0` (`i == 0`): strict worst-case OOG burn of ALL sibling secondaries so Primary
+    //   ALWAYS survives on-chain `0x17` even if every secondary hits its subscript gas cap.
+    // - Secondary `c_i` (`i >= 1`): strict standalone `0x17` viability + realistic early-revert
+    //   survival for compact siblings (exempting heavy heterogeneous primaries covered by atomic
+    //   `0x17` zero-loss revert + `C14.1 ②b` standalone `slot1`).
     for (i, cand) in payload.selected.iter().enumerate() {
-        let Some(worst_inner_alone_i) = compute_child_worst_case_inner_alone(payload, i, None)
-        else {
+        let Some(required_inner_i) = (if i == 0 {
+            compute_child_worst_case_inner_alone(payload, 0, None)
+        } else {
+            compute_secondary_gate2_required_inner(payload, i)
+        }) else {
             return false;
         };
-        let worst_0x17_gas_alone_i =
-            compute_packed_0x17_effective_gas(&profile, &worst_inner_alone_i);
-        let dyn_cost_wei = &worst_0x17_gas_alone_i * next_base_fee;
+        let required_0x17_gas_i = compute_packed_0x17_effective_gas(&profile, &required_inner_i);
+        let dyn_cost_wei = &required_0x17_gas_i * next_base_fee;
         let eff_cost_wei = if dyn_cost_wei > eff_floor_wei {
             dyn_cost_wei
         } else {
@@ -730,8 +957,15 @@ pub fn evaluate_packed_multi_cycle_settlement(
     );
     let packed_0x17_floor_wei = BigInt::from(profile.base_billed_gas) * &input.next_base_fee;
 
-    // Compute worst-case inner gas & 0x17 billed gas across EVERY standalone child survival `c_i` (`i = 0..k-1`).
-    let mut worst_inner_per_child: Vec<BigInt> = Vec::with_capacity(input.payload.selected.len());
+    // Compute:
+    // 1. Gate 1 worst-case OOG inner gas across EVERY child `i = 0..k-1` so outer `gasLimit`
+    //    ALWAYS retains `1.3x` OOG headroom even if any heavy sibling burns its full subscript cap;
+    // 2. Gate 2 required survival inner & 0x17 gas:
+    //    - Primary `c0` (`i == 0`): strict worst-case OOG of all secondary children;
+    //    - Secondary `c_i` (`i >= 1`): strict standalone viability + realistic early-revert
+    //      survival for compact siblings (admitting heterogeneous packs like `26737452`).
+    let mut required_inner_per_child: Vec<BigInt> =
+        Vec::with_capacity(input.payload.selected.len());
     let mut child_survivals: Vec<ChildStandaloneSurvivalConstraint> =
         Vec::with_capacity(input.payload.selected.len());
     let mut max_worst_inner_alone = zero.clone();
@@ -746,13 +980,20 @@ pub fn evaluate_packed_multi_cycle_settlement(
         if worst_inner_alone_i > max_worst_inner_alone {
             max_worst_inner_alone = worst_inner_alone_i.clone();
         }
-        let worst_0x17_gas_alone_i =
-            compute_packed_0x17_effective_gas(&profile, &worst_inner_alone_i);
-        worst_inner_per_child.push(worst_inner_alone_i);
+        let required_inner_i = if i == 0 {
+            worst_inner_alone_i
+        } else {
+            let Some(sec_req) = compute_secondary_gate2_required_inner(&input.payload, i) else {
+                return Ok(None);
+            };
+            sec_req
+        };
+        let required_0x17_gas_i = compute_packed_0x17_effective_gas(&profile, &required_inner_i);
+        required_inner_per_child.push(required_inner_i);
         child_survivals.push(ChildStandaloneSurvivalConstraint {
             cycle_index: cand.cycle_index,
             gross_profit_weth: cand.gross_profit_weth.clone(),
-            worst_alone_gas_units: worst_0x17_gas_alone_i,
+            worst_alone_gas_units: required_0x17_gas_i,
         });
     }
 
@@ -790,9 +1031,9 @@ pub fn evaluate_packed_multi_cycle_settlement(
         safe_packed_raw_swap_gas = min_raw_for_0x17_full;
     }
 
-    // Gate 2: EVERY packed child `c_i` (`i = 0..k-1`) must independently survive on-chain `0x17`
-    // under BOTH early revert AND worst-case OOG burn of all sibling cycles (and >= effective
-    // `gas_budget_floor_wei + min_distributable`).
+    // Gate 2: Primary `c0` (`i == 0`) must survive full worst-case OOG burn of ALL sibling
+    // secondaries, and every Secondary `c_i` (`i >= 1`) must pass strict standalone viability plus
+    // realistic early-revert survival for compact siblings (and >= `gas_budget_floor_wei + req_dist`).
     let req_dist = dynamic_0x17_min_distributable_wei(&input.min_net_profit_wei, &input.bribe_bps);
     for child in &child_survivals {
         let dyn_cost_wei = &child.worst_alone_gas_units * &input.next_base_fee;
@@ -857,20 +1098,21 @@ pub fn evaluate_packed_multi_cycle_settlement(
         return Ok(None);
     };
 
-    // Defense-in-depth: explicitly verify exact on-chain `0x17` survival for EVERY packed child
-    // under both worst-case sibling OOG burn and sibling early-revert!
-    for ((cand, child_payload), worst_inner_i) in input
+    // Defense-in-depth: explicitly verify exact on-chain `0x17` survival for Primary `c0` under
+    // worst-case secondary OOG burn + early revert, and for every Secondary `c_i` under its
+    // Gate 2 required survival bound + standalone early-revert execution!
+    for ((cand, child_payload), required_inner_i) in input
         .payload
         .selected
         .iter()
         .zip(input.payload.children.iter())
-        .zip(worst_inner_per_child.iter())
+        .zip(required_inner_per_child.iter())
     {
         if evaluate_dynamic_0x17_onchain_payout(
             dyn_params,
             &cand.gross_profit_weth,
             &input.next_base_fee,
-            worst_inner_i,
+            required_inner_i,
         )
         .is_none()
         {
@@ -1426,5 +1668,255 @@ mod tests {
                 &max_gas * &bf
             );
         }
+    }
+
+    #[test]
+    fn c14_2_gate2_admits_26737452_heterogeneous_and_rejects_dust() {
+        // Exact 26737452 seq=1914 heterogeneous pack parameters from dryrun-c14-1 CQ2:
+        // - base_fee = 715_396_907 wei (0.7154 gwei), min_net = 1.00 µE
+        // - Primary c0 (Metric:0xc31d + V4:0x8366b1): 764_644 gas, 709_644 inner, 799.67 µE gross
+        // - Secondary c1 (0xe0554a47 + ElZorro): 216_305 gas, 161_305 inner, 228.26 µE gross
+        //   (+105 µE marginal profit / +41.7% bid lift, standalone net > 0!)
+        // - Dust Secondary c2_dust: 161_305 inner, 140.00 µE gross (< standalone 0x17 cost) -> REJECT!
+        let cd = build_raw_execute_calldata_hex(&[0x04, 0x05, 0x06, 0x07]);
+        let bf = BigInt::from(715_396_907u64);
+        let min_net = BigInt::from(1_000_000_000_000u64);
+
+        let c0 = PackableCycleCandidate {
+            cycle_index: 0,
+            edge_ids: vec!["metric-c31d".into(), "v4-8366b1".into()],
+            conflict_resources: vec!["v4:0x8366b1".into(), "metric:0xc31d".into()],
+            prop_amm_legs: Vec::new(),
+            flashloan_borrow: None,
+            profit_token: WETH_ADDRESS_HEX.into(),
+            amount_in_weth: BigInt::from(10u64).pow(18),
+            gross_profit_weth: BigInt::from(799_665_235_484_780u64),
+            est_net_wei: BigInt::from(252_000_000_000_000u64),
+            gas_used: BigInt::from(764_644u64),
+            pre_refund_inner_gas_used: Some(BigInt::from(709_644u64)),
+            standalone_tx_gas_measured: Some(true),
+            execute_calldata_hex: cd.clone(),
+        };
+        let c1 = PackableCycleCandidate {
+            cycle_index: 1,
+            edge_ids: vec!["univ3-e055".into(), "elzorro".into()],
+            conflict_resources: vec!["univ3:0xe055".into(), "elzorro".into()],
+            prop_amm_legs: Vec::new(),
+            flashloan_borrow: None,
+            profit_token: WETH_ADDRESS_HEX.into(),
+            amount_in_weth: BigInt::from(10u64).pow(18),
+            gross_profit_weth: BigInt::from(228_259_186_475_806u64),
+            est_net_wei: BigInt::from(73_000_000_000_000u64),
+            gas_used: BigInt::from(216_305u64),
+            pre_refund_inner_gas_used: Some(BigInt::from(161_305u64)),
+            standalone_tx_gas_measured: Some(true),
+            execute_calldata_hex: cd.clone(),
+        };
+        let c2_dust = PackableCycleCandidate {
+            cycle_index: 2,
+            edge_ids: vec!["dust-1".into()],
+            conflict_resources: vec!["pool:dust".into()],
+            prop_amm_legs: Vec::new(),
+            flashloan_borrow: None,
+            profit_token: WETH_ADDRESS_HEX.into(),
+            amount_in_weth: BigInt::from(10u64).pow(18),
+            gross_profit_weth: BigInt::from(140_000_000_000_000u64), // 140 µE < ~163 µE standalone
+            est_net_wei: BigInt::from(1_000_000_000_000u64),
+            gas_used: BigInt::from(216_305u64),
+            pre_refund_inner_gas_used: Some(BigInt::from(161_305u64)),
+            standalone_tx_gas_measured: Some(true),
+            execute_calldata_hex: cd.clone(),
+        };
+
+        let payload =
+            build_packed_multi_cycle_payload(&[c0.clone(), c1.clone()], true).expect("payload");
+        assert!(
+            passes_gate2_pre_revm_lower_bound(&payload, &bf, &min_net),
+            "C14.2 Gate 2 MUST admit 26737452 heterogeneous [c0 (709k), c1 (161k)] pack!"
+        );
+        // Primary c0 still enforces strict worst-case OOG of c1, while secondary c1 uses
+        // standalone inner gas because c0 (709k) >= 2 * c1 (161k).
+        assert_eq!(
+            compute_secondary_gate2_required_inner(&payload, 1),
+            Some(BigInt::from(161_305u64 + PER_SUBSCRIPT_DISPATCH_OVERHEAD))
+        );
+        assert!(compute_secondary_gate2_required_inner(&payload, 0).is_none());
+
+        let primary_single_in = WethPaymentInput {
+            raw_swap_gas_used: BigInt::from(700_000u64),
+            next_base_fee: bf.clone(),
+            gross_profit_weth: c0.gross_profit_weth.clone(),
+            simulated_profit_weth: None,
+            min_net_profit_wei: min_net.clone(),
+            bribe_bps: BigInt::from(9_900u64),
+            wallet_balance: BigInt::from(10_000_000_000_000_000_000u128),
+            wallet_floor_wei: None,
+            pre_weth_balance: Some(BigInt::from(0u8)),
+            execute_calldata_hex: cd,
+            native_sweep_supported: true,
+            fast_v3_sweep_supported: true,
+            dynamic_share_sweep_supported: Some(true),
+            prefer_dynamic_share_sweep: Some(true),
+            pre_refund_inner_gas_used: Some(BigInt::from(709_644u64)),
+            share_bps: None,
+            allow_priority_fee_auto_select: Some(false),
+            use_raw_entry: Some(true),
+            require_dynamic_share_sweep: Some(true),
+            multi_cycle_survival: None,
+        };
+        let primary_dec = settle_verified_execution(&ExecutionPaymentInput {
+            profit_token: WETH_ADDRESS_HEX.into(),
+            weth_input: primary_single_in.clone(),
+        })
+        .expect("primary ok")
+        .expect("primary settled");
+
+        let packed_gross = &c0.gross_profit_weth + &c1.gross_profit_weth;
+        let eval = evaluate_packed_multi_cycle_settlement(&EvaluatePackedMultiCycleInput {
+            payload: payload.clone(),
+            packed_gross_weth: packed_gross,
+            packed_billed_tx_gas: BigInt::from(900_000u64),
+            packed_pre_refund_inner_gas: Some(BigInt::from(886_949u64)),
+            pre_weth_balance: Some(BigInt::from(0u8)),
+            primary_single_bid_wei: primary_dec.coinbase_bid_wei.clone(),
+            primary_single_net_wei: primary_dec.expected_net_profit_wei.clone(),
+            next_base_fee: bf.clone(),
+            min_net_profit_wei: min_net.clone(),
+            bribe_bps: BigInt::from(9_900u64),
+            wallet_balance: BigInt::from(10_000_000_000_000_000_000u128),
+            wallet_floor_wei: None,
+            executor_address: "0xc02fc3e648d963f146f60bceb3c5a5488eb333e9".into(),
+            owner_address: "0xb8578b6de173c8554ff0390db5a7effa567dda3c".into(),
+            native_sweep_supported: true,
+            fast_v3_sweep_supported: true,
+            use_raw_entry: Some(true),
+            primary_single_input: Some(primary_single_in),
+        })
+        .expect("eval ok")
+        .expect("26737452 heterogeneous pack MUST settle!");
+        assert!(
+            eval.decision.coinbase_bid_wei > primary_dec.coinbase_bid_wei,
+            "packed bid ({}) must strictly exceed primary bid ({})",
+            eval.decision.coinbase_bid_wei,
+            primary_dec.coinbase_bid_wei
+        );
+        // Primary c0 MUST still survive even worst-case c1 OOG burn on-chain!
+        let dyn_params = eval
+            .weth_payment
+            .selection
+            .dynamic_share_sweep
+            .as_ref()
+            .expect("0x17 params");
+        let worst_c0 = compute_child_worst_case_inner_alone(
+            &payload,
+            0,
+            Some(&BigInt::from(886_949u64)),
+        )
+        .expect("worst c0");
+        assert!(
+            evaluate_dynamic_0x17_onchain_payout(dyn_params, &c0.gross_profit_weth, &bf, &worst_c0)
+                .is_some(),
+            "Primary c0 MUST survive worst-case c1 OOG burn!"
+        );
+
+        // Dust secondary (140 µE < standalone 0x17 cost) MUST be rejected!
+        let payload_dust =
+            build_packed_multi_cycle_payload(&[c0, c2_dust], true).expect("dust payload");
+        assert!(
+            !passes_gate2_pre_revm_lower_bound(&payload_dust, &bf, &min_net),
+            "dust secondary below standalone 0x17 viability MUST be rejected!"
+        );
+    }
+
+    #[test]
+    fn c14_2_pair_scoped_prop_amm_router_packing_and_strict_conflicts() {
+        use alloy_primitives::address;
+
+        let weth = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
+        let usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let usdt = address!("dac17f958d2ee523a2206206994597c13d831ec7");
+        let goliath_router = "1:0x4367985a63063fc970b009c6e599e9225181f551";
+        let cd = build_raw_execute_calldata_hex(&[0x04, 0x05]);
+
+        let mk_leg = |tin, tout, extra_wr: Option<&str>| {
+            let mut wr = vec![goliath_router.to_string()];
+            if let Some(e) = extra_wr {
+                wr.push(e.to_string());
+            }
+            PropAmmLegUsage {
+                pool_key: goliath_router.to_string(),
+                token_in: tin,
+                token_out: tout,
+                write_conflict_resources: wr,
+            }
+        };
+        let mk = |idx: i64, pub_pool: &str, leg: PropAmmLegUsage, gross_micro: u64| {
+            PackableCycleCandidate {
+                cycle_index: idx,
+                edge_ids: vec![format!("pub-{idx}"), format!("goliath-{idx}")],
+                conflict_resources: vec![pub_pool.to_string()],
+                prop_amm_legs: vec![leg],
+                flashloan_borrow: None,
+                profit_token: WETH_ADDRESS_HEX.into(),
+                amount_in_weth: BigInt::from(10u64).pow(18),
+                gross_profit_weth: BigInt::from(gross_micro) * BigInt::from(1_000_000_000_000u64),
+                est_net_wei: BigInt::from(gross_micro.saturating_sub(80))
+                    * BigInt::from(1_000_000_000_000u64),
+                gas_used: BigInt::from(219_000u64),
+                pre_refund_inner_gas_used: Some(BigInt::from(180_000u64)),
+                standalone_tx_gas_measured: Some(true),
+                execute_calldata_hex: cd.clone(),
+            }
+        };
+
+        // Distinct sorted pairs on Goliath router (WETH/USDT + WETH/USDC) across 4 disjoint public
+        // pools pack cleanly (26737134), while opposite-direction WETH/USDT and shared public pool
+        // are strictly rejected!
+        let cands = vec![
+            mk(0, "univ3:0x11b8", mk_leg(weth, usdt, None), 3_575),
+            mk(1, "univ3:0xba9a", mk_leg(usdt, weth, None), 2_000), // same pair opposite dir -> REJECT
+            mk(2, "univ3:0x11b8", mk_leg(weth, usdc, None), 1_900), // shared public pool -> REJECT
+            mk(3, "univ3:0xba9a", mk_leg(weth, usdt, None), 1_000), // 2nd same-dir WETH/USDT -> ACCEPT
+            mk(4, "univ3:0xd661", mk_leg(weth, usdc, None), 935),   // distinct pair WETH/USDC -> ACCEPT
+            mk(5, "univ3:0x88e6", mk_leg(weth, usdc, None), 720),   // 2nd same-dir WETH/USDC -> ACCEPT
+        ];
+        let sel = select_disjoint_weth_cycles(true, true, true, &cands, Some(0))
+            .expect("4-cycle multi-pair Goliath pack");
+        let idxs: Vec<i64> = sel.iter().map(|c| c.cycle_index).collect();
+        assert_eq!(idxs, vec![0, 3, 4, 5]);
+
+        // Shared non-router write-conflict vault across distinct pairs MUST still conflict!
+        let shared_vault_cands = vec![
+            mk(0, "univ3:0x11b8", mk_leg(weth, usdt, Some("vault:shared")), 3_575),
+            mk(1, "univ3:0xd661", mk_leg(weth, usdc, Some("vault:shared")), 935),
+        ];
+        assert!(
+            select_disjoint_weth_cycles(true, true, true, &shared_vault_cands, Some(0)).is_none(),
+            "explicit shared vault write-conflict across distinct pairs MUST still conflict!"
+        );
+
+        // Public-vs-PropAMM collision on raw router key MUST still conflict!
+        let raw_pub_conflict = vec![
+            mk(0, "univ3:0x11b8", mk_leg(weth, usdt, None), 3_575),
+            PackableCycleCandidate {
+                cycle_index: 1,
+                edge_ids: vec!["pub-router".into()],
+                conflict_resources: vec![goliath_router.to_string()],
+                prop_amm_legs: Vec::new(),
+                flashloan_borrow: None,
+                profit_token: WETH_ADDRESS_HEX.into(),
+                amount_in_weth: BigInt::from(10u64).pow(18),
+                gross_profit_weth: BigInt::from(900u64) * BigInt::from(1_000_000_000_000u64),
+                est_net_wei: BigInt::from(800u64) * BigInt::from(1_000_000_000_000u64),
+                gas_used: BigInt::from(200_000u64),
+                pre_refund_inner_gas_used: Some(BigInt::from(170_000u64)),
+                standalone_tx_gas_measured: Some(true),
+                execute_calldata_hex: cd,
+            },
+        ];
+        assert!(
+            select_disjoint_weth_cycles(true, true, true, &raw_pub_conflict, Some(0)).is_none(),
+            "public conflict_resource matching raw PropAMM router key MUST conflict!"
+        );
     }
 }

@@ -52,8 +52,8 @@ use mev_core::settlement::coinbase_bribe::{
 };
 use mev_core::settlement::disjoint_cycle_packer::{
     build_packed_multi_cycle_payload, evaluate_packed_multi_cycle_settlement,
-    select_disjoint_weth_cycles, EvaluatePackedMultiCycleInput, PackableCycleCandidate,
-    BOTVM_TRY_SUBSCRIPT_OPCODE,
+    pair_scoped_prop_amm_pool_key, select_disjoint_weth_cycles, EvaluatePackedMultiCycleInput,
+    PackCompatibilityLedger, PackableCycleCandidate, PropAmmLegUsage, BOTVM_TRY_SUBSCRIPT_OPCODE,
 };
 use mev_core::settlement::execution_settlement::{
     evaluate_verified_settlement, ExecutionPaymentInput, VerifiedSettlementOutcome,
@@ -3721,6 +3721,756 @@ fn c14_1_pack_floor_does_not_tax_surviving_primary() -> Result<(), String> {
             "{label}: razor-edge zero-loss violated on real BotVM v5! owner_net={owner_net} < min_net={min_net} (gas={gas_used})"
         );
     }
+
+    Ok(())
+}
+
+// ============================================================================
+// C14.2 Group B Mandatory Regression Tests:
+// 1. Heterogeneous 0x16 Gate 2 fix (26737452 seq=1914..1920 -> +41.7% bid lift)
+// 2. Multi-Pair Independent-Oracle PropAMM Packing (26737134 Goliath -> +65% lift)
+// 3. Strict Same-Pair PropAMM & Shared Public Pool Conflict Preservation
+// ============================================================================
+
+#[test]
+fn c14_2_pack_admits_26737452_heterogeneous_0x16_for_41pct_bid_lift() -> Result<(), String> {
+    let clock = VirtualClock::new(1_798_217_900_000);
+    // Exact 26737452 seq=1914 mainnet parameters from dryrun-c14-1 CQ2:
+    // - next_base_fee = 715_396_907 wei (0.7154 gwei), min_net = 1.00 µE
+    // - Primary c0 (Metric:0xc31d + V4:0x8366b1): ~710k inner gas (~922k cap), 799.67 µE gross
+    // - Secondary c1 (0xe0554a47 + ElZorro): ~161k inner gas (~218k cap), 228.26 µE gross
+    // - Dust Secondary c2_dust: ~161k inner gas, 140.00 µE gross (< standalone 0x17 cost) -> REJECT
+    let base_fee: u64 = 715_396_907;
+    let min_net = U256::from(1_000_000_000_000u64); // 1.00 µE
+
+    let pool_c0 = address!("1111111111111111111111111111111111114520");
+    let pool_c1 = address!("1111111111111111111111111111111111114521");
+    let pool_c2_dust = address!("1111111111111111111111111111111111114522");
+
+    let profit_c0 = U256::from(799_665_235_484_780u128); // 799.67 µE
+    let profit_c1 = U256::from(228_259_186_475_806u128); // 228.26 µE
+    let profit_c2_dust = U256::from(140_000_000_000_000u128); // 140.00 µE (dust)
+
+    // Calibrated burn loops on real deployed BotVM v5 REVM:
+    // 17_000 * 40 ≈ 680k + ~29k WETH transfer ≈ ~709k inner gas for c0
+    // 3_300  * 40 ≈ 132k + ~29k WETH transfer ≈ ~161k inner gas for c1 & c2_dust
+    let revm = seed_synthetic_revm_with_real_botvm_v5(&[
+        (
+            pool_c0,
+            U256::ZERO,
+            Some(build_gas_burning_erc20_payout_pool_code(
+                WETH_ADDRESS,
+                profit_c0,
+                17_000,
+            )),
+            Vec::new(),
+        ),
+        (
+            pool_c1,
+            U256::ZERO,
+            Some(build_gas_burning_erc20_payout_pool_code(
+                WETH_ADDRESS,
+                profit_c1,
+                3_300,
+            )),
+            Vec::new(),
+        ),
+        (
+            pool_c2_dust,
+            U256::ZERO,
+            Some(build_gas_burning_erc20_payout_pool_code(
+                WETH_ADDRESS,
+                profit_c2_dust,
+                3_300,
+            )),
+            Vec::new(),
+        ),
+    ])?;
+
+    let mk_cd = |pool: Address, tag: u8| -> Result<String, String> {
+        let call = encode_call(&format!("{pool:#x}"), &[tag])?;
+        let guard = encode_profit_delta_guard_v4(WETH_ADDRESS_HEX, &BigInt::from(1u8), &call)?;
+        Ok(format!(
+            "0x{}",
+            hex::encode(build_raw_execute_calldata_bytes(&guard)?)
+        ))
+    };
+    let cd_c0 = mk_cd(pool_c0, 1)?;
+    let cd_c1 = mk_cd(pool_c1, 2)?;
+    let cd_c2_dust = mk_cd(pool_c2_dust, 3)?;
+
+    let funded_coinbase_override = vec![WireMdbxAccountOverride {
+        address: TITAN_COINBASE,
+        balance: Some(U256::from(10_000_000_000_000_000_000u128)),
+        nonce: Some(1),
+        inline_code: None,
+        code_bundle_id: None,
+        state_clear: false,
+        state_diff: Vec::new(),
+    }];
+    let ctx = default_settlement_ctx(
+        SYNTH_PARENT_HASH,
+        default_synth_target_env(base_fee),
+        u128::from(base_fee),
+        funded_coinbase_override,
+        None,
+        clock.now_unix_ms(),
+    );
+
+    let packer = SettlementAndPacker::new(SettlementConfig {
+        bribe_bps: 9_900,
+        min_net_profit_wei: min_net,
+        multi_cycle_packing_enabled: true,
+        require_revm_verification_for_packed: true,
+        verify_final_sweep_on_revm: true,
+        ..SettlementConfig::default()
+    });
+
+    // Measure exact standalone gas on real BotVM v5 REVM
+    let ver_c0 = packer.verify_calldata_on_revm(
+        revm.as_ref(),
+        &ctx,
+        &cd_c0,
+        WETH_ADDRESS,
+        Some(weth_balance_slot(BOTVM_EXECUTOR)),
+        2_000_000,
+        &clock,
+    )?;
+    let ver_c1 = packer.verify_calldata_on_revm(
+        revm.as_ref(),
+        &ctx,
+        &cd_c1,
+        WETH_ADDRESS,
+        Some(weth_balance_slot(BOTVM_EXECUTOR)),
+        1_000_000,
+        &clock,
+    )?;
+    let ver_c2 = packer.verify_calldata_on_revm(
+        revm.as_ref(),
+        &ctx,
+        &cd_c2_dust,
+        WETH_ADDRESS,
+        Some(weth_balance_slot(BOTVM_EXECUTOR)),
+        1_000_000,
+        &clock,
+    )?;
+    assert!(ver_c0.ok && ver_c1.ok && ver_c2.ok);
+
+    let mk_cand = |idx: u32,
+                   pool: Address,
+                   gross: U256,
+                   ver: &mev_core::settlement::PackedBundleVerificationResult,
+                   cd: String| SettlementCandidateInput {
+        cycle_index: idx,
+        edge_ids: vec![format!("edge-26737452-{idx}")],
+        profit_token: WETH_ADDRESS,
+        amount_in_raw: U256::from(1_000_000_000_000_000_000u128),
+        gross_profit_weth: gross,
+        simulated_profit_weth: Some(gross),
+        raw_swap_gas_used: ver.gas_used,
+        pre_refund_inner_gas_used: ver.pre_refund_inner_gas_used,
+        standalone_tx_gas_measured: true,
+        pre_weth_balance: Some(U256::from(1_000_000_000_000_000u64)),
+        pre_balance_slot: Some(weth_balance_slot(BOTVM_EXECUTOR)),
+        execute_calldata_hex: cd,
+        conflict_resources: vec![format!("{pool:#x}")],
+        prop_amm_legs: Vec::new(),
+        flashloan_borrow: None,
+        dependencies: WaveDependencyVersions::default(),
+    };
+
+    let cand_c0 = mk_cand(0, pool_c0, profit_c0, &ver_c0, cd_c0);
+    let cand_c1 = mk_cand(1, pool_c1, profit_c1, &ver_c1, cd_c1);
+    let cand_c2_dust = mk_cand(2, pool_c2_dust, profit_c2_dust, &ver_c2, cd_c2_dust);
+
+    // 1. Settle standalone Primary c0 baseline and standalone Secondary c1 (slot1) baseline.
+    let single_c0 = packer
+        .settle_and_pack_wave(Some(revm.as_ref()), &ctx, std::slice::from_ref(&cand_c0), &clock)?
+        .winner
+        .ok_or("expected standalone c0 winner")?;
+    let single_c1_slot1 = packer
+        .settle_and_pack_wave(Some(revm.as_ref()), &ctx, std::slice::from_ref(&cand_c1), &clock)?
+        .winner
+        .ok_or("expected standalone c1 (slot1) winner")?;
+
+    // 2. Pack [c0 (709k, 799.7 µE), c1 (161k, 228.3 µE)] -> MUST ADMIT on C14.2!
+    let packed_out = packer.settle_and_pack_wave(
+        Some(revm.as_ref()),
+        &ctx,
+        &[cand_c0.clone(), cand_c1],
+        &clock,
+    )?;
+    assert!(
+        packed_out.packed_attempted && packed_out.packed_revm_verified,
+        "26737452 heterogeneous [c0, c1] pack must pass Gate 2 pre-check & REVM verify (rejected={:?})",
+        packed_out.packed_rejected_reason
+    );
+    let packed_win = packed_out.winner.ok_or("expected packed [0, 1] winner")?;
+    assert_eq!(packed_win.kind, WaveSettlementWinnerKind::PackedMultiCycle0x16);
+    assert_eq!(packed_win.selected_cycle_indices, vec![0, 1]);
+    assert_eq!(packed_win.sweep_mode, Some(WethSweepEncodingMode::V5Dynamic0x17));
+    assert_eq!(packed_win.wave_candidate.gross_profit_wei, profit_c0 + profit_c1);
+
+    // 3. Verify real BotVM v5 on-chain 4-state dominance across ALL execution outcomes!
+    let (ok_s0, _, cb_s0, net_s0) = simulate_real_botvm_v5_tx_balances(
+        revm.as_ref(),
+        base_fee,
+        single_c0.wave_candidate.gas_limit,
+        &single_c0.wave_candidate.calldata,
+        Vec::new(),
+    )?;
+    assert!(ok_s0 && net_s0 >= u256_to_bigint(min_net));
+
+    // State (1, 1): Both c0 + c1 land -> massive >= +35% (~+41.7%) real coinbase bid lift!
+    let (ok_full, gas_full, cb_full, net_full) = simulate_real_botvm_v5_tx_balances(
+        revm.as_ref(),
+        base_fee,
+        packed_win.wave_candidate.gas_limit,
+        &packed_win.wave_candidate.calldata,
+        Vec::new(),
+    )?;
+    assert!(ok_full, "State (1,1) full pack must succeed on real BotVM v5 (gas={gas_full})");
+    assert!(
+        net_full >= u256_to_bigint(min_net),
+        "State (1,1) zero-loss violated: net={net_full}"
+    );
+    let bid_lift_bps = ((cb_full - cb_s0) * U256::from(10_000u64)) / cb_s0;
+    assert!(
+        bid_lift_bps >= U256::from(3_500u64),
+        "26737452 heterogeneous pack MUST deliver >= +35% real coinbase bid lift (cb_s0={cb_s0}, cb_full={cb_full}, lift_bps={bid_lift_bps})"
+    );
+
+    let early_revert_code = Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xfd]);
+    let oog_loop_code = Bytes::from_static(&[0x5b, 0x60, 0x00, 0x56]);
+    let mk_ov = |addr: Address, code: &Bytes| {
+        vec![WireMdbxAccountOverride {
+            address: addr,
+            balance: None,
+            nonce: None,
+            inline_code: Some(code.to_vec()),
+            code_bundle_id: None,
+            state_clear: false,
+            state_diff: Vec::new(),
+        }]
+    };
+
+    // State (1, 0): c1 early-revert AND c1 full OOG burn -> Primary c0 MUST ALWAYS survive!
+    for (label, ovs) in [
+        ("state_1_0_c1_early_revert", mk_ov(pool_c1, &early_revert_code)),
+        ("state_1_0_c1_full_oog", mk_ov(pool_c1, &oog_loop_code)),
+    ] {
+        let (ok, gas_used, cb_gain, owner_net) = simulate_real_botvm_v5_tx_balances(
+            revm.as_ref(),
+            base_fee,
+            packed_win.wave_candidate.gas_limit,
+            &packed_win.wave_candidate.calldata,
+            ovs,
+        )?;
+        assert!(ok, "{label}: Primary c0 MUST survive on real BotVM v5 (gas={gas_used})");
+        assert!(cb_gain > U256::ZERO, "{label}: positive coinbase bid required");
+        assert!(
+            owner_net >= u256_to_bigint(min_net),
+            "{label}: zero-loss violated! owner_net={owner_net} < min_net={min_net}"
+        );
+    }
+
+    // State (0, 1a): c0 early-revert -> Secondary c1 survives cleanly inside 0x16 + dynamic 0x17!
+    let (ok_01a, gas_01a, cb_01a, net_01a) = simulate_real_botvm_v5_tx_balances(
+        revm.as_ref(),
+        base_fee,
+        packed_win.wave_candidate.gas_limit,
+        &packed_win.wave_candidate.calldata,
+        mk_ov(pool_c0, &early_revert_code),
+    )?;
+    assert!(ok_01a, "State (0,1a) c0 early-revert must let c1 land inside 0x16 (gas={gas_01a})");
+    assert!(cb_01a > U256::ZERO && net_01a >= u256_to_bigint(min_net));
+
+    // State (0, 1b): c0 full OOG burn (922k gas) -> 0x17 cleanly reverts "min profit" inside outer
+    // Gate 1 gasLimit (0 wei bundle cost, zero loss), while slot1 standalone c1 lands cleanly!
+    let (ok_01b, gas_01b, cb_01b, _) = simulate_real_botvm_v5_tx_balances(
+        revm.as_ref(),
+        base_fee,
+        packed_win.wave_candidate.gas_limit,
+        &packed_win.wave_candidate.calldata,
+        mk_ov(pool_c0, &oog_loop_code),
+    )?;
+    assert!(!ok_01b && cb_01b.is_zero(), "State (0,1b) must atomically revert at 0 bribe");
+    assert!(
+        gas_01b < packed_win.wave_candidate.gas_limit,
+        "Gate 1 1.3x headroom must allow clean 0x17 revert (gas_used={gas_01b} < gas_limit={})",
+        packed_win.wave_candidate.gas_limit
+    );
+    let (ok_slot1, _, cb_slot1, net_slot1) = simulate_real_botvm_v5_tx_balances(
+        revm.as_ref(),
+        base_fee,
+        single_c1_slot1.wave_candidate.gas_limit,
+        &single_c1_slot1.wave_candidate.calldata,
+        mk_ov(pool_c0, &oog_loop_code),
+    )?;
+    assert!(
+        ok_slot1 && cb_slot1 > U256::ZERO && net_slot1 >= u256_to_bigint(min_net),
+        "State (0,1b) C14.1 ②b slot1 standalone c1 MUST capture full standalone bid!"
+    );
+
+    // 4. Dust secondary c2_dust (140 µE < standalone 0x17 viability) MUST still be rejected!
+    let dust_out = packer.settle_and_pack_wave(
+        Some(revm.as_ref()),
+        &ctx,
+        &[cand_c0, cand_c2_dust],
+        &clock,
+    )?;
+    assert!(dust_out.packed_attempted && !dust_out.packed_revm_verified);
+    assert_eq!(
+        dust_out.packed_rejected_reason.as_deref(),
+        Some("packed_failed_gate2_precheck")
+    );
+    let dust_win = dust_out.winner.ok_or("expected safe SingleCycle(0) fallback")?;
+    assert_eq!(dust_win.kind, WaveSettlementWinnerKind::SingleCycle);
+    assert_eq!(dust_win.selected_cycle_indices, vec![0]);
+
+    Ok(())
+}
+
+#[test]
+fn c14_2_pack_allows_disjoint_pair_prop_amm_router_cycles_26737134() -> Result<(), String> {
+    let clock = VirtualClock::new(1_798_217_910_000);
+    // Exact 26737134 parameters (`baseFee = 0.3582 gwei`):
+    // Multi-pair independent-oracle PropAMM router Goliath (`0x4367985a...`) exposes
+    // independent WETH/USDT (`0xb0b0`) and WETH/USDC (`0x5f16`) oracles behind ONE router key.
+    let base_fee: u64 = 358_202_603;
+    let min_net = U256::from(1_000_000_000_000u64);
+    let usdc: Address = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+    let usdt: Address = address!("dac17f958d2ee523a2206206994597c13d831ec7");
+    let goliath_router = "1:0x4367985a63063fc970b009c6e599e9225181f551";
+
+    let pub_usdt_5bp = address!("11b815efb8f581194ae79006d24e0d814b7697f6");
+    let pub_usdt_3bp = address!("ba9abfdfb7c28e232d853d85c619e4248971aa31");
+    let pub_usdc_3bp = address!("d6616239a0000000000000000000000000000001");
+    let pub_usdc_5bp = address!("88e6a0c2ddd26feeb64f039a2c41296fcb3f5640");
+
+    let g0 = U256::from(3_575_030_102_515_960u128); // 3.575 mE (W36 baseline)
+    let g1 = U256::from(1_000_000_000_000_000u128); // 1.000 mE (USDT 3bp)
+    let g2 = U256::from(935_181_620_065_322u128); // 0.935 mE (USDC 3bp)
+    let g3 = U256::from(720_000_000_000_000u128); // 0.720 mE (USDC 5bp)
+
+    let revm = seed_synthetic_revm_with_real_botvm_v5(&[
+        (
+            pub_usdt_5bp,
+            U256::ZERO,
+            Some(build_gas_burning_erc20_payout_pool_code(WETH_ADDRESS, g0, 3_500)),
+            Vec::new(),
+        ),
+        (
+            pub_usdt_3bp,
+            U256::ZERO,
+            Some(build_gas_burning_erc20_payout_pool_code(WETH_ADDRESS, g1, 3_500)),
+            Vec::new(),
+        ),
+        (
+            pub_usdc_3bp,
+            U256::ZERO,
+            Some(build_gas_burning_erc20_payout_pool_code(WETH_ADDRESS, g2, 3_500)),
+            Vec::new(),
+        ),
+        (
+            pub_usdc_5bp,
+            U256::ZERO,
+            Some(build_gas_burning_erc20_payout_pool_code(WETH_ADDRESS, g3, 3_500)),
+            Vec::new(),
+        ),
+    ])?;
+
+    let mk_cd = |pool: Address, tag: u8| -> Result<String, String> {
+        let call = encode_call(&format!("{pool:#x}"), &[tag])?;
+        let guard = encode_profit_delta_guard_v4(WETH_ADDRESS_HEX, &BigInt::from(1u8), &call)?;
+        Ok(format!(
+            "0x{}",
+            hex::encode(build_raw_execute_calldata_bytes(&guard)?)
+        ))
+    };
+    let cd0 = mk_cd(pub_usdt_5bp, 1)?;
+    let cd1 = mk_cd(pub_usdt_3bp, 2)?;
+    let cd2 = mk_cd(pub_usdc_3bp, 3)?;
+    let cd3 = mk_cd(pub_usdc_5bp, 4)?;
+
+    let leg_usdt = PropAmmLegUsage {
+        pool_key: goliath_router.into(),
+        token_in: WETH_ADDRESS,
+        token_out: usdt,
+        write_conflict_resources: vec![goliath_router.into()],
+    };
+    let leg_usdc = PropAmmLegUsage {
+        pool_key: goliath_router.into(),
+        token_in: WETH_ADDRESS,
+        token_out: usdc,
+        write_conflict_resources: vec![goliath_router.into()],
+    };
+
+    // 1. Confirm coarse un-scoped PackCompatibilityLedger blocked WETH/USDC after WETH/USDT,
+    //    while pair-scoped keys are strictly distinct across pairs & identical across directions.
+    let mut raw_ledger = PackCompatibilityLedger::new();
+    assert!(raw_ledger.try_admit(
+        &[format!("{pub_usdt_5bp:#x}")],
+        std::slice::from_ref(&leg_usdt),
+        None,
+    ));
+    assert!(
+        !raw_ledger.can_admit(
+            &[format!("{pub_usdc_3bp:#x}")],
+            std::slice::from_ref(&leg_usdc),
+            None,
+        ),
+        "coarse router-wide ledger rejected cross-pair Goliath WETH/USDC"
+    );
+    assert_ne!(
+        pair_scoped_prop_amm_pool_key(goliath_router, WETH_ADDRESS, usdt),
+        pair_scoped_prop_amm_pool_key(goliath_router, WETH_ADDRESS, usdc)
+    );
+    assert_eq!(
+        pair_scoped_prop_amm_pool_key(goliath_router, WETH_ADDRESS, usdt),
+        pair_scoped_prop_amm_pool_key(goliath_router, usdt, WETH_ADDRESS)
+    );
+
+    let funded_coinbase_override = vec![WireMdbxAccountOverride {
+        address: TITAN_COINBASE,
+        balance: Some(U256::from(10_000_000_000_000_000_000u128)),
+        nonce: Some(1),
+        inline_code: None,
+        code_bundle_id: None,
+        state_clear: false,
+        state_diff: Vec::new(),
+    }];
+    let ctx = default_settlement_ctx(
+        SYNTH_PARENT_HASH,
+        default_synth_target_env(base_fee),
+        u128::from(base_fee),
+        funded_coinbase_override,
+        None,
+        clock.now_unix_ms(),
+    );
+    let packer = SettlementAndPacker::new(SettlementConfig {
+        bribe_bps: 9_900,
+        min_net_profit_wei: min_net,
+        multi_cycle_packing_enabled: true,
+        require_revm_verification_for_packed: true,
+        verify_final_sweep_on_revm: true,
+        ..SettlementConfig::default()
+    });
+
+    let mk_cand = |idx: u32,
+                   pub_pool: Address,
+                   leg: PropAmmLegUsage,
+                   gross: U256,
+                   cd: String,
+                   venue: &str| SettlementCandidateInput {
+        cycle_index: idx,
+        edge_ids: vec![format!("goliath-{idx}"), format!("pub-{idx}")],
+        profit_token: WETH_ADDRESS,
+        amount_in_raw: U256::from(1_000_000_000_000_000_000u128),
+        gross_profit_weth: gross,
+        simulated_profit_weth: Some(gross),
+        raw_swap_gas_used: 200_000,
+        pre_refund_inner_gas_used: Some(175_000),
+        standalone_tx_gas_measured: true,
+        pre_weth_balance: Some(U256::from(1_000_000_000_000_000u64)),
+        pre_balance_slot: Some(weth_balance_slot(BOTVM_EXECUTOR)),
+        execute_calldata_hex: cd,
+        conflict_resources: vec![format!("{pub_pool:#x}")],
+        prop_amm_legs: vec![leg],
+        flashloan_borrow: None,
+        dependencies: WaveDependencyVersions {
+            pinned_venue_versions: BTreeMap::from([(venue.to_string(), 7)]),
+            shared_state_versions: BTreeMap::from([(format!("{pub_pool:#x}"), 1)]),
+        },
+    };
+
+    let c0 = mk_cand(0, pub_usdt_5bp, leg_usdt.clone(), g0, cd0, "goliath-usdt");
+    let c1 = mk_cand(1, pub_usdt_3bp, leg_usdt, g1, cd1, "goliath-usdt");
+    let c2 = mk_cand(2, pub_usdc_3bp, leg_usdc.clone(), g2, cd2, "goliath-usdc");
+    let c3 = mk_cand(3, pub_usdc_5bp, leg_usdc, g3, cd3, "goliath-usdc");
+
+    let single_win = packer
+        .settle_and_pack_wave(Some(revm.as_ref()), &ctx, std::slice::from_ref(&c0), &clock)?
+        .winner
+        .ok_or("expected single Goliath:USDT winner")?;
+    let packed_out = packer.settle_and_pack_wave(
+        Some(revm.as_ref()),
+        &ctx,
+        &[c0, c1, c2, c3],
+        &clock,
+    )?;
+    assert!(packed_out.packed_attempted && packed_out.packed_revm_verified);
+    let packed_win = packed_out.winner.ok_or("expected 4-cycle multi-pair Goliath pack")?;
+    assert_eq!(packed_win.kind, WaveSettlementWinnerKind::PackedMultiCycle0x16);
+    assert_eq!(
+        packed_win.selected_cycle_indices,
+        vec![0, 1, 2, 3],
+        "Goliath:WETH/USDT (2 pools) + Goliath:WETH/USDC (2 pools) MUST pack all 4 disjoint cycles!"
+    );
+    assert_eq!(packed_win.packed_cycle_count, 4);
+    assert_eq!(packed_win.wave_candidate.gross_profit_wei, g0 + g1 + g2 + g3);
+    assert_eq!(
+        packed_win.wave_candidate.pinned_venue_versions,
+        vec![
+            ("goliath-usdc".to_string(), 7),
+            ("goliath-usdt".to_string(), 7),
+        ]
+    );
+
+    // Execute final signed 0x17 tx on real deployed BotVM v5 REVM and verify >= +60% bid lift!
+    let (ok_s, _, cb_s, net_s) = simulate_real_botvm_v5_tx_balances(
+        revm.as_ref(),
+        base_fee,
+        single_win.wave_candidate.gas_limit,
+        &single_win.wave_candidate.calldata,
+        Vec::new(),
+    )?;
+    let (ok_p, _, cb_p, net_p) = simulate_real_botvm_v5_tx_balances(
+        revm.as_ref(),
+        base_fee,
+        packed_win.wave_candidate.gas_limit,
+        &packed_win.wave_candidate.calldata,
+        Vec::new(),
+    )?;
+    assert!(ok_s && net_s >= u256_to_bigint(min_net));
+    assert!(ok_p && net_p >= u256_to_bigint(min_net));
+    let lift_bps = ((cb_p - cb_s) * U256::from(10_000u64)) / cb_s;
+    assert!(
+        lift_bps >= U256::from(6_000u64),
+        "26737134 multi-pair Goliath 4-pool pack MUST achieve >= +60% real coinbase bid lift (cb_s={cb_s}, cb_p={cb_p}, lift_bps={lift_bps})"
+    );
+
+    Ok(())
+}
+
+#[test]
+fn c14_2_pack_still_rejects_same_pair_prop_amm_and_shared_public_pool() -> Result<(), String> {
+    let clock = VirtualClock::new(1_798_217_920_000);
+    let base_fee: u64 = 358_202_603;
+    let min_net = U256::from(1_000_000_000_000u64);
+    let usdc: Address = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+    let usdt: Address = address!("dac17f958d2ee523a2206206994597c13d831ec7");
+    let goliath_router = "1:0x4367985a63063fc970b009c6e599e9225181f551";
+
+    let pub_1 = address!("1111111111111111111111111111111111117131");
+    let pub_2 = address!("1111111111111111111111111111111111117132");
+    let pub_3 = address!("1111111111111111111111111111111111117133");
+    let pub_4 = address!("1111111111111111111111111111111111117134");
+
+    let g_hi = U256::from(3_500_000_000_000_000u128);
+    let g_lo = U256::from(1_500_000_000_000_000u128);
+    let revm = seed_synthetic_revm_with_real_botvm_v5(&[
+        (pub_1, U256::ZERO, Some(build_erc20_payout_pool_code(WETH_ADDRESS, g_hi)), Vec::new()),
+        (pub_2, U256::ZERO, Some(build_erc20_payout_pool_code(WETH_ADDRESS, g_lo)), Vec::new()),
+    ])?;
+
+    let mk_cd = |pool: Address, tag: u8| -> Result<String, String> {
+        let call = encode_call(&format!("{pool:#x}"), &[tag])?;
+        let guard = encode_profit_delta_guard_v4(WETH_ADDRESS_HEX, &BigInt::from(1u8), &call)?;
+        Ok(format!(
+            "0x{}",
+            hex::encode(build_raw_execute_calldata_bytes(&guard)?)
+        ))
+    };
+    let cd1 = mk_cd(pub_1, 1)?;
+    let cd2 = mk_cd(pub_2, 2)?;
+
+    let leg_usdt_fwd = PropAmmLegUsage {
+        pool_key: goliath_router.into(),
+        token_in: WETH_ADDRESS,
+        token_out: usdt,
+        write_conflict_resources: vec![goliath_router.into()],
+    };
+    let leg_usdt_rev = PropAmmLegUsage {
+        pool_key: goliath_router.into(),
+        token_in: usdt,
+        token_out: WETH_ADDRESS,
+        write_conflict_resources: vec![goliath_router.into()],
+    };
+    let leg_usdc_fwd = PropAmmLegUsage {
+        pool_key: goliath_router.into(),
+        token_in: WETH_ADDRESS,
+        token_out: usdc,
+        write_conflict_resources: vec![goliath_router.into()],
+    };
+    let leg_usdt_vault = PropAmmLegUsage {
+        pool_key: goliath_router.into(),
+        token_in: WETH_ADDRESS,
+        token_out: usdt,
+        write_conflict_resources: vec![goliath_router.into(), "vault:shared-liq".into()],
+    };
+    let leg_usdc_vault = PropAmmLegUsage {
+        pool_key: goliath_router.into(),
+        token_in: WETH_ADDRESS,
+        token_out: usdc,
+        write_conflict_resources: vec![goliath_router.into(), "vault:shared-liq".into()],
+    };
+
+    let mk_pack_cand = |idx: i64, pub_res: Vec<String>, legs: Vec<PropAmmLegUsage>, gross_m: u64| {
+        PackableCycleCandidate {
+            cycle_index: idx,
+            edge_ids: vec![format!("e-{idx}")],
+            conflict_resources: pub_res,
+            prop_amm_legs: legs,
+            flashloan_borrow: None,
+            profit_token: WETH_ADDRESS_HEX.into(),
+            amount_in_weth: BigInt::from(10u64).pow(18),
+            gross_profit_weth: BigInt::from(gross_m) * BigInt::from(10u64).pow(15),
+            est_net_wei: BigInt::from(gross_m.saturating_sub(1)) * BigInt::from(10u64).pow(15),
+            gas_used: BigInt::from(180_000u64),
+            pre_refund_inner_gas_used: Some(BigInt::from(160_000u64)),
+            standalone_tx_gas_measured: Some(true),
+            execute_calldata_hex: cd1.clone(),
+        }
+    };
+
+    // 1. Same-pair OPPOSITE direction (Goliath WETH->USDT vs USDT->WETH) MUST strictly conflict
+    //    even across disjoint public pools!
+    assert!(
+        select_disjoint_weth_cycles(
+            true,
+            true,
+            true,
+            &[
+                mk_pack_cand(0, vec![format!("{pub_1:#x}")], vec![leg_usdt_fwd.clone()], 40),
+                mk_pack_cand(1, vec![format!("{pub_2:#x}")], vec![leg_usdt_rev.clone()], 30),
+            ],
+            Some(0),
+        )
+        .is_none(),
+        "same-pair opposite-direction PropAMM legs MUST strictly conflict!"
+    );
+
+    // 2. Shared public pool MUST strictly conflict even across DISJOINT PropAMM pairs!
+    assert!(
+        select_disjoint_weth_cycles(
+            true,
+            true,
+            true,
+            &[
+                mk_pack_cand(0, vec![format!("{pub_1:#x}")], vec![leg_usdt_fwd.clone()], 40),
+                mk_pack_cand(1, vec![format!("{pub_1:#x}")], vec![leg_usdc_fwd.clone()], 30),
+            ],
+            Some(0),
+        )
+        .is_none(),
+        "shared public pool MUST strictly conflict even across distinct Goliath pairs!"
+    );
+
+    // 3. Same-pair same-direction PropAMM exceeding MAX_SHARED_PROP_AMM_PACK (=3) MUST reject 4th!
+    let sel_cap3 = select_disjoint_weth_cycles(
+        true,
+        true,
+        true,
+        &[
+            mk_pack_cand(0, vec![format!("{pub_1:#x}")], vec![leg_usdt_fwd.clone()], 40),
+            mk_pack_cand(1, vec![format!("{pub_2:#x}")], vec![leg_usdt_fwd.clone()], 35),
+            mk_pack_cand(2, vec![format!("{pub_3:#x}")], vec![leg_usdt_fwd.clone()], 30),
+            mk_pack_cand(3, vec![format!("{pub_4:#x}")], vec![leg_usdt_fwd.clone()], 25),
+        ],
+        Some(0),
+    )
+    .ok_or("expected 3-cycle cap")?;
+    assert_eq!(sel_cap3.len(), MAX_SHARED_PROP_AMM_PACK);
+    assert_eq!(
+        sel_cap3.iter().map(|c| c.cycle_index).collect::<Vec<_>>(),
+        vec![0, 1, 2],
+        "4th same-pair PropAMM cycle MUST be rejected!"
+    );
+
+    // 4. Shared non-router write-conflict vault across distinct pairs MUST strictly conflict!
+    assert!(
+        select_disjoint_weth_cycles(
+            true,
+            true,
+            true,
+            &[
+                mk_pack_cand(0, vec![format!("{pub_1:#x}")], vec![leg_usdt_vault], 40),
+                mk_pack_cand(1, vec![format!("{pub_2:#x}")], vec![leg_usdc_vault], 30),
+            ],
+            Some(0),
+        )
+        .is_none(),
+        "shared liquidity vault write-conflict across distinct pairs MUST strictly conflict!"
+    );
+
+    // 5. Public conflict_resource colliding with raw PropAMM router key MUST strictly conflict!
+    assert!(
+        select_disjoint_weth_cycles(
+            true,
+            true,
+            true,
+            &[
+                mk_pack_cand(0, vec![format!("{pub_1:#x}")], vec![leg_usdt_fwd.clone()], 40),
+                mk_pack_cand(1, vec![goliath_router.into()], Vec::new(), 30),
+            ],
+            Some(0),
+        )
+        .is_none(),
+        "public conflict_resource matching raw PropAMM router key MUST strictly conflict!"
+    );
+
+    // 6. End-to-end SettlementAndPacker on real BotVM v5 REVM: given primary Goliath:WETH->USDT +
+    //    pub_1 alongside opposite-dir Goliath:USDT->WETH + pub_2 AND cross-pair shared-public
+    //    Goliath:WETH->USDC + pub_1, NO pack is attempted and SingleCycle(0) wins cleanly!
+    let ctx = default_settlement_ctx(
+        SYNTH_PARENT_HASH,
+        default_synth_target_env(base_fee),
+        u128::from(base_fee),
+        vec![WireMdbxAccountOverride {
+            address: TITAN_COINBASE,
+            balance: Some(U256::from(10_000_000_000_000_000_000u128)),
+            nonce: Some(1),
+            inline_code: None,
+            code_bundle_id: None,
+            state_clear: false,
+            state_diff: Vec::new(),
+        }],
+        None,
+        clock.now_unix_ms(),
+    );
+    let packer = SettlementAndPacker::new(SettlementConfig {
+        bribe_bps: 9_900,
+        min_net_profit_wei: min_net,
+        multi_cycle_packing_enabled: true,
+        require_revm_verification_for_packed: true,
+        verify_final_sweep_on_revm: true,
+        ..SettlementConfig::default()
+    });
+    let mk_settle = |idx: u32, pub_pool: Address, leg: PropAmmLegUsage, gross: U256, cd: String| {
+        SettlementCandidateInput {
+            cycle_index: idx,
+            edge_ids: vec![format!("e-{idx}")],
+            profit_token: WETH_ADDRESS,
+            amount_in_raw: U256::from(1_000_000_000_000_000_000u128),
+            gross_profit_weth: gross,
+            simulated_profit_weth: Some(gross),
+            raw_swap_gas_used: 90_000,
+            pre_refund_inner_gas_used: Some(70_000),
+            standalone_tx_gas_measured: true,
+            pre_weth_balance: Some(U256::from(1_000_000_000_000_000u64)),
+            pre_balance_slot: Some(weth_balance_slot(BOTVM_EXECUTOR)),
+            execute_calldata_hex: cd,
+            conflict_resources: vec![format!("{pub_pool:#x}")],
+            prop_amm_legs: vec![leg],
+            flashloan_borrow: None,
+            dependencies: WaveDependencyVersions::default(),
+        }
+    };
+    let out = packer.settle_and_pack_wave(
+        Some(revm.as_ref()),
+        &ctx,
+        &[
+            mk_settle(0, pub_1, leg_usdt_fwd, g_hi, cd1.clone()),
+            mk_settle(1, pub_2, leg_usdt_rev, g_lo, cd2),
+            mk_settle(2, pub_1, leg_usdc_fwd, g_lo, cd1),
+        ],
+        &clock,
+    )?;
+    assert!(!out.packed_attempted, "conflicting candidates MUST NOT be packed");
+    let win = out.winner.ok_or("expected SingleCycle(0) fallback")?;
+    assert_eq!(win.kind, WaveSettlementWinnerKind::SingleCycle);
+    assert_eq!(win.selected_cycle_indices, vec![0]);
 
     Ok(())
 }

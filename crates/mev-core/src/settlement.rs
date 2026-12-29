@@ -47,6 +47,7 @@ pub use coinbase_bribe::{
     OptimalWethSweepCalldata, WethSweepEncodingMode,
 };
 pub use disjoint_cycle_packer::{
+    compute_secondary_gate2_required_inner, pair_scoped_prop_amm_pool_key,
     EvaluatePackedMultiCycleInput, EvaluatedPackedMultiCycleResult, FlashloanBorrowUsage,
     MultiCyclePackingMode, PackCompatibilityLedger, PackableCycleCandidate, Packed0x17GasProfile,
     PackedMultiCyclePayload, PropAmmLegUsage, MAX_PACKED_DISJOINT_CYCLES,
@@ -1909,9 +1910,9 @@ impl SettlementAndPacker {
                         }
                     };
 
-                    // Exact mathematical necessary condition for Gate 2 primary standalone survival:
-                    // avoids burning REVM verification latency on packs that are mathematically
-                    // guaranteed to fail Gate 2 regardless of REVM's realized gas (ZERO relaxation!).
+                    // Exact mathematical necessary condition for C14.2 Gate 2 (Primary worst-case
+                    // OOG survival + Secondary standalone/compact-sibling survival): avoids burning
+                    // REVM verification latency on packs guaranteed to fail Gate 2 (ZERO relaxation!).
                     if !disjoint_cycle_packer::passes_gate2_pre_revm_lower_bound(
                         &payload,
                         &base_fee_bi,
