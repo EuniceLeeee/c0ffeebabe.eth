@@ -1071,6 +1071,156 @@ fn l0_has_non_storage_override_for_addr(l0: &L0Overlay, addr: Address) -> bool {
     })
 }
 
+/// Threshold below which [`LayeredStorageOverride`] uses linear scan over a flat `Vec`
+/// instead of hashing into a `FastHashMap` (typically length 1 on single-leg storage overrides).
+const LAYERED_STORAGE_SMALL_MAX: usize = 8;
+
+/// Returns `true` IFF every override in `overrides` modifies storage slots ONLY
+/// (`balance`, `nonce`, `inline_code`, `code_bundle_id` all `None` and `state_clear == false`).
+///
+/// Exhaustive struct destructuring ensures any future field added to [`WireMdbxAccountOverride`]
+/// forces explicit re-classification at compile time.
+#[inline]
+fn is_storage_only_wire_overrides(overrides: &[WireMdbxAccountOverride]) -> bool {
+    overrides.iter().all(|ov| {
+        let WireMdbxAccountOverride {
+            address: _,
+            balance,
+            nonce,
+            inline_code,
+            code_bundle_id,
+            state_clear,
+            state_diff: _,
+        } = ov;
+        balance.is_none()
+            && nonce.is_none()
+            && inline_code.is_none()
+            && code_bundle_id.is_none()
+            && !*state_clear
+    })
+}
+
+enum LayeredStorageSlots {
+    Small(Vec<(Address, U256, U256)>),
+    Map(FastHashMap<(Address, U256), U256>),
+}
+
+/// Compact per-edge storage-only override layer (`C13.3`).
+///
+/// Built ONLY for edges whose `extra_overrides` pass [`is_storage_only_wire_overrides`].
+/// Preserves exact last-write-wins semantics matching [`apply_wire_overrides_to_l0`] without
+/// cloning `shared_l0` or bypassing `DirtyWorkerDb`'s worker-local caches.
+struct LayeredStorageOverride {
+    slots: LayeredStorageSlots,
+    /// Rare parity with `apply_wire_overrides_to_l0`: an override entry with empty `state_diff`
+    /// still inserts `ov.address` into `L0Overlay.accounts`, causing `StateDbView::basic_ref` to
+    /// materialize `Some(AccountInfo::default())` over a non-existent base account.
+    empty_diff_addrs: Vec<Address>,
+}
+
+impl LayeredStorageOverride {
+    fn from_wire_overrides(overrides: &[WireMdbxAccountOverride]) -> Self {
+        let total_pairs: usize = overrides.iter().map(|ov| ov.state_diff.len()).sum();
+        let mut empty_diff_addrs = Vec::new();
+        for ov in overrides {
+            if ov.state_diff.is_empty() && !empty_diff_addrs.contains(&ov.address) {
+                empty_diff_addrs.push(ov.address);
+            }
+        }
+        let slots = if total_pairs <= LAYERED_STORAGE_SMALL_MAX {
+            let mut entries: Vec<(Address, U256, U256)> = Vec::with_capacity(total_pairs);
+            for ov in overrides {
+                for &(slot, val) in &ov.state_diff {
+                    if let Some(existing) = entries
+                        .iter_mut()
+                        .find(|(a, s, _)| *a == ov.address && *s == slot)
+                    {
+                        existing.2 = val;
+                    } else {
+                        entries.push((ov.address, slot, val));
+                    }
+                }
+            }
+            LayeredStorageSlots::Small(entries)
+        } else {
+            let mut map: FastHashMap<(Address, U256), U256> =
+                FastHashMap::with_capacity_and_hasher(total_pairs, Default::default());
+            for ov in overrides {
+                for &(slot, val) in &ov.state_diff {
+                    map.insert((ov.address, slot), val);
+                }
+            }
+            LayeredStorageSlots::Map(map)
+        };
+        Self {
+            slots,
+            empty_diff_addrs,
+        }
+    }
+
+    #[inline]
+    fn get(&self, addr: Address, slot: U256) -> Option<U256> {
+        match &self.slots {
+            LayeredStorageSlots::Small(entries) => entries
+                .iter()
+                .find_map(|&(a, s, v)| (a == addr && s == slot).then_some(v)),
+            LayeredStorageSlots::Map(map) => map.get(&(addr, slot)).copied(),
+        }
+    }
+
+    #[inline]
+    fn has_account_entry(&self, addr: Address) -> bool {
+        let in_slots = match &self.slots {
+            LayeredStorageSlots::Small(entries) => entries.iter().any(|(a, _, _)| *a == addr),
+            LayeredStorageSlots::Map(map) => map.keys().any(|(a, _)| *a == addr),
+        };
+        in_slots || self.empty_diff_addrs.contains(&addr)
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Default)]
+struct LayeredPathTestStats {
+    layered_edges: AtomicUsize,
+    clone_fallback_edges: AtomicUsize,
+    layered_storage_override_hits: AtomicUsize,
+    layered_account_cache_hits: AtomicUsize,
+    layered_bytecode_cache_hits: AtomicUsize,
+    layered_storage_cache_hits: AtomicUsize,
+    layered_block_hash_cache_hits: AtomicUsize,
+}
+
+/// Internal options controlling the `C13.3` per-edge storage-only layered fast path.
+#[derive(Clone, Default)]
+struct DirtyEdgeLayeredOpts {
+    /// Opt-in C14 toggle (default `false`): when `true`, storage reads satisfied by a per-edge
+    /// storage-only layered override omit ONLY that specific synthetic `(addr, slot)` key from
+    /// `witnessed_slots`, while still recording every other storage slot read on `addr` and
+    /// preserving all `has_non_storage_override` fail-closed checks.
+    skip_layered_override_slot_witness: bool,
+    /// Test-only switch forcing every non-empty `edge.extra_overrides` onto the legacy full-clone
+    /// `extra_l0s` path for bit-for-bit equivalence verification.
+    #[cfg(test)]
+    force_clone_extra_overrides: bool,
+    /// Test-only thread-safe counters verifying path routing and worker cache retention.
+    #[cfg(test)]
+    test_stats: Option<Arc<LayeredPathTestStats>>,
+}
+
+impl DirtyEdgeLayeredOpts {
+    #[inline]
+    fn force_clone_extra(&self) -> bool {
+        #[cfg(test)]
+        {
+            self.force_clone_extra_overrides
+        }
+        #[cfg(not(test))]
+        {
+            false
+        }
+    }
+}
+
 struct TrackingDb<'a, DB> {
     inner: DB,
     l0: &'a L0Overlay,
@@ -12089,6 +12239,25 @@ impl RevmCoreInner {
         cancel_flag: Option<&AtomicBool>,
         explicit_hint: Option<FlatExecHint>,
     ) -> Result<DirtyEdgeDetailedResp> {
+        self.price_dirty_edges_parallel_detailed_flat_with_opts(
+            req,
+            state_diff,
+            touched_accounts_aware,
+            cancel_flag,
+            explicit_hint,
+            DirtyEdgeLayeredOpts::default(),
+        )
+    }
+
+    fn price_dirty_edges_parallel_detailed_flat_with_opts(
+        &self,
+        req: &WireMdbxDirtyEdgeReq,
+        state_diff: Option<&CanonicalStateDiff>,
+        touched_accounts_aware: bool,
+        cancel_flag: Option<&AtomicBool>,
+        explicit_hint: Option<FlatExecHint>,
+        layered_opts: DirtyEdgeLayeredOpts,
+    ) -> Result<DirtyEdgeDetailedResp> {
         let is_bulk = req.skip_witness;
         let started = Instant::now();
         let batch_acc = Arc::new(BatchExecAccumulator::default());
@@ -12238,6 +12407,7 @@ impl RevmCoreInner {
             gas_price: u128,
             recorder_code: Option<(Address, B256, Bytecode)>,
             extra_l0_idx: Option<usize>,
+            storage_override_idx: Option<usize>,
         }
 
         let default_rec_bc: Option<(B256, Bytecode)> = req
@@ -12248,6 +12418,8 @@ impl RevmCoreInner {
 
         let mut prepared = Vec::with_capacity(req.edges.len());
         let mut extra_l0s: Vec<(L0Overlay, bool)> = Vec::new();
+        let mut storage_overrides: Vec<LayeredStorageOverride> = Vec::new();
+        let force_clone_extra = layered_opts.force_clone_extra();
         for edge in &req.edges {
             let gas_price = u128::from(edge.gas_price.unwrap_or(block_env.basefee));
 
@@ -12270,7 +12442,21 @@ impl RevmCoreInner {
                 None
             };
 
-            let extra_l0_idx = if !edge.extra_overrides.is_empty() {
+            let (extra_l0_idx, storage_override_idx) = if edge.extra_overrides.is_empty() {
+                (None, None)
+            } else if !force_clone_extra
+                && is_storage_only_wire_overrides(&edge.extra_overrides)
+            {
+                let idx = storage_overrides.len();
+                storage_overrides.push(LayeredStorageOverride::from_wire_overrides(
+                    &edge.extra_overrides,
+                ));
+                #[cfg(test)]
+                if let Some(ref stats) = layered_opts.test_stats {
+                    stats.layered_edges.fetch_add(1, Ordering::Relaxed);
+                }
+                (None, Some(idx))
+            } else {
                 let mut l0 = shared_l0.clone();
                 apply_wire_overrides_to_l0(
                     &mut l0,
@@ -12286,9 +12472,11 @@ impl RevmCoreInner {
                 });
                 let idx = extra_l0s.len();
                 extra_l0s.push((l0, has_ns));
-                Some(idx)
-            } else {
-                None
+                #[cfg(test)]
+                if let Some(ref stats) = layered_opts.test_stats {
+                    stats.clone_fallback_edges.fetch_add(1, Ordering::Relaxed);
+                }
+                (Some(idx), None)
             };
 
             prepared.push(PreparedEdgeOwned {
@@ -12296,6 +12484,7 @@ impl RevmCoreInner {
                 gas_price,
                 recorder_code,
                 extra_l0_idx,
+                storage_override_idx,
             });
         }
 
@@ -12353,7 +12542,7 @@ impl RevmCoreInner {
 
         /// Zero-`unsafe`, per-chunk reusable `DatabaseRef` combining fast `foldhash`
         /// read-through caching (strictly BELOW witness recording!) with reusable
-        /// `RecordedSlotReads` (`C11` / `C12.2B`).
+        /// `RecordedSlotReads` (`C11` / `C12.2B`) and storage-only per-edge layering (`C13.3`).
         struct DirtyWorkerDb<'a> {
             state_db: &'a StateDb,
             parent_hash: B256,
@@ -12361,11 +12550,14 @@ impl RevmCoreInner {
             shared_l0: &'a L0Overlay,
             shared_l0_has_non_harness_non_storage_override: bool,
             extra_l0s: &'a [(L0Overlay, bool)],
+            storage_overrides: &'a [LayeredStorageOverride],
             batch_tx: Option<&'a MdbxBatchTx<'a>>,
             block_cache: Option<Arc<BlockReadCache>>,
             batch_harness_addrs: &'a [Address],
             skip_witness: bool,
+            skip_layered_override_slot_witness: bool,
             active_extra_l0_idx: Cell<Option<usize>>,
+            active_storage_override_idx: Cell<Option<usize>>,
             active_harness_owner: Cell<Address>,
             active_harness_recorder: Cell<Option<Address>>,
             shared_accounts: RefCell<AddressHashMap<Option<AccountInfo>>>,
@@ -12373,6 +12565,8 @@ impl RevmCoreInner {
             shared_bytecodes: RefCell<B256HashMap<Bytecode>>,
             shared_block_hashes: RefCell<FastHashMap<u64, B256>>,
             recorded: RefCell<RecordedSlotReads>,
+            #[cfg(test)]
+            test_stats: Option<&'a LayeredPathTestStats>,
         }
 
         impl<'a> DirtyWorkerDb<'a> {
@@ -12384,10 +12578,13 @@ impl RevmCoreInner {
                 shared_l0: &'a L0Overlay,
                 shared_l0_has_non_harness_non_storage_override: bool,
                 extra_l0s: &'a [(L0Overlay, bool)],
+                storage_overrides: &'a [LayeredStorageOverride],
                 batch_tx: Option<&'a MdbxBatchTx<'a>>,
                 block_cache: Option<Arc<BlockReadCache>>,
                 batch_harness_addrs: &'a [Address],
                 skip_witness: bool,
+                skip_layered_override_slot_witness: bool,
+                #[cfg(test)] test_stats: Option<&'a LayeredPathTestStats>,
             ) -> Self {
                 Self {
                     state_db,
@@ -12396,11 +12593,14 @@ impl RevmCoreInner {
                     shared_l0,
                     shared_l0_has_non_harness_non_storage_override,
                     extra_l0s,
+                    storage_overrides,
                     batch_tx,
                     block_cache,
                     batch_harness_addrs,
                     skip_witness,
+                    skip_layered_override_slot_witness,
                     active_extra_l0_idx: Cell::new(None),
+                    active_storage_override_idx: Cell::new(None),
                     active_harness_owner: Cell::new(Address::ZERO),
                     active_harness_recorder: Cell::new(None),
                     shared_accounts: RefCell::new(AddressHashMap::with_capacity_and_hasher(
@@ -12420,6 +12620,8 @@ impl RevmCoreInner {
                         Default::default(),
                     )),
                     recorded: RefCell::new(RecordedSlotReads::new()),
+                    #[cfg(test)]
+                    test_stats,
                 }
             }
 
@@ -12427,10 +12629,16 @@ impl RevmCoreInner {
             fn prepare_edge(
                 &self,
                 extra_l0_idx: Option<usize>,
+                storage_override_idx: Option<usize>,
                 harness_owner: Address,
                 harness_recorder: Option<Address>,
             ) {
+                debug_assert!(
+                    extra_l0_idx.is_none() || storage_override_idx.is_none(),
+                    "extra_l0_idx and storage_override_idx are mutually exclusive"
+                );
                 self.active_extra_l0_idx.set(extra_l0_idx);
+                self.active_storage_override_idx.set(storage_override_idx);
                 self.active_harness_owner.set(harness_owner);
                 self.active_harness_recorder.set(harness_recorder);
                 if !self.skip_witness {
@@ -12451,6 +12659,12 @@ impl RevmCoreInner {
             fn active_extra(&self) -> Option<&'a (L0Overlay, bool)> {
                 let idx = self.active_extra_l0_idx.get()?;
                 self.extra_l0s.get(idx)
+            }
+
+            #[inline]
+            fn active_storage_override(&self) -> Option<&'a LayeredStorageOverride> {
+                let idx = self.active_storage_override_idx.get()?;
+                self.storage_overrides.get(idx)
             }
 
             #[inline]
@@ -12490,11 +12704,19 @@ impl RevmCoreInner {
                 &self,
                 address: Address,
             ) -> std::result::Result<Option<AccountInfo>, Self::Error> {
-                let res = if let Some((extra_l0, _)) = self.active_extra() {
+                let mut res = if let Some((extra_l0, _)) = self.active_extra() {
                     self.view_for(extra_l0).basic_ref(address)?
                 } else {
                     let cached = self.shared_accounts.borrow().get(&address).cloned();
                     if let Some(hit) = cached {
+                        #[cfg(test)]
+                        if let Some(stats) = self.test_stats {
+                            if self.active_storage_override_idx.get().is_some() {
+                                stats
+                                    .layered_account_cache_hits
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                         hit
                     } else {
                         let val = self.view_for(self.shared_l0).basic_ref(address)?;
@@ -12504,6 +12726,17 @@ impl RevmCoreInner {
                         val
                     }
                 };
+                if res.is_none()
+                    && self
+                        .active_storage_override()
+                        .is_some_and(|ov| ov.has_account_entry(address))
+                {
+                    // Parity with `StateDbView::basic_ref`: an `L0Overlay` entry carrying
+                    // `state_diff` materializes `Some(AccountInfo::default())` over a non-existent
+                    // base account (so `CacheDB` does not mark `AccountState::NotExisting` and
+                    // short-circuit subsequent `storage_ref` reads to zero).
+                    res = Some(AccountInfo::default());
+                }
                 if !self.skip_witness {
                     let mut rec = self.recorded.borrow_mut();
                     if self.is_harness(address) {
@@ -12543,6 +12776,14 @@ impl RevmCoreInner {
                 } else {
                     let cached = self.shared_bytecodes.borrow().get(&code_hash).cloned();
                     if let Some(hit) = cached {
+                        #[cfg(test)]
+                        if let Some(stats) = self.test_stats {
+                            if self.active_storage_override_idx.get().is_some() {
+                                stats
+                                    .layered_bytecode_cache_hits
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                         hit
                     } else {
                         let val = self.view_for(self.shared_l0).code_by_hash_ref(code_hash)?;
@@ -12570,8 +12811,19 @@ impl RevmCoreInner {
                 address: Address,
                 index: U256,
             ) -> std::result::Result<U256, Self::Error> {
-                let val = if let Some((extra_l0, _)) = self.active_extra() {
-                    self.view_for(extra_l0).storage_ref(address, index)?
+                let (val, hit_layered_override) = if let Some((extra_l0, _)) = self.active_extra() {
+                    (self.view_for(extra_l0).storage_ref(address, index)?, false)
+                } else if let Some(override_val) = self
+                    .active_storage_override()
+                    .and_then(|ov| ov.get(address, index))
+                {
+                    #[cfg(test)]
+                    if let Some(stats) = self.test_stats {
+                        stats
+                            .layered_storage_override_hits
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    (override_val, true)
                 } else {
                     let cached = self
                         .shared_storages
@@ -12579,13 +12831,21 @@ impl RevmCoreInner {
                         .get(&(address, index))
                         .copied();
                     if let Some(hit) = cached {
-                        hit
+                        #[cfg(test)]
+                        if let Some(stats) = self.test_stats {
+                            if self.active_storage_override_idx.get().is_some() {
+                                stats
+                                    .layered_storage_cache_hits
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
+                        (hit, false)
                     } else {
                         let v = self.view_for(self.shared_l0).storage_ref(address, index)?;
                         self.shared_storages
                             .borrow_mut()
                             .insert((address, index), v);
-                        v
+                        (v, false)
                     }
                 };
                 if !self.skip_witness && !self.is_harness(address) {
@@ -12595,7 +12855,12 @@ impl RevmCoreInner {
                             rec.fail_closed();
                         } else {
                             rec.record_touched_account(address);
-                            if !rec.unwitnessed_account_read && rec.seen.insert((address, index)) {
+                            let skip_this_slot =
+                                hit_layered_override && self.skip_layered_override_slot_witness;
+                            if !skip_this_slot
+                                && !rec.unwitnessed_account_read
+                                && rec.seen.insert((address, index))
+                            {
                                 if rec.slots.len() >= MAX_WITNESSED_SLOTS {
                                     rec.fail_closed();
                                 } else {
@@ -12618,6 +12883,14 @@ impl RevmCoreInner {
                     return self.view_for(extra_l0).block_hash_ref(number);
                 }
                 if let Some(&hit) = self.shared_block_hashes.borrow().get(&number) {
+                    #[cfg(test)]
+                    if let Some(stats) = self.test_stats {
+                        if self.active_storage_override_idx.get().is_some() {
+                            stats
+                                .layered_block_hash_cache_hits
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                     return Ok(hit);
                 }
                 let val = self.view_for(self.shared_l0).block_hash_ref(number)?;
@@ -12627,11 +12900,15 @@ impl RevmCoreInner {
         }
 
         let skip_witness = req.skip_witness;
+        let skip_layered_override_slot_witness = layered_opts.skip_layered_override_slot_witness;
+        #[cfg(test)]
+        let test_stats_arc = layered_opts.test_stats.clone();
         let concurrent_mutation = Arc::new(AtomicBool::new(false));
         let bulk_timed_out = Arc::new(AtomicBool::new(false));
         let fatal_infra = Arc::new(FatalInfraTracker::new());
         let shared_l0_arc = Arc::new(shared_l0);
         let extra_l0s_arc = Arc::new(extra_l0s);
+        let storage_overrides_arc = Arc::new(storage_overrides);
         let prepared_arc = Arc::new(prepared);
         let edge_count = prepared_arc.len();
         let captured_worker_thread: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -12713,6 +12990,9 @@ impl RevmCoreInner {
                 let mode_w = mode.clone();
                 let shared_l0_w = Arc::clone(&shared_l0_arc);
                 let extra_l0s_w = Arc::clone(&extra_l0s_arc);
+                let storage_overrides_w = Arc::clone(&storage_overrides_arc);
+                #[cfg(test)]
+                let test_stats_w = test_stats_arc.clone();
                 let hoisted_cache_w = hoisted_block_cache.clone();
                 let harness_w = Arc::clone(&batch_harness_addrs);
                 let prepared_w = Arc::clone(&prepared_arc);
@@ -12778,10 +13058,14 @@ impl RevmCoreInner {
                                     shared_l0_w.as_ref(),
                                     shared_l0_has_non_harness_non_storage_override,
                                     extra_l0s_w.as_slice(),
+                                    storage_overrides_w.as_slice(),
                                     opt.as_ref(),
                                     hoisted_cache_w.clone(),
                                     harness_w.as_slice(),
                                     skip_witness,
+                                    skip_layered_override_slot_witness,
+                                    #[cfg(test)]
+                                    test_stats_w.as_deref(),
                                 );
                                 Some(build_dirty_reusable_evm(
                                     CacheDB::new(wdb),
@@ -12870,6 +13154,7 @@ impl RevmCoreInner {
                                             .expect("evm initialized when batch_tx Ok");
                                         evm.ctx.journaled_state.database.db.prepare_edge(
                                             prep.extra_l0_idx,
+                                            prep.storage_override_idx,
                                             edge.from,
                                             edge.recorder,
                                         );
@@ -27570,5 +27855,753 @@ mod tests {
             env_val.get("envSensitiveCodeTouched").and_then(|v| v.as_bool()),
             Some(true)
         );
+    }
+
+    fn build_c13_3_layered_fixture(
+        name: &str,
+    ) -> (
+        std::path::PathBuf,
+        Arc<StateDb>,
+        RevmCoreInner,
+        B256,
+        WireTargetEnv,
+        Address,
+        Address,
+        Address,
+        Address,
+        Address,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "mev_revm_{}_{}_{}",
+            name,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let tip_block = 24_600_000u64;
+        let tip_hash = B256::repeat_byte(0xc3);
+
+        let owner = Address::repeat_byte(0x11);
+        let pool = Address::repeat_byte(0x22);
+        let feeder = Address::repeat_byte(0x33);
+        let revert_pool = Address::repeat_byte(0x44);
+        let shared_ns_contract = Address::repeat_byte(0x55);
+
+        let feeder_code = feeder_contract_bytecode();
+        let feeder_ch = keccak256(&feeder_code);
+        let pool_code = tracking_test_contract_bytecode(feeder);
+        let pool_ch = keccak256(&pool_code);
+        // Reads slot 0 (witnessed!) and reverts with its 32-byte value so revert return_data
+        // proves per-edge storage override visibility on reverting probes as well.
+        let revert_pool_code = vec![
+            0x60, 0x00, 0x54, // PUSH1 0, SLOAD
+            0x60, 0x00, 0x52, // PUSH1 0, MSTORE
+            0x60, 0x20, 0x60, 0x00, 0xfd, // PUSH1 32, PUSH1 0, REVERT
+        ];
+        let revert_pool_ch = keccak256(&revert_pool_code);
+        let shared_ns_code = feeder_contract_bytecode();
+        let shared_ns_ch = keccak256(&shared_ns_code);
+
+        {
+            let env = Environment::builder().set_max_dbs(16).open(&dir).unwrap();
+            let tx = env.begin_rw_sync().unwrap();
+            let db_ha = tx
+                .create_db(Some("HashedAccounts"), DatabaseFlags::empty())
+                .unwrap();
+            let db_hs = tx
+                .create_db(Some("HashedStorages"), DatabaseFlags::DUP_SORT)
+                .unwrap();
+            let db_bc = tx
+                .create_db(Some("Bytecodes"), DatabaseFlags::empty())
+                .unwrap();
+            let db_hn = tx
+                .create_db(Some("HeaderNumbers"), DatabaseFlags::empty())
+                .unwrap();
+            let db_cs = tx
+                .create_db(Some("ChainState"), DatabaseFlags::empty())
+                .unwrap();
+            let db_sc = tx
+                .create_db(Some("StageCheckpoints"), DatabaseFlags::empty())
+                .unwrap();
+
+            for (addr, nonce, balance, code_hash) in [
+                (
+                    owner,
+                    1u64,
+                    U256::from(10_000_000_000_000_000_000u128),
+                    KECCAK_EMPTY,
+                ),
+                (pool, 1u64, U256::ZERO, pool_ch),
+                (feeder, 1u64, U256::ZERO, feeder_ch),
+                (revert_pool, 1u64, U256::ZERO, revert_pool_ch),
+                (shared_ns_contract, 1u64, U256::ZERO, shared_ns_ch),
+            ] {
+                tx.put(
+                    db_ha,
+                    keccak256(addr.as_slice()).as_slice(),
+                    &encode_compact_account(&RethAccount {
+                        nonce,
+                        balance,
+                        code_hash,
+                    }),
+                    WriteFlags::empty(),
+                )
+                .unwrap();
+            }
+            for (addr, slot, val) in [
+                (pool, U256::from(0u64), U256::from(100u64)),
+                (pool, U256::from(42u64), U256::from(200u64)),
+                (feeder, U256::from(7u64), U256::from(1_234u64)),
+                (revert_pool, U256::from(0u64), U256::from(77u64)),
+                (shared_ns_contract, U256::from(7u64), U256::from(888u64)),
+            ] {
+                tx.put(
+                    db_hs,
+                    keccak256(addr.as_slice()).as_slice(),
+                    &encode_compact_storage_entry(
+                        &keccak256(slot.to_be_bytes::<32>()).0,
+                        val,
+                    ),
+                    WriteFlags::empty(),
+                )
+                .unwrap();
+            }
+            for (ch, code) in [
+                (pool_ch, &pool_code),
+                (feeder_ch, &feeder_code),
+                (revert_pool_ch, &revert_pool_code),
+                (shared_ns_ch, &shared_ns_code),
+            ] {
+                tx.put(
+                    db_bc,
+                    ch.as_slice(),
+                    &encode_compact_bytecode(code),
+                    WriteFlags::empty(),
+                )
+                .unwrap();
+            }
+            tx.put(
+                db_hn,
+                tip_hash.as_slice(),
+                &tip_block.to_le_bytes(),
+                WriteFlags::empty(),
+            )
+            .unwrap();
+            tx.put(db_cs, &[1u8], &tip_block.to_le_bytes(), WriteFlags::empty())
+                .unwrap();
+            let bn_be = tip_block.to_be_bytes();
+            let nz = bn_be.iter().position(|&b| b != 0).unwrap();
+            let mut fin = vec![(8 - nz) as u8];
+            fin.extend_from_slice(&bn_be[nz..]);
+            tx.put(db_sc, b"Finish", &fin, WriteFlags::empty()).unwrap();
+            tx.commit().unwrap();
+        }
+
+        let state_db = Arc::new(
+            StateDb::open_mdbx(&dir, MdbxOpenMode::ReadOnlyMmap, StateDbConfig::default()).unwrap(),
+        );
+        state_db.set_block_head(tip_block, tip_hash, &[]);
+        state_db.register_canonical_block_hash(tip_block, tip_hash);
+        let core = RevmCoreInner::new(Arc::clone(&state_db), 2).unwrap();
+
+        let target_env = WireTargetEnv {
+            number: tip_block + 1,
+            timestamp: 1_798_500_000,
+            gas_limit: 36_000_000,
+            base_fee_per_gas: 1_000_000_000,
+            fee_recipient: Address::ZERO,
+            prevrandao: None,
+            excess_blob_gas: 0,
+        };
+
+        (
+            dir,
+            state_db,
+            core,
+            tip_hash,
+            target_env,
+            owner,
+            pool,
+            feeder,
+            revert_pool,
+            shared_ns_contract,
+        )
+    }
+
+    #[test]
+    fn c13_3_dirty_edge_layered_storage_fast_path_bit_identical_to_clone_path() {
+        let (
+            dir,
+            _state_db,
+            core,
+            tip_hash,
+            target_env,
+            owner,
+            pool,
+            feeder,
+            revert_pool,
+            shared_ns_contract,
+        ) = build_c13_3_layered_fixture("c13_3_layered_equiv");
+
+        let mk_edge =
+            |id: &str, to: Address, mode_byte: u8, extra_overrides: Vec<WireMdbxAccountOverride>| {
+                WireMdbxDirtyEdgeInput {
+                    id: Some(id.to_string()),
+                    from: owner,
+                    to,
+                    data: Bytes::from(vec![mode_byte]),
+                    value: U256::ZERO,
+                    gas_limit: 500_000,
+                    gas_price: Some(1_000_000_000),
+                    recorder: None,
+                    recorder_code_bundle_id: None,
+                    extra_overrides,
+                }
+            };
+        let mk_storage_ov = |address: Address, state_diff: Vec<(U256, U256)>| {
+            WireMdbxAccountOverride {
+                address,
+                balance: None,
+                nonce: None,
+                inline_code: None,
+                code_bundle_id: None,
+                state_clear: false,
+                state_diff,
+            }
+        };
+
+        // Direct CanonicalStateDiff overriding feeder.slot7 from 1_234 -> 2_000.
+        let mut canonical_diff = CanonicalStateDiff::default();
+        let mut feeder_diff = StateDiffAccountOverride::default();
+        feeder_diff.slots.insert(
+            B256::from(U256::from(7u64).to_be_bytes::<32>()),
+            B256::from(U256::from(2_000u64).to_be_bytes::<32>()),
+        );
+        canonical_diff.accounts.insert(feeder, feeder_diff);
+
+        // Build >8-slot override (> LAYERED_STORAGE_SMALL_MAX) to exercise LayeredStorageSlots::Map
+        // including duplicate `(pool, slot 0)` entries for last-write-wins parity.
+        let mut large_diff = vec![(U256::from(0u64), U256::from(444u64))];
+        for s in 100u64..108u64 {
+            large_diff.push((U256::from(s), U256::from(s + 1)));
+        }
+        large_diff.push((U256::from(0u64), U256::from(6_000u64)));
+
+        // Alternate bytecode for non-storage clone-fallback edge: returns constant 0x4242.
+        let inline_alt_code = vec![
+            0x61, 0x42, 0x42, // PUSH2 0x4242
+            0x60, 0x00, 0x52, // MSTORE(0)
+            0x60, 0x20, 0x60, 0x00, 0xf3, // RETURN(0, 32)
+        ];
+
+        let edges = vec![
+            // 0: Warm worker caches (`pool.slot0=100`, `pool.slot42=300` via shared_l0, `feeder.slot7=2000` via state_diff)
+            mk_edge("base-0-warm", pool, 0, Vec::new()),
+            // 1: Layered storage override on pool.slot0 = 5_000 -> 5_000 + 300 + 2_000 = 7_300
+            mk_edge(
+                "layered-pool-slot0-5000",
+                pool,
+                0,
+                vec![mk_storage_ov(
+                    pool,
+                    vec![(U256::from(0u64), U256::from(5_000u64))],
+                )],
+            ),
+            // 2: Distinct layered override on SAME contract & SAME slot (`pool.slot0 = 8_000`) -> 10_300 (zero cross-edge bleed!)
+            mk_edge(
+                "layered-pool-slot0-8000",
+                pool,
+                0,
+                vec![mk_storage_ov(
+                    pool,
+                    vec![(U256::from(0u64), U256::from(8_000u64))],
+                )],
+            ),
+            // 3: No-override probe immediately after -> MUST still read shared 100 + 300 + 2_000 = 2_400
+            mk_edge("base-1-isolated", pool, 0, Vec::new()),
+            // 4: Duplicate `(pool, slot 0)` across both same Vec and multiple WireMdbxAccountOverride entries -> last-write-wins = 3_333 -> 5_633
+            mk_edge(
+                "layered-last-write-wins",
+                pool,
+                0,
+                vec![
+                    mk_storage_ov(
+                        pool,
+                        vec![
+                            (U256::from(0u64), U256::from(1_111u64)),
+                            (U256::from(0u64), U256::from(2_222u64)),
+                        ],
+                    ),
+                    mk_storage_ov(pool, vec![(U256::from(0u64), U256::from(3_333u64))]),
+                ],
+            ),
+            // 5: Layered overrides shadowing BOTH shared_state_overrides (`pool.slot42=900`) and CanonicalStateDiff (`feeder.slot7=7000`) -> 8_000
+            mk_edge(
+                "layered-shadows-shared-l0-and-diff",
+                pool,
+                0,
+                vec![
+                    mk_storage_ov(pool, vec![(U256::from(42u64), U256::from(900u64))]),
+                    mk_storage_ov(feeder, vec![(U256::from(7u64), U256::from(7_000u64))]),
+                ],
+            ),
+            // 6: No-override probe after shadowing -> MUST still see shared_l0 + state_diff (`2_400`)
+            mk_edge("base-2-unmutated-shared", pool, 0, Vec::new()),
+            // 7: >8 storage slots exercising `LayeredStorageSlots::Map` with last-write-wins -> 6_000 + 300 + 2_000 = 8_300
+            mk_edge(
+                "layered-map-gt-8-slots",
+                pool,
+                0,
+                vec![mk_storage_ov(pool, large_diff)],
+            ),
+            // 8: Reverting contract with layered storage override (`revert_pool.slot0 = 0xbeef`)
+            mk_edge(
+                "layered-revert-witnessed",
+                revert_pool,
+                0,
+                vec![mk_storage_ov(
+                    revert_pool,
+                    vec![(U256::from(0u64), U256::from(0xbeefu64))],
+                )],
+            ),
+            // 9: Layered storage override on non-harness contract that ALREADY has a non-storage override in shared_l0 -> MUST still fail closed!
+            mk_edge(
+                "layered-shared-ns-fail-closed",
+                shared_ns_contract,
+                0,
+                vec![mk_storage_ov(
+                    shared_ns_contract,
+                    vec![(U256::from(7u64), U256::from(9_999u64))],
+                )],
+            ),
+            // 10: Non-storage override (`balance` + `inline_code`) in SAME batch -> MUST take clone fallback + fail closed!
+            mk_edge(
+                "clone-fallback-balance-code",
+                pool,
+                0,
+                vec![WireMdbxAccountOverride {
+                    address: pool,
+                    balance: Some(U256::from(12_345u64)),
+                    nonce: None,
+                    inline_code: Some(inline_alt_code),
+                    code_bundle_id: None,
+                    state_clear: false,
+                    state_diff: Vec::new(),
+                }],
+            ),
+            // 11: Non-storage override (`state_clear = true`) -> MUST take clone fallback
+            // (`pool.slot0` cleared from MDBX base 100 -> 0; `pool.slot42=300` from shared_l0 stays;
+            // `feeder.slot7=2_000` -> 2_300) + fail closed!
+            mk_edge(
+                "clone-fallback-state-clear",
+                pool,
+                0,
+                vec![WireMdbxAccountOverride {
+                    address: pool,
+                    balance: None,
+                    nonce: None,
+                    inline_code: None,
+                    code_bundle_id: None,
+                    state_clear: true,
+                    state_diff: Vec::new(),
+                }],
+            ),
+            // 12: Layered storage override on BLOCKHASH mode -> MUST still fail closed!
+            mk_edge(
+                "layered-blockhash-fail-closed",
+                pool,
+                2,
+                vec![mk_storage_ov(
+                    pool,
+                    vec![(U256::from(0u64), U256::from(1u64))],
+                )],
+            ),
+        ];
+
+        for threads in [1usize, 2usize] {
+            let req = WireMdbxDirtyEdgeReq {
+                chain_id: 1,
+                parent_hash: tip_hash,
+                target_env: target_env.clone(),
+                blob_base_fee: None,
+                required_code_bundle_ids: Vec::new(),
+                shared_state_overrides: vec![
+                    mk_storage_ov(pool, vec![(U256::from(42u64), U256::from(300u64))]),
+                    WireMdbxAccountOverride {
+                        address: shared_ns_contract,
+                        balance: Some(U256::from(555u64)),
+                        nonce: None,
+                        inline_code: None,
+                        code_bundle_id: None,
+                        state_clear: false,
+                        state_diff: Vec::new(),
+                    },
+                ],
+                default_recorder_code_bundle_id: None,
+                harness_addresses: vec![owner],
+                edges: edges.clone(),
+                max_threads: Some(threads),
+                deadline_ms_from_now: None,
+                skip_witness: false,
+                touched_accounts_aware: true,
+            };
+
+            let clone_stats = Arc::new(LayeredPathTestStats::default());
+            let resp_clone = core
+                .price_dirty_edges_parallel_detailed_flat_with_opts(
+                    &req,
+                    Some(&canonical_diff),
+                    true,
+                    None,
+                    None,
+                    DirtyEdgeLayeredOpts {
+                        skip_layered_override_slot_witness: false,
+                        force_clone_extra_overrides: true,
+                        test_stats: Some(Arc::clone(&clone_stats)),
+                    },
+                )
+                .unwrap();
+
+            let layered_stats = Arc::new(LayeredPathTestStats::default());
+            let resp_layered = core
+                .price_dirty_edges_parallel_detailed_flat_with_opts(
+                    &req,
+                    Some(&canonical_diff),
+                    true,
+                    None,
+                    None,
+                    DirtyEdgeLayeredOpts {
+                        skip_layered_override_slot_witness: false,
+                        force_clone_extra_overrides: false,
+                        test_stats: Some(Arc::clone(&layered_stats)),
+                    },
+                )
+                .unwrap();
+
+            assert!(resp_clone.ok, "clone path failed (threads={threads})");
+            assert!(resp_layered.ok, "layered path failed (threads={threads})");
+            assert_eq!(resp_layered.results.len(), edges.len());
+            assert_eq!(resp_clone.results.len(), edges.len());
+
+            // Verify strict routing invariants via thread-safe counters.
+            assert_eq!(clone_stats.layered_edges.load(Ordering::Relaxed), 0);
+            assert_eq!(clone_stats.clone_fallback_edges.load(Ordering::Relaxed), 10);
+            assert_eq!(
+                clone_stats
+                    .layered_storage_override_hits
+                    .load(Ordering::Relaxed),
+                0
+            );
+            assert_eq!(layered_stats.layered_edges.load(Ordering::Relaxed), 8);
+            assert_eq!(
+                layered_stats.clone_fallback_edges.load(Ordering::Relaxed),
+                2
+            );
+            assert!(
+                layered_stats
+                    .layered_storage_override_hits
+                    .load(Ordering::Relaxed)
+                    >= 8,
+                "storage-only layered edges must hit per-edge override layer"
+            );
+            if threads == 1 {
+                assert!(
+                    layered_stats
+                        .layered_account_cache_hits
+                        .load(Ordering::Relaxed)
+                        > 0,
+                    "layered edges must retain DirtyWorkerDb::shared_accounts cache"
+                );
+                assert!(
+                    layered_stats
+                        .layered_bytecode_cache_hits
+                        .load(Ordering::Relaxed)
+                        > 0,
+                    "layered edges must retain DirtyWorkerDb::shared_bytecodes cache"
+                );
+                assert!(
+                    layered_stats
+                        .layered_storage_cache_hits
+                        .load(Ordering::Relaxed)
+                        > 0,
+                    "layered edges must retain DirtyWorkerDb::shared_storages cache on non-overridden slots"
+                );
+            }
+
+            // Bit-for-bit equality across ALL 13 edges for every execution & witness field!
+            for (idx, (c, l)) in resp_clone
+                .results
+                .iter()
+                .zip(resp_layered.results.iter())
+                .enumerate()
+            {
+                assert_eq!(l.wire.id, c.wire.id, "edge {idx} id (threads={threads})");
+                assert_eq!(l.wire.ok, c.wire.ok, "edge {idx} ok (threads={threads})");
+                assert_eq!(
+                    l.wire.status_ok, c.wire.status_ok,
+                    "edge {idx} status_ok (threads={threads})"
+                );
+                assert_eq!(
+                    l.wire.return_data, c.wire.return_data,
+                    "edge {idx} return_data (threads={threads})"
+                );
+                assert_eq!(
+                    l.wire.gas_used, c.wire.gas_used,
+                    "edge {idx} gas_used (threads={threads})"
+                );
+                assert_eq!(
+                    l.wire.error, c.wire.error,
+                    "edge {idx} error (threads={threads})"
+                );
+                assert_eq!(
+                    l.wire.unwitnessed_account_read, c.wire.unwitnessed_account_read,
+                    "edge {idx} unwitnessed_account_read (threads={threads})"
+                );
+                assert_eq!(
+                    l.wire.touched_accounts, c.wire.touched_accounts,
+                    "edge {idx} wire.touched_accounts (threads={threads})"
+                );
+                assert_eq!(
+                    l.wire.witnessed_slots, c.wire.witnessed_slots,
+                    "edge {idx} witnessed_slots (threads={threads})"
+                );
+                assert_eq!(
+                    l.wire.revert_witness_eligible, c.wire.revert_witness_eligible,
+                    "edge {idx} wire.revert_witness_eligible (threads={threads})"
+                );
+                assert_eq!(
+                    l.wire.env_sensitive_code_touched, c.wire.env_sensitive_code_touched,
+                    "edge {idx} env_sensitive_code_touched (threads={threads})"
+                );
+                assert_eq!(
+                    l.touched_accounts, c.touched_accounts,
+                    "edge {idx} touched_accounts (threads={threads})"
+                );
+                assert_eq!(
+                    l.any_non_harness_basic_read, c.any_non_harness_basic_read,
+                    "edge {idx} any_non_harness_basic_read (threads={threads})"
+                );
+                assert_eq!(
+                    l.revert_witness_eligible, c.revert_witness_eligible,
+                    "edge {idx} revert_witness_eligible (threads={threads})"
+                );
+            }
+
+            // Spot-check exact semantic values for every edge class.
+            let u256_of = |i: usize| U256::from_be_slice(&resp_layered.results[i].wire.return_data);
+            assert_eq!(u256_of(0), U256::from(2_400u64));
+            assert_eq!(u256_of(1), U256::from(7_300u64));
+            assert_eq!(u256_of(2), U256::from(10_300u64));
+            assert_eq!(u256_of(3), U256::from(2_400u64));
+            assert_eq!(u256_of(4), U256::from(5_633u64));
+            assert_eq!(u256_of(5), U256::from(8_000u64));
+            assert_eq!(u256_of(6), U256::from(2_400u64));
+            assert_eq!(u256_of(7), U256::from(8_300u64));
+            assert!(!resp_layered.results[8].wire.status_ok);
+            assert!(resp_layered.results[8].revert_witness_eligible);
+            assert_eq!(u256_of(8), U256::from(0xbeefu64));
+            // Edge 9: shared_l0 non-storage override -> fail closed on layered path!
+            assert_eq!(u256_of(9), U256::from(9_999u64));
+            assert!(resp_layered.results[9].wire.unwitnessed_account_read);
+            assert!(resp_layered.results[9].wire.witnessed_slots.is_empty());
+            // Edge 10 & 11: clone fallback non-storage overrides -> fail closed!
+            assert_eq!(u256_of(10), U256::from(0x4242u64));
+            assert!(resp_layered.results[10].wire.unwitnessed_account_read);
+            assert_eq!(u256_of(11), U256::from(2_300u64));
+            assert!(resp_layered.results[11].wire.unwitnessed_account_read);
+            // Edge 12: BLOCKHASH on layered edge -> fail closed!
+            assert!(resp_layered.results[12].wire.unwitnessed_account_read);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c13_3_skip_layered_override_slot_witness_omits_only_synthetic_slot() {
+        let (
+            dir,
+            _state_db,
+            core,
+            tip_hash,
+            target_env,
+            owner,
+            pool,
+            feeder,
+            _revert_pool,
+            shared_ns_contract,
+        ) = build_c13_3_layered_fixture("c13_3_skip_synthetic_slot");
+
+        let slot0_key = B256::from(U256::from(0u64).to_be_bytes::<32>());
+        let slot42_key = B256::from(U256::from(42u64).to_be_bytes::<32>());
+        let slot99_key = B256::from(U256::from(99u64).to_be_bytes::<32>());
+        let feeder_slot7_key = B256::from(U256::from(7u64).to_be_bytes::<32>());
+
+        let req = WireMdbxDirtyEdgeReq {
+            chain_id: 1,
+            parent_hash: tip_hash,
+            target_env,
+            blob_base_fee: None,
+            required_code_bundle_ids: Vec::new(),
+            shared_state_overrides: vec![WireMdbxAccountOverride {
+                address: shared_ns_contract,
+                balance: Some(U256::from(555u64)),
+                nonce: None,
+                inline_code: None,
+                code_bundle_id: None,
+                state_clear: false,
+                state_diff: Vec::new(),
+            }],
+            default_recorder_code_bundle_id: None,
+            harness_addresses: vec![owner],
+            edges: vec![
+                // 0: Overridden (pool, slot 0) = 9_000; still reads (pool, 42), (pool, 99), (feeder, 7).
+                WireMdbxDirtyEdgeInput {
+                    id: Some("layered-synthetic-slot0".to_string()),
+                    from: owner,
+                    to: pool,
+                    data: Bytes::from(vec![0u8]),
+                    value: U256::ZERO,
+                    gas_limit: 500_000,
+                    gas_price: Some(1_000_000_000),
+                    recorder: None,
+                    recorder_code_bundle_id: None,
+                    extra_overrides: vec![WireMdbxAccountOverride {
+                        address: pool,
+                        balance: None,
+                        nonce: None,
+                        inline_code: None,
+                        code_bundle_id: None,
+                        state_clear: false,
+                        state_diff: vec![(U256::from(0u64), U256::from(9_000u64))],
+                    }],
+                },
+                // 1: Plain edge (no extra_overrides) — unaffected by toggle.
+                WireMdbxDirtyEdgeInput {
+                    id: Some("plain-base".to_string()),
+                    from: owner,
+                    to: pool,
+                    data: Bytes::from(vec![0u8]),
+                    value: U256::ZERO,
+                    gas_limit: 500_000,
+                    gas_price: Some(1_000_000_000),
+                    recorder: None,
+                    recorder_code_bundle_id: None,
+                    extra_overrides: Vec::new(),
+                },
+                // 2: Layered override on contract with non-storage override in shared_l0 -> STILL fails closed!
+                WireMdbxDirtyEdgeInput {
+                    id: Some("layered-shared-ns".to_string()),
+                    from: owner,
+                    to: shared_ns_contract,
+                    data: Bytes::from(vec![0u8]),
+                    value: U256::ZERO,
+                    gas_limit: 500_000,
+                    gas_price: Some(1_000_000_000),
+                    recorder: None,
+                    recorder_code_bundle_id: None,
+                    extra_overrides: vec![WireMdbxAccountOverride {
+                        address: shared_ns_contract,
+                        balance: None,
+                        nonce: None,
+                        inline_code: None,
+                        code_bundle_id: None,
+                        state_clear: false,
+                        state_diff: vec![(U256::from(7u64), U256::from(4_321u64))],
+                    }],
+                },
+            ],
+            max_threads: Some(1),
+            deadline_ms_from_now: None,
+            skip_witness: false,
+            touched_accounts_aware: true,
+        };
+
+        let resp_default = core
+            .price_dirty_edges_parallel_detailed_flat_with_opts(
+                &req,
+                None,
+                true,
+                None,
+                None,
+                DirtyEdgeLayeredOpts {
+                    skip_layered_override_slot_witness: false,
+                    force_clone_extra_overrides: false,
+                    test_stats: None,
+                },
+            )
+            .unwrap();
+        let resp_skip = core
+            .price_dirty_edges_parallel_detailed_flat_with_opts(
+                &req,
+                None,
+                true,
+                None,
+                None,
+                DirtyEdgeLayeredOpts {
+                    skip_layered_override_slot_witness: true,
+                    force_clone_extra_overrides: false,
+                    test_stats: None,
+                },
+            )
+            .unwrap();
+
+        assert!(resp_default.ok && resp_skip.ok);
+
+        // Edge 0: execution result & touched_accounts identical; ONLY `(pool, slot 0)` omitted!
+        let d0 = &resp_default.results[0];
+        let s0 = &resp_skip.results[0];
+        assert_eq!(s0.wire.return_data, d0.wire.return_data);
+        assert_eq!(
+            U256::from_be_slice(&s0.wire.return_data),
+            U256::from(9_000u64 + 200u64 + 1_234u64)
+        );
+        assert_eq!(s0.wire.gas_used, d0.wire.gas_used);
+        assert!(!d0.wire.unwitnessed_account_read && !s0.wire.unwitnessed_account_read);
+        assert_eq!(s0.touched_accounts, d0.touched_accounts);
+        assert!(s0.touched_accounts.contains(&pool));
+        assert!(s0.touched_accounts.contains(&feeder));
+
+        assert!(d0.wire.witnessed_slots.contains(&(pool, slot0_key)));
+        assert!(d0.wire.witnessed_slots.contains(&(pool, slot42_key)));
+        assert!(d0.wire.witnessed_slots.contains(&(pool, slot99_key)));
+        assert!(d0.wire.witnessed_slots.contains(&(feeder, feeder_slot7_key)));
+
+        assert!(
+            !s0.wire.witnessed_slots.contains(&(pool, slot0_key)),
+            "opt-in toggle must omit ONLY the synthetic overridden (pool, slot 0) key"
+        );
+        assert!(
+            s0.wire.witnessed_slots.contains(&(pool, slot42_key)),
+            "other slot 42 on the same contract address must still be witnessed"
+        );
+        assert!(
+            s0.wire.witnessed_slots.contains(&(pool, slot99_key)),
+            "SSTORE original-slot 99 on the same contract address must still be witnessed"
+        );
+        assert!(
+            s0.wire.witnessed_slots.contains(&(feeder, feeder_slot7_key)),
+            "downstream feeder slot 7 must still be witnessed"
+        );
+
+        // Edge 1 (no extra_overrides): completely identical between default and opt-in modes.
+        assert_eq!(
+            resp_skip.results[1].wire.witnessed_slots,
+            resp_default.results[1].wire.witnessed_slots
+        );
+        assert!(resp_skip.results[1]
+            .wire
+            .witnessed_slots
+            .contains(&(pool, slot0_key)));
+
+        // Edge 2 (shared_l0 non-storage override): still fails closed under opt-in mode!
+        assert!(resp_default.results[2].wire.unwitnessed_account_read);
+        assert!(resp_skip.results[2].wire.unwitnessed_account_read);
+        assert!(resp_skip.results[2].wire.witnessed_slots.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
