@@ -1,7 +1,9 @@
 //! Stage 4 Unified 28-Seat Selector (`UnifiedSeatSelector`) under `D1-F` (Capacity & Depth
 //! Zero-Influence Invariant): pure-spread ranking, independent 4-hop bucket ranking, pure-spread
-//! short-hop protection floors, reject-cache filtering, and post-dedup Seat #1 incumbent
-//! preservation (ZERO single-sided/two-sided capacity or `depth_score` ranking!).
+//! short-hop protection floors, pure-topology two-pass `>= 3`-hop unordered pool-pair diversity
+//! capping ([`MAX_3HOP_SEATS_PER_POOL_PAIR`]) with lossless backfill, reject-cache filtering, and
+//! post-dedup Seat #1 incumbent preservation (ZERO single-sided/two-sided capacity or
+//! `depth_score` ranking!).
 //!
 //! `#![forbid(unsafe_code)]`; ZERO runtime `.unwrap()`/`.expect()`.
 
@@ -15,9 +17,10 @@ use num_bigint::BigUint;
 
 use crate::closure::{
     canonical_cycle_route_key, default_pure_three_hop_floor, default_pure_two_hop_floor,
-    select_r3a_seats_with_pure_hop_floors, R3aFilterReason, R3aSeatCandidateInput,
-    R3aSeatSelectionConfig,
+    select_r3a_seats_with_pure_hop_floors_and_pool_pair_cap, R3aFilterReason,
+    R3aSeatCandidateInput, R3aSeatSelectionConfig,
 };
+pub use crate::closure::MAX_3HOP_SEATS_PER_POOL_PAIR;
 pub use crate::econ_rules::estimate_cycle_two_sided_capacity_weth;
 use crate::econ_rules::{
     bucket_and_rank_enumerated_cycles, post_process_r3a_seats, prepare_r3a_seat_selection,
@@ -127,11 +130,31 @@ impl UnifiedSeatSelector {
     }
 
     /// Same pure-spread `D1-F` seat selection with explicit `(two_hop_floor, three_hop_floor)`
-    /// pure-hop floors (ZERO capacity/depth influence; used for deterministic A/B verification).
+    /// pure-hop floors and the default two-pass `>= 3`-hop unordered pool-pair diversity cap
+    /// [`MAX_3HOP_SEATS_PER_POOL_PAIR`] (ZERO capacity/depth influence; used for deterministic
+    /// A/B verification).
     pub fn select_with_pure_hop_floors(
         req: &UnifiedSeatSelectionRequest<'_>,
         two_hop_floor: usize,
         three_hop_floor: usize,
+    ) -> UnifiedSeatSelectionResult {
+        Self::select_with_pure_hop_floors_and_pool_pair_cap(
+            req,
+            two_hop_floor,
+            three_hop_floor,
+            Some(MAX_3HOP_SEATS_PER_POOL_PAIR),
+        )
+    }
+
+    /// Same pure-spread `D1-F` seat selection with explicit `(two_hop_floor, three_hop_floor)`
+    /// pure-hop floors and optional `>= 3`-hop unordered pool-pair crowding cap
+    /// (`Some(MAX_3HOP_SEATS_PER_POOL_PAIR)` in production, `None` for uncapped ablations;
+    /// ZERO capacity/depth influence).
+    pub fn select_with_pure_hop_floors_and_pool_pair_cap(
+        req: &UnifiedSeatSelectionRequest<'_>,
+        two_hop_floor: usize,
+        three_hop_floor: usize,
+        max_3hop_seats_per_pool_pair: Option<usize>,
     ) -> UnifiedSeatSelectionResult {
         // D1-F: retired compatibility flag unconditionally ignored (ZERO effect).
         let _ = req.use_two_sided_capacity;
@@ -188,7 +211,7 @@ impl UnifiedSeatSelector {
                 capacity_weth: zero_cap.clone(),
                 pre_filter_reason: None,
             });
-        let seat_out = select_r3a_seats_with_pure_hop_floors(
+        let seat_out = select_r3a_seats_with_pure_hop_floors_and_pool_pair_cap(
             &seat_inputs,
             &R3aSeatSelectionConfig {
                 max_cycles: prep.max_cycles,
@@ -199,6 +222,7 @@ impl UnifiedSeatSelector {
             },
             two_hop_floor,
             three_hop_floor,
+            max_3hop_seats_per_pool_pair,
         );
         let mapped_reasons: Vec<Option<SeatFilterReason>> = seat_out
             .filter_reasons
@@ -394,5 +418,241 @@ mod tests {
         assert_eq!(res_a.ranked_candidates, res_b.ranked_candidates);
         assert_eq!(res_a.finalized, res_b.finalized);
         assert_eq!(res_a.recorded_facts, res_b.recorded_facts);
+    }
+
+    #[test]
+    fn c14_2_unified_selector_pool_pair_diversity_and_d1_f_invariance() {
+        let weth = Address::repeat_byte(0xc0);
+        let tok_u = Address::repeat_byte(0xd1);
+        let tok_mid = Address::repeat_byte(0xd2);
+
+        let build_records = |extreme_depth: bool| -> Vec<EdgeTopologyRecord> {
+            let mut recs = Vec::new();
+            let depth_for = |i: usize| {
+                if extreme_depth {
+                    if i.is_multiple_of(2) {
+                        Some(f64::MAX)
+                    } else {
+                        Some(f64::NAN)
+                    }
+                } else {
+                    None
+                }
+            };
+            // Shared hub leg WETH -> tok_u and shared intermediate leg tok_u -> tok_mid
+            recs.push(EdgeTopologyRecord {
+                edge_id: "e_hub_u".into(),
+                instance_key: "pool_hub".into(),
+                token_in: weth,
+                token_out: tok_u,
+                conversion: true,
+                leaves_standing_position: false,
+                resources: vec!["pool_hub".into()],
+                conflict_resources: vec!["pool_hub".into()],
+                depth_score: depth_for(0),
+            });
+            recs.push(EdgeTopologyRecord {
+                edge_id: "e_u_mid".into(),
+                instance_key: "pool_mid".into(),
+                token_in: tok_u,
+                token_out: tok_mid,
+                conversion: true,
+                leaves_standing_position: false,
+                resources: vec!["pool_mid".into()],
+                conflict_resources: vec!["pool_mid".into()],
+                depth_score: depth_for(1),
+            });
+            for i in 0..14usize {
+                recs.push(EdgeTopologyRecord {
+                    edge_id: format!("e_leaf_{i}"),
+                    instance_key: format!("pool_leaf_{i:02}"),
+                    token_in: tok_mid,
+                    token_out: weth,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    resources: vec![format!("pool_leaf_{i:02}")],
+                    conflict_resources: vec![format!("pool_leaf_{i:02}")],
+                    depth_score: depth_for(i + 2),
+                });
+            }
+            for i in 0..12usize {
+                recs.push(EdgeTopologyRecord {
+                    edge_id: format!("e_pub2_{i}"),
+                    instance_key: format!("pool_pub2_{i:02}"),
+                    token_in: tok_u,
+                    token_out: weth,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    resources: vec![format!("pool_pub2_{i:02}")],
+                    conflict_resources: vec![format!("pool_pub2_{i:02}")],
+                    depth_score: depth_for(i + 20),
+                });
+            }
+            recs.push(EdgeTopologyRecord {
+                edge_id: "e_tri2".into(),
+                instance_key: "pool_tri2".into(),
+                token_in: tok_u,
+                token_out: weth,
+                conversion: true,
+                leaves_standing_position: false,
+                resources: vec!["pool_tri2".into()],
+                conflict_resources: vec!["pool_tri2".into()],
+                depth_score: depth_for(99),
+            });
+            // 14 diverse 3-hop cycles on independent pools so Pass 1 fills all 28 seats
+            for i in 0..14usize {
+                let t1 = Address::repeat_byte(0x20 + i as u8);
+                let t2 = Address::repeat_byte(0x40 + i as u8);
+                for (step, (tin, tout, suf)) in [
+                    (weth, t1, "a"),
+                    (t1, t2, "b"),
+                    (t2, weth, "c"),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let pk = format!("pool_div_{i:02}_{suf}");
+                    recs.push(EdgeTopologyRecord {
+                        edge_id: format!("e_div_{i}_{suf}"),
+                        instance_key: pk.clone(),
+                        token_in: tin,
+                        token_out: tout,
+                        conversion: true,
+                        leaves_standing_position: false,
+                        resources: vec![pk.clone()],
+                        conflict_resources: vec![pk],
+                        depth_score: depth_for(i * 3 + step + 40),
+                    });
+                }
+            }
+            recs
+        };
+
+        let mut cycles = Vec::new();
+        let mut quotes = HashMap::new();
+        let mut slot = 0u32;
+        // 14 crowded 3-hop cycles sharing `(pool_hub, pool_mid)` (spread 80..67 bps)
+        for i in 0..14usize {
+            let num = 10_080u32 - i as u32;
+            cycles.push(UnifiedEnumCycle {
+                edge_slots: vec![slot, slot + 1, slot + 2],
+                edge_ids: vec!["e_hub_u".into(), "e_u_mid".into(), format!("e_leaf_{i}")],
+                hops: 3,
+                spread_num: BigUint::from(num),
+                spread_den: BigUint::from(10_000u32),
+                spread_bps: (num - 10_000) as f64,
+            });
+            slot += 3;
+        }
+        // 12 higher-spread 2-hop cycles on `pool_hub` (spread 50..39 bps)
+        for i in 0..12usize {
+            let num = 10_050u32 - i as u32;
+            cycles.push(UnifiedEnumCycle {
+                edge_slots: vec![slot, slot + 1],
+                edge_ids: vec!["e_hub_u".into(), format!("e_pub2_{i}")],
+                hops: 2,
+                spread_num: BigUint::from(num),
+                spread_den: BigUint::from(10_000u32),
+                spread_bps: (num - 10_000) as f64,
+            });
+            slot += 2;
+        }
+        // 2-hop #13: target unwind `pool_hub + pool_tri2` (spread 30 bps)
+        let tri2_edges = vec!["e_hub_u".to_string(), "e_tri2".to_string()];
+        cycles.push(UnifiedEnumCycle {
+            edge_slots: vec![slot, slot + 1],
+            edge_ids: tri2_edges.clone(),
+            hops: 2,
+            spread_num: BigUint::from(10_030u32),
+            spread_den: BigUint::from(10_000u32),
+            spread_bps: 30.0,
+        });
+        slot += 2;
+        // 14 diverse 3-hop cycles (spread 25..12 bps)
+        for i in 0..14usize {
+            let num = 10_025u32 - i as u32;
+            cycles.push(UnifiedEnumCycle {
+                edge_slots: vec![slot, slot + 1, slot + 2],
+                edge_ids: vec![
+                    format!("e_div_{i}_a"),
+                    format!("e_div_{i}_b"),
+                    format!("e_div_{i}_c"),
+                ],
+                hops: 3,
+                spread_num: BigUint::from(num),
+                spread_den: BigUint::from(10_000u32),
+                spread_bps: (num - 10_000) as f64,
+            });
+            slot += 3;
+        }
+        quotes.insert(
+            "e_hub_u".into(),
+            (U256::from(1_000u64), U256::from(1_000u64)),
+        );
+
+        let idx_clean = EdgeTopologyIndex::from_records(build_records(false));
+        let idx_extreme = EdgeTopologyIndex::from_records(build_records(true));
+        let empty_marks = BTreeMap::new();
+        let mut huge_marks = BTreeMap::new();
+        huge_marks.insert(weth, TokenMarkRate::one());
+        huge_marks.insert(
+            tok_u,
+            TokenMarkRate::from_u128(1_000_000_000, 1).expect("rate"),
+        );
+
+        let res_clean = UnifiedSeatSelector::select(&UnifiedSeatSelectionRequest {
+            cycles: &cycles,
+            index: &idx_clean,
+            active_quotes: &quotes,
+            base_quotes: &HashMap::new(),
+            token_marks: &empty_marks,
+            extra_marks: &empty_marks,
+            weth_address: weth,
+            disabled_edge_ids: &BTreeSet::new(),
+            rejected_pool_instance_keys: &HashSet::new(),
+            touched_instance_keys: &HashSet::new(),
+            incumbent_route_edge_ids: None,
+            max_cycles: DEFAULT_UNIFIED_MAX_SEATS,
+            distinct_scan_cap: DEFAULT_UNIFIED_SCAN_CAP,
+            multi_cycle_packing_enabled: true,
+            requested_fine_top_k: None,
+            use_two_sided_capacity: false,
+        });
+        let res_perturbed = UnifiedSeatSelector::select(&UnifiedSeatSelectionRequest {
+            cycles: &cycles,
+            index: &idx_extreme,
+            active_quotes: &quotes,
+            base_quotes: &HashMap::new(),
+            token_marks: &huge_marks,
+            extra_marks: &huge_marks,
+            weth_address: weth,
+            disabled_edge_ids: &BTreeSet::new(),
+            rejected_pool_instance_keys: &HashSet::new(),
+            touched_instance_keys: &HashSet::new(),
+            incumbent_route_edge_ids: None,
+            max_cycles: DEFAULT_UNIFIED_MAX_SEATS,
+            distinct_scan_cap: DEFAULT_UNIFIED_SCAN_CAP,
+            multi_cycle_packing_enabled: true,
+            requested_fine_top_k: None,
+            use_two_sided_capacity: true,
+        });
+
+        assert_eq!(res_clean.finalized.selected_seats.len(), 28);
+        assert!(
+            res_clean.contains_selected_route(&tri2_edges),
+            "UnifiedSeatSelector::select MUST admit `pool_hub|pool_tri2` after capping crowded 3-hop `(pool_hub, pool_mid)` at 2"
+        );
+        let crowded_selected = res_clean
+            .finalized
+            .selected_seats
+            .iter()
+            .filter(|s| s.edge_ids.iter().any(|e| e == "e_u_mid"))
+            .count();
+        assert_eq!(crowded_selected, MAX_3HOP_SEATS_PER_POOL_PAIR);
+
+        // D1-F invariance: extreme depth_score + marks + use_two_sided_capacity=true -> 100% identical!
+        assert_eq!(res_clean.ranked_candidates, res_perturbed.ranked_candidates);
+        assert_eq!(res_clean.finalized, res_perturbed.finalized);
+        assert_eq!(res_clean.recorded_facts, res_perturbed.recorded_facts);
     }
 }
