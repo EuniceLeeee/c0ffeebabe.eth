@@ -2444,6 +2444,37 @@ pub struct MdbxEngineOptions {
 // Core BlockEnv, TxEnv, Overlay, and Execution Helpers
 // ---------------------------------------------------------------------------
 
+/// Resolves a realistic non-zero post-Merge `PREVRANDAO` value (`C14.4`, `R3-P0-1`).
+///
+/// - If the caller supplied a non-zero `Some(p)` (`p != B256::ZERO`), preserves `p` verbatim
+///   for real mainnet `mixHash` parity and explicit test hooks.
+/// - Otherwise (`None` or `Some(B256::ZERO)`), computes a deterministic non-zero mainnet-like
+///   `B256` via `keccak256(b"mev-prevrandao-v1" || block_number_be || timestamp_be)` so
+///   `PREVRANDAO == 0` anti-simulation traps (such as `26738706` `0x4b8838b7` `PC 42..63`)
+///   revert identically to mainnet instead of executing dummy simulation-only paths.
+#[inline]
+pub fn resolve_non_zero_prevrandao(
+    prevrandao: Option<B256>,
+    block_number: u64,
+    timestamp: u64,
+) -> B256 {
+    if let Some(p) = prevrandao {
+        if p != B256::ZERO {
+            return p;
+        }
+    }
+    let mut preimage = [0u8; 17 + 8 + 8];
+    preimage[..17].copy_from_slice(b"mev-prevrandao-v1");
+    preimage[17..25].copy_from_slice(&block_number.to_be_bytes());
+    preimage[25..33].copy_from_slice(&timestamp.to_be_bytes());
+    let derived = revm::primitives::keccak256(preimage);
+    if derived == B256::ZERO {
+        B256::with_last_byte(1)
+    } else {
+        derived
+    }
+}
+
 pub fn build_block_env(env: &TargetBlockEnvInput) -> Result<(BlockEnv, MainnetProfile)> {
     let profile = mainnet_profile(env.timestamp)?;
     let mut block = BlockEnv::default();
@@ -2452,10 +2483,12 @@ pub fn build_block_env(env: &TargetBlockEnvInput) -> Result<(BlockEnv, MainnetPr
     block.gas_limit = env.gas_limit;
     block.basefee = env.base_fee_per_gas;
     block.beneficiary = parse_address(&env.fee_recipient)?;
-    block.prevrandao = match &env.prevrandao {
-        Some(raw) => Some(parse_b256(raw)?),
-        None => Some(B256::ZERO),
-    };
+    let parsed_prevrandao = env.prevrandao.as_deref().map(parse_b256).transpose()?;
+    block.prevrandao = Some(resolve_non_zero_prevrandao(
+        parsed_prevrandao,
+        env.number,
+        env.timestamp,
+    ));
     let blob_gasprice = match &env.blob_base_fee {
         Some(raw) => parse_u128_qty(raw)?,
         None => pinned_blob_price(env.excess_blob_gas, profile.blob_fraction)?,
@@ -2478,7 +2511,11 @@ fn build_block_env_wire(
     block.gas_limit = env.gas_limit;
     block.basefee = env.base_fee_per_gas;
     block.beneficiary = env.fee_recipient;
-    block.prevrandao = Some(env.prevrandao.unwrap_or(B256::ZERO));
+    block.prevrandao = Some(resolve_non_zero_prevrandao(
+        env.prevrandao,
+        env.number,
+        env.timestamp,
+    ));
     let blob_gasprice = match blob_base_fee {
         Some(v) => v,
         None => pinned_blob_price(env.excess_blob_gas, profile.blob_fraction)?,
@@ -2492,7 +2529,12 @@ fn build_block_env_wire(
 
 fn json_target_env_to_wire(env: &TargetBlockEnvInput) -> Result<(WireTargetEnv, Option<u128>)> {
     let fee_recipient = parse_address(&env.fee_recipient)?;
-    let prevrandao = env.prevrandao.as_deref().map(parse_b256).transpose()?;
+    let parsed_prevrandao = env.prevrandao.as_deref().map(parse_b256).transpose()?;
+    let prevrandao = Some(resolve_non_zero_prevrandao(
+        parsed_prevrandao,
+        env.number,
+        env.timestamp,
+    ));
     let blob_base_fee = env.blob_base_fee.as_deref().map(parse_u128_qty).transpose()?;
     Ok((
         WireTargetEnv {
@@ -28603,5 +28645,468 @@ mod tests {
         assert!(resp_skip.results[2].wire.witnessed_slots.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn c14_4_revm_block_env_prevrandao_never_zero_blocks_anti_sim_trap_26738706() {
+        let parent_number = 26_738_705u64;
+        let target_number = 26_738_706u64;
+        let target_timestamp = 1_798_700_000u64;
+        let parent_hash = B256::repeat_byte(0x70);
+        let fee_recipient = Address::repeat_byte(0xfe);
+        let sender = Address::repeat_byte(0x11);
+        let trap_addr = Address::repeat_byte(0x4b);
+        let prevrandao_reader = Address::repeat_byte(0x44);
+
+        let real_26738706_mix_hash = B256::from_str(
+            "0x9b1ca2a26af2b4217ad767c38d8eea63989620f2feb711d29e6ec6b299980c38",
+        )
+        .unwrap();
+
+        // 1. Verify `resolve_non_zero_prevrandao` exact determinism, non-zero guarantee, and
+        //    verbatim preservation of explicit non-zero caller values.
+        let mut expected_preimage = Vec::with_capacity(17 + 8 + 8);
+        expected_preimage.extend_from_slice(b"mev-prevrandao-v1");
+        expected_preimage.extend_from_slice(&target_number.to_be_bytes());
+        expected_preimage.extend_from_slice(&target_timestamp.to_be_bytes());
+        let expected_derived = keccak256(&expected_preimage);
+        assert_ne!(expected_derived, B256::ZERO);
+
+        assert_eq!(
+            resolve_non_zero_prevrandao(None, target_number, target_timestamp),
+            expected_derived
+        );
+        assert_eq!(
+            resolve_non_zero_prevrandao(Some(B256::ZERO), target_number, target_timestamp),
+            expected_derived
+        );
+        assert_eq!(
+            resolve_non_zero_prevrandao(
+                Some(real_26738706_mix_hash),
+                target_number,
+                target_timestamp,
+            ),
+            real_26738706_mix_hash
+        );
+        assert_ne!(
+            resolve_non_zero_prevrandao(None, target_number + 1, target_timestamp),
+            expected_derived
+        );
+        assert_ne!(
+            resolve_non_zero_prevrandao(None, target_number, target_timestamp + 12),
+            expected_derived
+        );
+
+        // 2. Verify `build_block_env`, `build_block_env_wire`, and `json_target_env_to_wire`
+        //    NEVER leave `prevrandao` as `None` or `Some(B256::ZERO)`.
+        for (label, json_prev, wire_prev, expected) in [
+            ("none", None, None, expected_derived),
+            (
+                "explicit_zero",
+                Some(format!("{:#x}", B256::ZERO)),
+                Some(B256::ZERO),
+                expected_derived,
+            ),
+            (
+                "explicit_mainnet_mix_hash",
+                Some(format!("{real_26738706_mix_hash:#x}")),
+                Some(real_26738706_mix_hash),
+                real_26738706_mix_hash,
+            ),
+        ] {
+            let json_env = TargetBlockEnvInput {
+                number: target_number,
+                timestamp: target_timestamp,
+                gas_limit: 30_000_000,
+                base_fee_per_gas: 100_000_000,
+                fee_recipient: format!("{fee_recipient:#x}"),
+                prevrandao: json_prev,
+                excess_blob_gas: 0,
+                blob_base_fee: None,
+            };
+            let wire_env = WireTargetEnv {
+                number: target_number,
+                timestamp: target_timestamp,
+                gas_limit: 30_000_000,
+                base_fee_per_gas: 100_000_000,
+                fee_recipient,
+                prevrandao: wire_prev,
+                excess_blob_gas: 0,
+            };
+            let (blk_json, _) = build_block_env(&json_env).unwrap();
+            let (blk_wire, _) = build_block_env_wire(&wire_env, None).unwrap();
+            let (converted_wire, _) = json_target_env_to_wire(&json_env).unwrap();
+
+            assert_eq!(blk_json.prevrandao, Some(expected), "{label}: build_block_env");
+            assert_eq!(blk_wire.prevrandao, Some(expected), "{label}: build_block_env_wire");
+            assert_eq!(converted_wire.prevrandao, Some(expected), "{label}: json_target_env_to_wire");
+            assert_ne!(blk_json.prevrandao, Some(B256::ZERO));
+            assert_ne!(blk_wire.prevrandao, Some(B256::ZERO));
+        }
+
+        // Exact `26738706` `0x4b8838b7` anti-simulation opcode trap:
+        //   00: PREVRANDAO (44)
+        //   01: PUSH0      (5f)
+        //   02: SUB        (03) -> 0 iff PREVRANDAO == 0
+        //   03: PUSH1 0x0b (60 0b)
+        //   05: JUMPI      (57) -> jumps to 0x0b REVERT when PREVRANDAO != 0
+        //   06: PUSH1 0x78 (60 78)
+        //   08: PUSH0      (5f)
+        //   09: SSTORE     (55) -> dummy SSTORE(0, 0x78) when PREVRANDAO == 0!
+        //   0a: STOP       (00)
+        //   0b: JUMPDEST   (5b)
+        //   0c: PUSH0      (5f)
+        //   0d: PUSH0      (5f)
+        //   0e: REVERT     (fd)
+        let trap_code = hex::decode("445f03600b5760785f55005b5f5ffd").unwrap();
+        let trap_bc = Bytecode::new_raw_checked(Bytes::from(trap_code)).unwrap();
+        let trap_ch = trap_bc.hash_slow();
+
+        // Companion PREVRANDAO-returning contract: PREVRANDAO; PUSH0; MSTORE; PUSH1 0x20; PUSH0; RETURN
+        let reader_code = vec![0x44, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3];
+        let reader_bc = Bytecode::new_raw_checked(Bytes::from(reader_code)).unwrap();
+        let reader_ch = reader_bc.hash_slow();
+
+        let db = Arc::new(StateDb::new_memory_only(StateDbConfig::default()));
+        db.seed_verified_block_state(
+            parent_number,
+            parent_hash,
+            vec![
+                (
+                    sender,
+                    Some(AccountInfo {
+                        balance: U256::from(10_000_000_000_000_000_000u128),
+                        nonce: 1,
+                        code_hash: KECCAK_EMPTY,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+                (
+                    trap_addr,
+                    Some(AccountInfo {
+                        balance: U256::ZERO,
+                        nonce: 1,
+                        code_hash: trap_ch,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+                (
+                    prevrandao_reader,
+                    Some(AccountInfo {
+                        balance: U256::ZERO,
+                        nonce: 1,
+                        code_hash: reader_ch,
+                        code: None,
+                        account_id: None,
+                    }),
+                ),
+            ],
+            Vec::new(),
+            vec![(trap_ch, trap_bc), (reader_ch, reader_bc)],
+            &[(parent_number, parent_hash)],
+        );
+
+        // 3. Negative control: prove that manually forcing `prevrandao = Some(B256::ZERO)` WOULD
+        //    succeed and write dummy `SSTORE(0, 0x78)` (confirming the trap is real, not vacuous).
+        {
+            let mode = db.verify_tip_for_parent(parent_hash).unwrap();
+            let l0 = L0Overlay::new();
+            let view = db.view_with_verified_mode_and_tx(parent_hash, mode, &l0, None);
+            let mut cache_db = CacheDB::new(view);
+            let profile = mainnet_profile(target_timestamp).unwrap();
+            let mut zero_block = BlockEnv::default();
+            zero_block.number = U256::from(target_number);
+            zero_block.timestamp = U256::from(target_timestamp);
+            zero_block.gas_limit = 30_000_000;
+            zero_block.basefee = 100_000_000;
+            zero_block.beneficiary = fee_recipient;
+            zero_block.prevrandao = Some(B256::ZERO);
+            let tx = TxEnv::builder()
+                .tx_type(Some(0))
+                .caller(sender)
+                .to(trap_addr)
+                .gas_limit(1_500_000)
+                .gas_price(100_000_000)
+                .value(U256::ZERO)
+                .data(Bytes::new())
+                .chain_id(Some(1))
+                .build_fill();
+            let ctx = Context::mainnet()
+                .modify_cfg_chained(|cfg| {
+                    cfg.chain_id = 1;
+                    cfg.set_spec_and_mainnet_gas_params(profile.spec);
+                    cfg.disable_eip3607 = true;
+                    cfg.disable_nonce_check = true;
+                    cfg.disable_balance_check = true;
+                    cfg.disable_base_fee = true;
+                    cfg.tx_chain_id_check = false;
+                })
+                .with_block(zero_block)
+                .with_db(&mut cache_db);
+            let mut evm = ctx.build_mainnet();
+            let zero_res = evm.transact(tx).unwrap();
+            assert!(
+                matches!(zero_res.result, ExecutionResult::Success { .. }),
+                "control with prevrandao==0 must succeed and trigger the dummy SSTORE trap"
+            );
+            let dummy_val = zero_res
+                .state
+                .get(&trap_addr)
+                .and_then(|acc| acc.storage.get(&U256::ZERO))
+                .map(|slot| slot.present_value);
+            assert_eq!(dummy_val, Some(U256::from(0x78u64)));
+        }
+
+        let core = RevmCoreInner::new(db, 2).unwrap();
+
+        // 4. Execute through ALL `RevmCoreInner` paths with `prevrandao: None`,
+        //    `prevrandao: Some(B256::ZERO)`, and explicit `real_26738706_mix_hash`:
+        //    the `0x4b8838b7` trap MUST revert cleanly with ZERO `SSTORE(0, 0x78)` writes!
+        for (label, json_prev, wire_prev, expected_prev) in [
+            ("none", None, None, expected_derived),
+            (
+                "explicit_zero",
+                Some(format!("{:#x}", B256::ZERO)),
+                Some(B256::ZERO),
+                expected_derived,
+            ),
+            (
+                "mainnet_26738706_mix_hash",
+                Some(format!("{real_26738706_mix_hash:#x}")),
+                Some(real_26738706_mix_hash),
+                real_26738706_mix_hash,
+            ),
+        ] {
+            let wire_env = WireTargetEnv {
+                number: target_number,
+                timestamp: target_timestamp,
+                gas_limit: 30_000_000,
+                base_fee_per_gas: 100_000_000,
+                fee_recipient,
+                prevrandao: wire_prev,
+                excess_blob_gas: 0,
+            };
+
+            // 4a. `simulate_victim_tx_inproc` (`revm_core.rs:14067` path)
+            let vic_out = core
+                .simulate_victim_tx_inproc(&WireVictimTxSimReq {
+                    chain_id: 1,
+                    parent_hash,
+                    target_env: wire_env.clone(),
+                    blob_base_fee: None,
+                    raw_tx: Bytes::new(),
+                    call_input: Some(revm_types::WireVictimCallInput {
+                        from: sender,
+                        to: Some(trap_addr),
+                        data: Bytes::new(),
+                        value: U256::ZERO,
+                        gas_limit: 1_500_000,
+                        gas_price: Some(100_000_000),
+                        nonce: Some(1),
+                    }),
+                    base_overrides: Vec::new(),
+                    enforce_hot_pool_tier: None,
+                })
+                .unwrap();
+            assert!(
+                vic_out.ok && !vic_out.status && vic_out.reverted,
+                "{label}: simulate_victim_tx_inproc must REVERT on 0x4b8838b7 trap, got {vic_out:?}"
+            );
+            assert!(
+                vic_out
+                    .state_diff
+                    .accounts
+                    .get(&trap_addr)
+                    .map(|acc| acc.slots.is_empty())
+                    .unwrap_or(true),
+                "{label}: reverted trap must NOT write dummy SSTORE(0, 0x78) in victim state_diff"
+            );
+            assert!(vic_out.logs.is_empty());
+
+            // 4b. `simulate_victim_r1` (JSON `build_block_env` path)
+            let r1_resp = core
+                .simulate_victim_r1(&R1SimulateRequest {
+                    chain_id: 1,
+                    parent_hash: format!("{parent_hash:#x}"),
+                    target_env: TargetBlockEnvInput {
+                        number: target_number,
+                        timestamp: target_timestamp,
+                        gas_limit: 30_000_000,
+                        base_fee_per_gas: 100_000_000,
+                        fee_recipient: format!("{fee_recipient:#x}"),
+                        prevrandao: json_prev,
+                        excess_blob_gas: 0,
+                        blob_base_fee: None,
+                    },
+                    validation: false,
+                    required_code_bundle_ids: Vec::new(),
+                    state_overrides: Vec::new(),
+                    calls: vec![SimCallInput {
+                        from: format!("{sender:#x}"),
+                        to: Some(format!("{trap_addr:#x}")),
+                        data: "0x".to_string(),
+                        value: None,
+                        gas: None,
+                        gas_limit: Some(1_500_000),
+                        gas_price: Some("0x5f5e100".to_string()),
+                        max_fee_per_gas: None,
+                        max_priority_fee_per_gas: None,
+                        max_fee_per_blob_gas: None,
+                        nonce: None,
+                        tx_type: None,
+                        access_list: Vec::new(),
+                        blob_versioned_hashes: Vec::new(),
+                        authorization_list: Vec::new(),
+                    }],
+                    fetch_sender_nonce_for: None,
+                    emit_state_diff: true,
+                })
+                .unwrap();
+            assert!(r1_resp.ok && r1_resp.calls.len() == 1);
+            assert_eq!(
+                r1_resp.calls[0].status, "0x0",
+                "{label}: simulate_victim_r1 must REVERT on 0x4b8838b7 trap"
+            );
+            assert_eq!(r1_resp.calls[0].error.as_deref(), Some("revert"));
+            assert!(
+                r1_resp
+                    .state_diff
+                    .iter()
+                    .find(|d| d.address.eq_ignore_ascii_case(&format!("{trap_addr:#x}")))
+                    .map(|d| d.state_diff.is_empty())
+                    .unwrap_or(true),
+                "{label}: simulate_victim_r1 must NOT emit dummy SSTORE(0, 0x78)"
+            );
+
+            // 4c. `run_dirty_edges_inproc` (dirty/single-leg path, witnessed & bulk)
+            for skip_witness in [false, true] {
+                let dirty_resp = core
+                    .run_dirty_edges_inproc(
+                        &WireMdbxDirtyEdgeReq {
+                            chain_id: 1,
+                            parent_hash,
+                            target_env: wire_env.clone(),
+                            blob_base_fee: None,
+                            required_code_bundle_ids: Vec::new(),
+                            shared_state_overrides: Vec::new(),
+                            default_recorder_code_bundle_id: None,
+                            harness_addresses: Vec::new(),
+                            edges: vec![
+                                WireMdbxDirtyEdgeInput {
+                                    id: Some("trap".to_string()),
+                                    from: sender,
+                                    to: trap_addr,
+                                    data: Bytes::new(),
+                                    value: U256::ZERO,
+                                    gas_limit: 1_500_000,
+                                    gas_price: Some(100_000_000),
+                                    recorder: None,
+                                    recorder_code_bundle_id: None,
+                                    extra_overrides: Vec::new(),
+                                },
+                                WireMdbxDirtyEdgeInput {
+                                    id: Some("prevrandao-reader".to_string()),
+                                    from: sender,
+                                    to: prevrandao_reader,
+                                    data: Bytes::new(),
+                                    value: U256::ZERO,
+                                    gas_limit: 1_500_000,
+                                    gas_price: Some(100_000_000),
+                                    recorder: None,
+                                    recorder_code_bundle_id: None,
+                                    extra_overrides: Vec::new(),
+                                },
+                            ],
+                            max_threads: Some(1),
+                            deadline_ms_from_now: Some(5_000),
+                            skip_witness,
+                            touched_accounts_aware: true,
+                        },
+                        true,
+                    )
+                    .unwrap();
+                assert!(dirty_resp.ok && dirty_resp.results.len() == 2);
+                assert!(
+                    dirty_resp.results[0].wire.ok && !dirty_resp.results[0].wire.status_ok,
+                    "{label} (skip_witness={skip_witness}): dirty edge trap must REVERT"
+                );
+                assert!(
+                    dirty_resp.results[1].wire.ok && dirty_resp.results[1].wire.status_ok,
+                    "{label} (skip_witness={skip_witness}): prevrandao reader must succeed"
+                );
+                assert_eq!(
+                    dirty_resp.results[1].wire.return_data.as_ref(),
+                    expected_prev.as_slice(),
+                    "{label} (skip_witness={skip_witness}): dirty edge PREVRANDAO value mismatch"
+                );
+            }
+
+            // 4d. `execute_r2_probes_core` (R2 probe path)
+            let r2_resp = core
+                .execute_r2_probes_core(&WireMdbxR2Req {
+                    chain_id: 1,
+                    parent_hash,
+                    target_env: wire_env.clone(),
+                    blob_base_fee: None,
+                    required_code_bundle_ids: Vec::new(),
+                    shared_state_overrides: Vec::new(),
+                    envelopes: vec![WireMdbxR2EnvelopeInput {
+                        id: Some("r2-trap-and-reader".to_string()),
+                        state_overrides: Vec::new(),
+                        calls: vec![
+                            WireMdbxR2CallInput {
+                                from: sender,
+                                to: trap_addr,
+                                data: Bytes::new(),
+                                value: U256::ZERO,
+                                gas_limit: 1_500_000,
+                                gas_price: Some(100_000_000),
+                            },
+                            WireMdbxR2CallInput {
+                                from: sender,
+                                to: prevrandao_reader,
+                                data: Bytes::new(),
+                                value: U256::ZERO,
+                                gas_limit: 1_500_000,
+                                gas_price: Some(100_000_000),
+                            },
+                        ],
+                    }],
+                    max_threads: Some(1),
+                    deadline_ms_from_now: Some(5_000),
+                })
+                .unwrap();
+            assert!(r2_resp.ok && r2_resp.outcomes.len() == 1);
+            assert!(r2_resp.outcomes[0].ok && r2_resp.outcomes[0].calls.len() == 2);
+            assert!(
+                !r2_resp.outcomes[0].calls[0].status_ok,
+                "{label}: R2 probe must REVERT on 0x4b8838b7 trap"
+            );
+            assert!(r2_resp.outcomes[0].calls[1].status_ok);
+            assert_eq!(
+                r2_resp.outcomes[0].calls[1].return_data.as_ref(),
+                expected_prev.as_slice()
+            );
+
+            // 4e. `open_r3a_frame_session` (R3a sizing + final-tx verification session path)
+            let session = core
+                .open_r3a_frame_session(
+                    1,
+                    parent_hash,
+                    &wire_env,
+                    None,
+                    &[],
+                    &[],
+                    Some(sender),
+                )
+                .unwrap();
+            assert_eq!(
+                session.block_env.prevrandao,
+                Some(expected_prev),
+                "{label}: R3aFrameSession block_env.prevrandao must be non-zero"
+            );
+        }
     }
 }
