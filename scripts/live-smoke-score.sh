@@ -181,17 +181,117 @@ def classify_builder_receipt(accepted, http_status, error_raw) -> str:
     return "rejected"
 
 
+def detect_shadow_maker_slot(obj: dict) -> str:
+    ms = obj.get("makerSlot")
+    if ms is not None:
+        s = str(ms).strip().lower()
+        if s in ("1", "slot1") or "slot1" in s:
+            return "slot1"
+        if s in ("0", "slot0"):
+            return "slot0"
+    bm = str(obj.get("bundleMode") or "").lower()
+    ru = str(obj.get("replacementUuid") or "").lower()
+    if "slot1" in bm or ":slot1:" in ru:
+        return "slot1"
+    return "slot0"
+
+
+def compute_checkpoints_jsonl_summary(run_dir: str) -> dict:
+    """Summarizes `<run_dir>/checkpoints.jsonl` (`cp-audit-v1`) when present."""
+    cp_path = os.path.join(run_dir, "checkpoints.jsonl")
+    if not os.path.isfile(cp_path):
+        return {
+            "checkpointsJsonlPresent": False,
+            "checkpointsTotal": 0,
+            "checkpointsSchemaVersions": {},
+            "checkpointsByKind": {},
+            "checkpointsBySource": {},
+            "checkpointsByMakerSlot": {},
+            "checkpointsInvalidLines": 0,
+        }
+
+    total = 0
+    invalid = 0
+    schema_versions = Counter()
+    by_kind = Counter()
+    by_source = Counter()
+    by_slot = Counter()
+    kind_map = {
+        "CP-1": "CP-1",
+        "CP1": "CP-1",
+        "CP1INGRESS": "CP-1",
+        "CP-2": "CP-2",
+        "CP2": "CP-2",
+        "CP2QUOTES": "CP-2",
+        "CP-3": "CP-3",
+        "CP3": "CP-3",
+        "CP3ENUMSEATS": "CP-3",
+        "CP-4": "CP-4",
+        "CP4": "CP-4",
+        "CP4SETTLEBID": "CP-4",
+        "CP-5": "CP-5",
+        "CP5": "CP-5",
+        "CP5SUBMITRECEIPT": "CP-5",
+    }
+
+    with open(cp_path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                invalid += 1
+                continue
+            if not isinstance(obj, dict):
+                invalid += 1
+                continue
+            sv = obj.get("schema_version") or obj.get("schemaVersion")
+            if sv:
+                schema_versions[str(sv)] += 1
+            raw_k = obj.get("checkpoint") or obj.get("checkpoint_kind") or obj.get("checkpointKind")
+            k_norm = kind_map.get(str(raw_k or "").strip().upper().replace("_", "-"))
+            if not k_norm:
+                invalid += 1
+                continue
+            total += 1
+            by_kind[k_norm] += 1
+            src = str(obj.get("source") or obj.get("stream_name") or obj.get("streamName") or "unknown").strip().lower()
+            by_source[src] += 1
+            ms = obj.get("maker_slot") or obj.get("makerSlot")
+            if ms:
+                by_slot[str(ms)] += 1
+
+    return {
+        "checkpointsJsonlPresent": True,
+        "checkpointsTotal": total,
+        "checkpointsSchemaVersions": dict(sorted(schema_versions.items())),
+        "checkpointsByKind": {k: by_kind[k] for k in ("CP-1", "CP-2", "CP-3", "CP-4", "CP-5") if by_kind[k] > 0},
+        "checkpointsBySource": dict(sorted(by_source.items())),
+        "checkpointsByMakerSlot": dict(sorted(by_slot.items())),
+        "checkpointsInvalidLines": invalid,
+    }
+
+
 def compute_packing_0x16_summary(
     run_dir: str,
     live_profitable_frames: list,
     live_packing_by_key: dict,
     live_log_packing_instrumented_frames: int,
-) -> dict:
-    """Computes `[Packing0x16]` wave/cycle/net-profit breakdown and shadow gasUsed vs gasLimit."""
+    live_packing_by_slot_key: dict | None = None,
+) -> tuple[dict, dict]:
+    """Computes `[Packing0x16]` wave/cycle/net-profit breakdown, shadow gasUsed vs gasLimit, and slot0/slot1 stats."""
     shadow_path = os.path.join(run_dir, "state-stream-shadow.jsonl")
     shadow_rows = []
     gas_used_vals = []
     gas_limit_vals = []
+    shadow_streams = set()
+    frame_slots = defaultdict(set)
+    slot_counters = {
+        "slot0": {"waves": 0, "single": 0, "packed": 0, "net_wei": 0, "packed_net_wei": 0},
+        "slot1": {"waves": 0, "single": 0, "packed": 0, "net_wei": 0, "packed_net_wei": 0},
+    }
 
     if os.path.isfile(shadow_path):
         with open(shadow_path, "r", encoding="utf-8", errors="replace") as fh:
@@ -208,6 +308,9 @@ def compute_packing_0x16_summary(
                 stream_norm = (obj.get("streamName") or "unknown").strip().lower() or "unknown"
                 tb = parse_int(obj.get("targetBlock")) or 0
                 seq = parse_int(obj.get("snapshotSeq")) or 0
+                slot = detect_shadow_maker_slot(obj)
+                shadow_streams.add(stream_norm)
+                frame_slots[(stream_norm, tb, seq)].add(slot)
                 gu = parse_int(obj.get("gasUsed"))
                 gl = parse_int(obj.get("gasLimit"))
                 if gu is not None:
@@ -218,14 +321,16 @@ def compute_packing_0x16_summary(
                 pc = parse_int(obj.get("packedCycles"))
                 wk = normalize_winner_kind(obj.get("winnerKind"))
                 if pc is None and wk is None:
-                    live_pc, live_wk = live_packing_by_key.get((stream_norm, tb, seq), (None, None))
-                    pc = live_pc
-                    wk = live_wk
+                    if live_packing_by_slot_key and (stream_norm, tb, seq, slot) in live_packing_by_slot_key:
+                        pc, wk = live_packing_by_slot_key[(stream_norm, tb, seq, slot)]
+                    elif slot == "slot0":
+                        pc, wk = live_packing_by_key.get((stream_norm, tb, seq), (None, None))
                 shadow_rows.append(
                     {
                         "packedCycles": pc,
                         "winnerKind": wk,
                         "netProfitWei": net_wei,
+                        "slot": slot,
                     }
                 )
 
@@ -239,6 +344,7 @@ def compute_packing_0x16_summary(
                 "packedCycles": item.get("packedCycles"),
                 "winnerKind": item.get("winnerKind"),
                 "netProfitWei": None,
+                "slot": "slot0",
             }
             for item in live_profitable_frames
         ]
@@ -257,19 +363,30 @@ def compute_packing_0x16_summary(
     for rec in records:
         kind, cyc, wk_label = classify_packing_wave(rec["packedCycles"], rec["winnerKind"])
         net_wei = rec["netProfitWei"]
+        slot_k = rec.get("slot") if rec.get("slot") in slot_counters else "slot0"
+        if source == "shadow":
+            slot_counters[slot_k]["waves"] += 1
         if net_wei is not None:
             has_net_profit_data = True
             total_net_wei += net_wei
+            if source == "shadow":
+                slot_counters[slot_k]["net_wei"] += net_wei
         if kind == "packed_0x16":
             packed_waves += 1
+            if source == "shadow":
+                slot_counters[slot_k]["packed"] += 1
             if cyc is not None:
                 packed_cycles_hist[cyc] += 1
             if wk_label:
                 winner_kind_counts[wk_label] += 1
             if net_wei is not None:
                 packed_net_wei += net_wei
+                if source == "shadow":
+                    slot_counters[slot_k]["packed_net_wei"] += net_wei
         elif kind == "single":
             single_waves += 1
+            if source == "shadow":
+                slot_counters[slot_k]["single"] += 1
             packed_cycles_hist[1] += 1
             if wk_label:
                 winner_kind_counts[wk_label] += 1
@@ -280,8 +397,10 @@ def compute_packing_0x16_summary(
 
     instrumented_waves = single_waves + packed_waves
     available = instrumented_waves > 0 or live_log_packing_instrumented_frames > 0
+    multi_slot_frames = sum(1 for sls in frame_slots.values() if len(sls) >= 2)
+    multi_slot_waves = sum(len(sls) for sls in frame_slots.values() if len(sls) >= 2)
 
-    return {
+    packing_summary = {
         "available": available,
         "source": source,
         "totalProfitableWaves": total_waves,
@@ -307,6 +426,29 @@ def compute_packing_0x16_summary(
         "shadowGasUsed": quantiles(gas_used_vals),
         "shadowGasLimit": quantiles(gas_limit_vals),
     }
+
+    slot_meta = {
+        "shadowSource": source == "shadow",
+        "shadowTotalWaves": len(shadow_rows),
+        "shadowSlot0Waves": slot_counters["slot0"]["waves"],
+        "shadowSlot1Waves": slot_counters["slot1"]["waves"],
+        "shadowStreams": sorted(shadow_streams),
+        "multiSlotFramesCount": multi_slot_frames,
+        "multiSlotWavesCount": multi_slot_waves,
+        "slot0Packed0x16Waves": slot_counters["slot0"]["packed"] if available else None,
+        "slot0Packed0x16NetShare": (
+            pct(slot_counters["slot0"]["packed_net_wei"], slot_counters["slot0"]["net_wei"])
+            if (available and slot_counters["slot0"]["net_wei"] > 0)
+            else None
+        ),
+        "slot1Packed0x16Waves": slot_counters["slot1"]["packed"] if available else None,
+        "slot1Packed0x16NetShare": (
+            pct(slot_counters["slot1"]["packed_net_wei"], slot_counters["slot1"]["net_wei"])
+            if (available and slot_counters["slot1"]["net_wei"] > 0)
+            else None
+        ),
+    }
+    return packing_summary, slot_meta
 
 
 def new_hop_bucket() -> dict:
@@ -588,13 +730,26 @@ def score_run_dir(run_dir: str, reth_rpc: str | None) -> dict:
     # C13-2 `0x16` packing & builder-receipt accumulators (backward-tolerant on older/dry-run logs)
     live_log_packing_instrumented_frames = 0
     live_packing_by_key = {}
+    live_packing_by_slot_key = {}
+    live_log_maker_slot1_lines = 0
+    r3a_entered_frames_count = 0
+    r3a_trials_gt0_frames_count = 0
     builder_receipts_total = 0
     builder_receipts_accepted = 0
     builder_receipts_rejected = 0
     builder_receipts_error = 0
     builder_receipts_elapsed_ms = []
     builder_receipts_by_builder = defaultdict(
-        lambda: {"total": 0, "accepted": 0, "rejected": 0, "error": 0, "elapsed_ms": []}
+        lambda: {
+            "total": 0,
+            "accepted": 0,
+            "rejected": 0,
+            "error": 0,
+            "http_4xx_5xx": 0,
+            "http_statuses": Counter(),
+            "error_reasons": Counter(),
+            "elapsed_ms": [],
+        }
     )
 
     if os.path.isfile(live_log_path):
@@ -604,17 +759,38 @@ def score_run_dir(run_dir: str, reth_rpc: str | None) -> dict:
                 if not line:
                     continue
 
+                if "[searcher/state-stream-maker-slot]" in line:
+                    live_log_maker_slot1_lines += 1
+                    kv = parse_kv(line)
+                    st_norm = (kv.get("stream") or "unknown").strip().lower() or "unknown"
+                    tb_s = parse_int(kv.get("target")) or 0
+                    seq_s = parse_int(kv.get("seq")) or 0
+                    ms_val = (kv.get("makerSlot") or "1").strip().lower()
+                    slot_lbl = "slot1" if ms_val in ("1", "slot1") else f"slot{ms_val}"
+                    pc_s = parse_int(kv.get("packedCycles"))
+                    wk_s = normalize_winner_kind(kv.get("winnerKind"))
+                    if pc_s is not None or wk_s is not None:
+                        live_packing_by_slot_key[(st_norm, tb_s, seq_s, slot_lbl)] = (pc_s, wk_s)
+                    continue
+
                 if "[searcher/builder-receipt]" in line:
                     kv = parse_kv(line)
                     builder = (kv.get("builder") or "unknown").strip() or "unknown"
                     accepted = parse_bool(kv.get("accepted"))
                     http_status = parse_int(kv.get("httpStatus"))
                     err_raw = kv.get("error")
+                    if "error=" in line:
+                        err_full = line.split("error=", 1)[1].strip()
+                    else:
+                        err_full = err_raw or ""
                     elapsed_ms = parse_ms(kv.get("elapsedMs"))
-                    bucket_kind = classify_builder_receipt(accepted, http_status, err_raw)
+                    bucket_kind = classify_builder_receipt(accepted, http_status, err_full or err_raw)
                     builder_receipts_total += 1
                     b_rec = builder_receipts_by_builder[builder]
                     b_rec["total"] += 1
+                    b_rec["http_statuses"][str(http_status) if http_status is not None else "none"] += 1
+                    if http_status is not None and http_status >= 400:
+                        b_rec["http_4xx_5xx"] += 1
                     if bucket_kind == "accepted":
                         builder_receipts_accepted += 1
                         b_rec["accepted"] += 1
@@ -624,6 +800,8 @@ def score_run_dir(run_dir: str, reth_rpc: str | None) -> dict:
                     else:
                         builder_receipts_error += 1
                         b_rec["error"] += 1
+                    if err_full and err_full.lower() not in ("none", "null", "ok", "false"):
+                        b_rec["error_reasons"][err_full[:120]] += 1
                     if elapsed_ms is not None:
                         builder_receipts_elapsed_ms.append(elapsed_ms)
                         b_rec["elapsed_ms"].append(elapsed_ms)
@@ -806,6 +984,10 @@ def score_run_dir(run_dir: str, reth_rpc: str | None) -> dict:
                 r3_tr = parse_int(kv.get("r3aTrials"))
                 if r3_tr is not None:
                     r3a_trials_vals.append(r3_tr)
+                    if r3_tr > 0:
+                        r3a_trials_gt0_frames_count += 1
+                if parse_bool(kv.get("r3aEntered")) is True:
+                    r3a_entered_frames_count += 1
                 ars = parse_int(kv.get("allRevSeats"))
                 if ars is not None:
                     all_rev_seats_sum += ars
@@ -955,12 +1137,14 @@ def score_run_dir(run_dir: str, reth_rpc: str | None) -> dict:
     r2_probe_total = r2_dirty_vals and sum(r2_dirty_vals) or 0
 
     reth_check = probe_reth_rpc(reth_rpc) if reth_rpc else None
-    packing_0x16 = compute_packing_0x16_summary(
+    packing_0x16, slot_meta = compute_packing_0x16_summary(
         run_dir,
         live_profitable_frames,
         live_packing_by_key,
         live_log_packing_instrumented_frames,
+        live_packing_by_slot_key=live_packing_by_slot_key,
     )
+    checkpoints_summary = compute_checkpoints_jsonl_summary(run_dir)
     builder_receipts = {
         "available": builder_receipts_total > 0,
         "totalReceipts": builder_receipts_total,
@@ -979,6 +1163,154 @@ def score_run_dir(run_dir: str, reth_rpc: str | None) -> dict:
                 "elapsedMs": quantiles(b_rec["elapsed_ms"]),
             }
             for b_name, b_rec in sorted(builder_receipts_by_builder.items())
+        },
+    }
+
+    # --- Hardened Audit Warnings & CheckpointAudit Summary (Non-Breaking, R1-R3 Discrepancy Closure) ---
+    audit_warnings = []
+
+    # 1. D14 Slot0 vs Slot1 & causal-telemetry-summary.json parity check
+    causal_p4d = (
+        causal_summary.get("profitabilityFourDim")
+        if isinstance(causal_summary, dict) and isinstance(causal_summary.get("profitabilityFourDim"), dict)
+        else None
+    )
+    causal_total_waves = parse_int(causal_p4d.get("profitableWaves")) if causal_p4d else None
+    causal_state_stream_waves = None
+    if causal_p4d and slot_meta["shadowStreams"]:
+        c_by_st = causal_p4d.get("byStream") or {}
+        c_by_st_lower = {str(k).strip().lower(): v for k, v in c_by_st.items() if isinstance(v, dict)}
+        matched_sum = 0
+        matched_any = False
+        for s_name in slot_meta["shadowStreams"]:
+            if s_name in c_by_st_lower:
+                matched_sum += parse_int(c_by_st_lower[s_name].get("profitableWaves")) or 0
+                matched_any = True
+        if matched_any:
+            causal_state_stream_waves = matched_sum
+    elif causal_p4d and slot_meta["shadowTotalWaves"] > 0:
+        causal_state_stream_waves = causal_total_waves
+
+    d14_divergence_waves = (
+        slot_meta["shadowTotalWaves"] - causal_state_stream_waves
+        if (causal_state_stream_waves is not None and slot_meta["shadowSource"])
+        else None
+    )
+    d14_parity_ok = (d14_divergence_waves is None) or (d14_divergence_waves <= 0)
+    if d14_divergence_waves is not None and d14_divergence_waves > 0:
+        audit_warnings.append(
+            f"D14_PARITY_DIVERGENCE: shadow.jsonl has {slot_meta['shadowTotalWaves']} waves "
+            f"(slot0={slot_meta['shadowSlot0Waves']}, slot1={slot_meta['shadowSlot1Waves']}) "
+            f"vs causal-telemetry-summary.json state-stream={causal_state_stream_waves} "
+            f"(dropped={d14_divergence_waves} waves)"
+        )
+    if live_log_maker_slot1_lines > 0 and slot_meta["shadowSource"] and slot_meta["shadowSlot1Waves"] == 0:
+        audit_warnings.append(
+            f"D14_SLOT1_MISSING_IN_SHADOW: live.log emitted {live_log_maker_slot1_lines} "
+            "makerSlot=1 lines but state-stream-shadow.jsonl recorded 0 slot1 waves"
+        )
+
+    # 2. Packed 0x16 collapse check (>= 10 multi-slot waves or >= 10 instrumented waves with 0 packed_0x16)
+    pk_waves = packing_0x16.get("packed0x16Waves")
+    pk_net_share = packing_0x16.get("packedNetProfitSharePct")
+    pk_total_waves = packing_0x16.get("totalProfitableWaves") or 0
+    pk_collapse_detected = (
+        bool(packing_0x16.get("available"))
+        and pk_waves == 0
+        and (slot_meta["multiSlotWavesCount"] >= 10 or (slot_meta["shadowSlot1Waves"] > 0 and pk_total_waves >= 10) or pk_total_waves >= 10)
+    )
+    if pk_collapse_detected:
+        audit_warnings.append(
+            f"PACKED_0X16_COLLAPSE: packed0x16Waves=0 across {pk_total_waves} waves "
+            f"(slot0={slot_meta['shadowSlot0Waves']}, slot1={slot_meta['shadowSlot1Waves']}, "
+            f"multiSlotWaves={slot_meta['multiSlotWavesCount']}, packed0x16NetShare={pk_net_share})"
+        )
+
+    # 3. High probe3AllRevSeatsSum check (> 1000 or > 2.0/r3a-frame)
+    r3a_frames_denom = r3a_entered_frames_count if r3a_entered_frames_count > 0 else r3a_trials_gt0_frames_count
+    probe3_per_r3a_frame = (
+        round(float(probe3_all_rev_seats_sum) / float(r3a_frames_denom), 3)
+        if r3a_frames_denom > 0
+        else None
+    )
+    high_probe3_spike = (probe3_all_rev_seats_sum > 1000) or (
+        probe3_per_r3a_frame is not None and probe3_per_r3a_frame > 2.0
+    )
+    if high_probe3_spike:
+        audit_warnings.append(
+            f"HIGH_PROBE3_ALL_REV_SEATS: probe3AllRevSeatsSum={probe3_all_rev_seats_sum} "
+            f"({probe3_per_r3a_frame}/r3a-frame across {r3a_frames_denom} r3a frames; "
+            "exceeds >1000 or >2.0/r3a-frame stale-L0 revert threshold)"
+        )
+
+    # 4. Builder HTTP receipt error & zero-accept visibility (e.g. mev-blocker http_error:400, rsync transport errors)
+    http_4xx_5xx_total = 0
+    zero_accept_builders = []
+    builder_errors_detail = {}
+    for b_name, b_rec in sorted(builder_receipts_by_builder.items()):
+        http_4xx_5xx_total += b_rec["http_4xx_5xx"]
+        if b_rec["total"] > 0 and b_rec["accepted"] == 0:
+            zero_accept_builders.append(b_name)
+        if b_rec["error"] > 0 or b_rec["http_4xx_5xx"] > 0 or (b_rec["total"] > 0 and b_rec["accepted"] == 0):
+            err_info = {
+                "total": b_rec["total"],
+                "accepted": b_rec["accepted"],
+                "rejected": b_rec["rejected"],
+                "error": b_rec["error"],
+                "http4xx5xx": b_rec["http_4xx_5xx"],
+                "httpStatuses": dict(b_rec["http_statuses"].most_common()),
+                "errorReasons": dict(b_rec["error_reasons"].most_common(10)),
+            }
+            builder_errors_detail[b_name] = err_info
+            reasons_str = ", ".join(f"{k}({v})" for k, v in err_info["errorReasons"].items()) or "none"
+            statuses_str = ", ".join(f"{k}:{v}" for k, v in err_info["httpStatuses"].items())
+            audit_warnings.append(
+                f"BUILDER_RECEIPT_ERROR: builder={b_name} total={b_rec['total']} "
+                f"accepted={b_rec['accepted']} error={b_rec['error']} "
+                f"httpStatuses=[{statuses_str}] errors=[{reasons_str}]"
+            )
+
+    # 5. D1 manifest hadGap visibility
+    if isinstance(manifest, dict) and manifest.get("hadGap") is True:
+        audit_warnings.append("MANIFEST_HAD_GAP: run-artifacts-manifest.json reports hadGap=true")
+
+    checkpoint_audit = {
+        **checkpoints_summary,
+        "slotParity": {
+            "shadowTotalWaves": slot_meta["shadowTotalWaves"],
+            "shadowSlot0Waves": slot_meta["shadowSlot0Waves"],
+            "shadowSlot1Waves": slot_meta["shadowSlot1Waves"],
+            "multiSlotFramesCount": slot_meta["multiSlotFramesCount"],
+            "multiSlotWavesCount": slot_meta["multiSlotWavesCount"],
+            "liveLogMakerSlot1Lines": live_log_maker_slot1_lines,
+            "causalTotalWaves": causal_total_waves,
+            "causalStateStreamWaves": causal_state_stream_waves,
+            "d14DivergenceWaves": d14_divergence_waves,
+            "d14ParityOk": d14_parity_ok,
+        },
+        "packing0x16": {
+            "available": packing_0x16.get("available"),
+            "totalProfitableWaves": pk_total_waves,
+            "packed0x16Waves": pk_waves,
+            "packed0x16Pct": packing_0x16.get("packed0x16Pct"),
+            "packed0x16NetShare": pk_net_share,
+            "slot0Packed0x16Waves": slot_meta["slot0Packed0x16Waves"],
+            "slot0Packed0x16NetShare": slot_meta["slot0Packed0x16NetShare"],
+            "slot1Packed0x16Waves": slot_meta["slot1Packed0x16Waves"],
+            "slot1Packed0x16NetShare": slot_meta["slot1Packed0x16NetShare"],
+            "collapseDetected": pk_collapse_detected,
+        },
+        "probe3AllRevSeats": {
+            "sum": probe3_all_rev_seats_sum,
+            "r3aEnteredFrames": r3a_frames_denom,
+            "perR3aFrame": probe3_per_r3a_frame,
+            "highSpikeDetected": high_probe3_spike,
+        },
+        "builderReceiptErrors": {
+            "totalErrors": builder_receipts_error,
+            "http4xx5xxCount": http_4xx_5xx_total,
+            "zeroAcceptBuilders": zero_accept_builders,
+            "byBuilder": builder_errors_detail,
         },
     }
 
@@ -1122,6 +1454,8 @@ def score_run_dir(run_dir: str, reth_rpc: str | None) -> dict:
         },
         "packing0x16": packing_0x16,
         "builderReceipts": builder_receipts,
+        "checkpointAudit": checkpoint_audit,
+        "auditWarnings": audit_warnings,
     }
 
 
@@ -1481,6 +1815,52 @@ def print_scorecard(report: dict, delta: dict | None, violations: list) -> None:
     else:
         print("    no_builder_receipts (dry-run or legacy)")
 
+    ca = report.get("checkpointAudit") or {}
+    if ca:
+        print("[CheckpointAudit] Slot Parity (D14), 0x16 Collapse, AllRev Spike & Checkpoints")
+        sp = ca.get("slotParity") or {}
+        print(
+            f"    slotParity    : shadowTotal={sp.get('shadowTotalWaves', 0)} "
+            f"(slot0={sp.get('shadowSlot0Waves', 0)}, slot1={sp.get('shadowSlot1Waves', 0)}, "
+            f"multiSlotFrames={sp.get('multiSlotFramesCount', 0)}, liveSlot1Lines={sp.get('liveLogMakerSlot1Lines', 0)}) "
+            f"| causalStateStream={sp.get('causalStateStreamWaves')} "
+            f"| d14Divergence={sp.get('d14DivergenceWaves')} parityOk={sp.get('d14ParityOk')}"
+        )
+        cpk = ca.get("packing0x16") or {}
+        print(
+            f"    packed0x16    : waves={cpk.get('packed0x16Waves')}/{cpk.get('totalProfitableWaves', 0)} "
+            f"netShare={fmt_pct(cpk.get('packed0x16NetShare'))} "
+            f"| slot0={cpk.get('slot0Packed0x16Waves')} ({fmt_pct(cpk.get('slot0Packed0x16NetShare'))}) "
+            f"slot1={cpk.get('slot1Packed0x16Waves')} ({fmt_pct(cpk.get('slot1Packed0x16NetShare'))}) "
+            f"| collapse={cpk.get('collapseDetected')}"
+        )
+        p3a = ca.get("probe3AllRevSeats") or {}
+        print(
+            f"    probe3AllRev  : sum={p3a.get('sum', 0)} perR3aFrame={p3a.get('perR3aFrame')} "
+            f"(r3aFrames={p3a.get('r3aEnteredFrames', 0)}) | highSpike={p3a.get('highSpikeDetected')}"
+        )
+        berr = ca.get("builderReceiptErrors") or {}
+        print(
+            f"    builderErrors : totalErrors={berr.get('totalErrors', 0)} "
+            f"http4xx5xx={berr.get('http4xx5xxCount', 0)} "
+            f"zeroAcceptBuilders={berr.get('zeroAcceptBuilders') or []}"
+        )
+        if ca.get("checkpointsJsonlPresent"):
+            by_k = ca.get("checkpointsByKind") or {}
+            k_str = " ".join(f"{k}={v}" for k, v in by_k.items()) or "none"
+            print(
+                f"    checkpoints   : present=True total={ca.get('checkpointsTotal', 0)} "
+                f"invalid={ca.get('checkpointsInvalidLines', 0)} | byKind: {k_str}"
+            )
+        else:
+            print("    checkpoints   : present=False (legacy run; use scripts/checkpoint-audit.py fallback)")
+
+    warnings = report.get("auditWarnings") or []
+    if warnings:
+        print(f"[AuditWarnings] Non-Fatal Discrepancy Warnings ({len(warnings)})")
+        for w in warnings:
+            print(f"    ! {w}")
+
     if delta is not None:
         print("")
         print("=== Baseline Delta (current - baseline) ===")
@@ -1497,6 +1877,8 @@ def print_scorecard(report: dict, delta: dict | None, violations: list) -> None:
             print(f"  - {v}")
     else:
         print("HEALTH VERDICT: PASS")
+        if warnings:
+            print(f"AUDIT WARNINGS: {len(warnings)} (non-fatal; inspect [AuditWarnings] above)")
 
 
 def main() -> int:
@@ -1520,6 +1902,23 @@ def main() -> int:
             baseline = json.load(fh)
         delta = compute_baseline_delta(report, baseline)
         report["baselineDelta"] = delta
+        base_pk = (baseline.get("packing0x16") or {}) if isinstance(baseline, dict) else {}
+        cur_pk = report.get("packing0x16") or {}
+        base_pk_waves = base_pk.get("packed0x16Waves")
+        base_pk_pct = base_pk.get("packed0x16Pct")
+        cur_pk_pct = cur_pk.get("packed0x16Pct")
+        if (
+            isinstance(base_pk_waves, int)
+            and base_pk_waves >= 10
+            and isinstance(base_pk_pct, (int, float))
+            and base_pk_pct > 0
+            and isinstance(cur_pk_pct, (int, float))
+            and cur_pk_pct < (base_pk_pct * 0.2)
+        ):
+            report["auditWarnings"].append(
+                f"PACKED_0X16_BASELINE_COLLAPSE: packed0x16Pct dropped >80% relative to baseline "
+                f"({base_pk_pct:.2f}% -> {cur_pk_pct:.2f}%)"
+            )
 
     violations = []
     p7 = report["point7SettlementHealth"]
