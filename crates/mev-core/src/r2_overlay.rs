@@ -59,16 +59,18 @@ pub use edge_expansion::{
 };
 pub use probe_exec::{
     build_batch_probe_owner_code, build_batch_recorder_code, build_botvm_execute_calldata,
-    classify_r2_probe_error, classify_r2_probe_error_detailed, compile_selector_leg_runtime_program,
+    classify_r2_probe_error, classify_r2_probe_error_detailed,
+    compile_l0_single_leg_dirty_evm_calldata, compile_selector_leg_runtime_program,
     compile_startup_prefix_batch_probe, compute_runtime_settlement_flow_hash,
-    encode_startup_batch_single_item, merge_r2_overrides_with_state_diff,
-    parse_canonical_hex_diff, resolve_aligned_fee_recipient,
-    resolve_canonical_fee_recipient_address, split_r2_and_r3a_overrides,
-    CompiledStartupPrefixProbe, OfflineFixtureHeader, OfflineSqliteBlockSnapshot,
-    OfflineSqliteSeedStats, OfflineSqliteStateFixture, R2ProbeBatchError, R2ProbeBatchOutput, R2ProbeBatchRequest,
-    R2ProbeExecutor, R2ProbeFailureClass, RegisteredProbeEntry, SimRejectScope,
-    SplitProbeOverrides, StartupPrefixLegSpec, BATCH_PROBE_RUN_BATCH_SELECTOR,
-    BOTVM_EXECUTE_SELECTOR,
+    decode_l0_single_leg_dirty_evm_return_data, encode_startup_batch_single_item,
+    l0_single_leg_recorder_address, merge_r2_overrides_with_state_diff, parse_canonical_hex_diff,
+    resolve_aligned_fee_recipient, resolve_canonical_fee_recipient_address,
+    split_r2_and_r3a_overrides, CompiledStartupPrefixProbe, L0DirtyEvmSingleLegDecoded,
+    OfflineFixtureHeader, OfflineSqliteBlockSnapshot, OfflineSqliteSeedStats,
+    OfflineSqliteStateFixture, R2ProbeBatchError, R2ProbeBatchOutput, R2ProbeBatchRequest,
+    R2ProbeExecutor, R2ProbeFailureClass, RegisteredProbeEntry, SharedErc20BalanceSlotMap,
+    SimRejectScope, SplitProbeOverrides, StartupPrefixLegSpec, BATCH_PROBE_RUN_BATCH_SELECTOR,
+    BOTVM_EXECUTE_SELECTOR, L0_PROBE_TX_GAS_LIMIT,
 };
 pub use quote_versions::{
     compute_contract_slots_digest_b256, ActiveSharedContractVersion, ActiveVenueVersion,

@@ -22,7 +22,7 @@ use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock};
 
 use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use indexmap::IndexMap;
@@ -40,7 +40,7 @@ use mev_revm::exec_facts::{
     BatchProbeOutcome, CanonicalStateDiff, ExecFact, NativePropAmmOverlayStore,
     NativeWitnessQuoteCache, R2DepDigestInput, R2SimRejectCache, RawProbeSpecInput, SimRejectKey,
     StateDiffAccountOverride, ValidatedProbeSpec, WitnessCacheEpochToken, WitnessCachedEdgeStatus,
-    DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP,
+    BATCH_PROBE_MAGIC, DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP,
 };
 use mev_revm::revm_core::{
     hot_pool_threads, try_acquire_hot_pool_permit, DirtyEdgeDetailedOutcome, RevmCoreInner,
@@ -809,6 +809,160 @@ pub fn encode_startup_batch_single_item(
     out[96..100].copy_from_slice(&cd_len.to_be_bytes());
     out[100..].copy_from_slice(execute_calldata);
     out
+}
+
+/// Shared concurrent map of discovered immutable `(token_addr, holder_addr) -> (slot_addr, slot_key)`
+/// ERC-20 balance-slot coordinates shared between L0 pricing and Victim R2 direct single-leg probing (`C13.3`).
+pub type SharedErc20BalanceSlotMap = Arc<RwLock<HashMap<(Address, Address), (Address, U256)>>>;
+
+/// Per-tx L0 / Victim direct single-leg probe gas limit (`4_000_000`, strictly `< 16.95M` matching R3a / EIP-7825).
+pub const L0_PROBE_TX_GAS_LIMIT: u64 = 4_000_000;
+
+/// Deterministic recorder address for single-leg `DirtyEvm` balance-delta receipts.
+#[inline]
+pub fn l0_single_leg_recorder_address(executor: Address) -> Address {
+    let hash = keccak256(format!("l0-single-leg-receipt:{executor:#x}").as_bytes());
+    Address::from_slice(&hash.as_slice()[12..32])
+}
+
+/// Encodes `record(uint256,uint256,uint256,uint256)` 132-byte calldata template whose 4 word slots
+/// are patched at runtime with `(pre_in, post_in, pre_out, post_out)` via `default_recorder`.
+fn l0_single_leg_record_calldata_template() -> [u8; 132] {
+    let sel = keccak256(b"record(uint256,uint256,uint256,uint256)");
+    let mut out = [0u8; 132];
+    out[0..4].copy_from_slice(&sel.as_slice()[0..4]);
+    out
+}
+
+/// Wraps a single compiled execution leg (`leg_bytes` from shared `ReadySelectorExecutionLegSession`)
+/// into a BotVM `execute(bytes)` + `StartupPrefixBatchProbe::runBatch` payload for `mev-revm`'s
+/// sole `DirtyEvm` execution path (`C12.3A` Dedup #1 + #2, shared by L0 & `C13.3` Victim R2).
+///
+/// Captures exact `(pre_in, post_in, pre_out, post_out)` balances on `executor` around the leg
+/// execution inside ONE EVM call so Rust computes exact `0 wei` `amount_spent = pre_in - post_in`
+/// and `amount_out = post_out - pre_out` (100% parity for ERC-20 and native ETH `Address::ZERO`).
+#[allow(clippy::too_many_arguments)]
+pub fn compile_l0_single_leg_dirty_evm_calldata(
+    executor: Address,
+    recorder: Address,
+    token_in: Address,
+    token_out: Address,
+    amount_in_raw: U256,
+    leg_bytes: &[u8],
+    gas_cap: u64,
+) -> Result<Vec<u8>, String> {
+    let bal_cd = hex_to_bytes_strict(&fast_balance_of_calldata(&format!("{executor:#x}"))?)?;
+    let static_opts = RuntimeCallOptions {
+        is_static: true,
+        ..RuntimeCallOptions::default()
+    };
+    let read_asset_bal =
+        |p: &mut RuntimeAmountProgram, asset: Address, reg: u8| -> Result<(), String> {
+            if asset.is_zero() {
+                p.native_balance(reg)?;
+            } else {
+                p.call(&format!("{asset:#x}"), &bal_cd, &static_opts)?;
+                p.load(reg, 0)?;
+            }
+            Ok(())
+        };
+
+    let mut program = RuntimeAmountProgram::new();
+    // reg[0] starts initialized to `amount_in_raw` via `runtime_program_script`.
+    read_asset_bal(&mut program, token_in, 1)?; // reg[1] = pre_in
+    read_asset_bal(&mut program, token_out, 2)?; // reg[2] = pre_out
+    program.run(leg_bytes, 0, 3, false)?; // execute single leg with input reg[0]
+    read_asset_bal(&mut program, token_in, 4)?; // reg[4] = post_in
+    read_asset_bal(&mut program, token_out, 5)?; // reg[5] = post_out
+
+    let rec_cd = l0_single_leg_record_calldata_template();
+    let rec_opts = RuntimeCallOptions {
+        patches: vec![(4, 1), (36, 4), (68, 2), (100, 5)],
+        ..RuntimeCallOptions::default()
+    };
+    program.call(&format!("{recorder:#x}"), &rec_cd, &rec_opts)?;
+
+    let amount_bi =
+        BigInt::from_bytes_be(num_bigint::Sign::Plus, &amount_in_raw.to_be_bytes::<32>());
+    let script_bytes = runtime_program_script(&program.bytes()?, &amount_bi)?;
+    let exec_cd = build_botvm_execute_calldata(&script_bytes);
+    // For native ETH (`token_in == Address::ZERO`), `batch_probe_owner::probeOne` transfers
+    // `amount_in_raw` wei from `owner` to `executor` right before invoking `executor.execute`.
+    // For ERC-20 `token_in`, `executor`'s token slot is seeded via `extra_overrides`, so
+    // `eth_funding == 0`.
+    let eth_funding = if token_in.is_zero() {
+        amount_in_raw
+    } else {
+        U256::ZERO
+    };
+    Ok(encode_startup_batch_single_item(eth_funding, gas_cap, &exec_cd))
+}
+
+/// Decoded single-leg `DirtyEvm` receipt returned by `StartupPrefixBatchProbe::runBatch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum L0DirtyEvmSingleLegDecoded {
+    Success {
+        pre_in: U256,
+        post_in: U256,
+        pre_out: U256,
+        post_out: U256,
+    },
+    Reverted,
+}
+
+/// Decodes a 1-item `StartupPrefixBatchProbe::runBatch` return payload containing the 4-word
+/// `(pre_in, post_in, pre_out, post_out)` receipt from `l0_single_leg_recorder_address`.
+pub fn decode_l0_single_leg_dirty_evm_return_data(
+    return_data: &[u8],
+) -> Result<L0DirtyEvmSingleLegDecoded, String> {
+    if return_data.len() < 192 {
+        return Err(format!(
+            "l0_batch_probe_truncated_return: len={}",
+            return_data.len()
+        ));
+    }
+    let processed = U256::from_be_slice(&return_data[0..32]);
+    if processed != U256::from(1u64) {
+        return Err(format!(
+            "l0_batch_probe_unexpected_processed: {processed}"
+        ));
+    }
+    let rsize_u256 = U256::from_be_slice(&return_data[32..64]);
+    let rsize = usize::try_from(rsize_u256)
+        .map_err(|_| format!("l0_batch_probe_rsize_overflow: {rsize_u256}"))?;
+    let item_end = 64usize
+        .checked_add(rsize)
+        .ok_or_else(|| "l0_batch_probe_rsize_add_overflow".to_string())?;
+    if rsize < 128 || item_end > return_data.len() {
+        return Err(format!(
+            "l0_batch_probe_truncated_item: rsize={rsize} len={}",
+            return_data.len()
+        ));
+    }
+    let magic = U256::from_be_slice(&return_data[64..96]);
+    if magic != U256::from(BATCH_PROBE_MAGIC) {
+        return Err(format!("l0_batch_probe_bad_magic: {magic:#x}"));
+    }
+    let ok_word = U256::from_be_slice(&return_data[96..128]);
+    if ok_word.is_zero() {
+        return Ok(L0DirtyEvmSingleLegDecoded::Reverted);
+    }
+    if ok_word != U256::from(1u64) {
+        return Err(format!("l0_batch_probe_bad_ok_flag: {ok_word}"));
+    }
+    let count = U256::from_be_slice(&return_data[160..192]);
+    if count != U256::from(1u64) || rsize < 256 || return_data.len() < 320 {
+        return Err(format!(
+            "l0_batch_probe_invalid_receipt_count: count={count} rsize={rsize} len={}",
+            return_data.len()
+        ));
+    }
+    Ok(L0DirtyEvmSingleLegDecoded::Success {
+        pre_in: U256::from_be_slice(&return_data[192..224]),
+        post_in: U256::from_be_slice(&return_data[224..256]),
+        pre_out: U256::from_be_slice(&return_data[256..288]),
+        post_out: U256::from_be_slice(&return_data[288..320]),
+    })
 }
 
 /// Single leg inside a `StartupPrefix` probe sequence.

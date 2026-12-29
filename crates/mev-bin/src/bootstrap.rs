@@ -49,20 +49,20 @@ use mev_core::pricing::coordinator::{L0EngineRollbackCheckpoint, L0ProbeError};
 use mev_core::pricing::{
     build_token_to_weth_ratios, is_loopback_rpc_url, is_partial_fill_quote_u256,
     is_transient_mdbx_seqlock_error, parse_typed_infra_error, read_continuation_delta,
-    read_journal_envelope, u256_to_bigint, BlockPricingInput, ContinuationDeltaRecord,
+    read_journal_envelope, BlockPricingInput, ContinuationDeltaRecord,
     EdgeProbeRequest, EdgeProbeResult, EffectiveMidRow, EffectiveMidStatus, GzipJsonRpcClient,
     GzipRpcConfig, IncrementalPricingOutcome, L0EdgeQuoter, L0PricingApplyError, L0PricingConfig,
     L0PricingEngine, OverlayPublishMode, PricingStateError,
 };
-use mev_core::r2_overlay::probe_exec::{
-    build_botvm_execute_calldata, encode_startup_batch_single_item, generate_probe_diagnostic_key,
-    hop_diagnostic_slot,
-};
+use mev_core::r2_overlay::probe_exec::{generate_probe_diagnostic_key, hop_diagnostic_slot};
 use mev_core::r2_overlay::{
-    build_batch_probe_owner_code, build_batch_recorder_code, compile_startup_prefix_batch_probe,
-    is_excluded_expansion_address, CommitSnapshotMeta, OfflineSqliteStateFixture,
-    ProbeCommitPolicy, QuoteSnapshotRejectReason, R2OverlayCoordinator, StartupPrefixLegSpec,
-    StateStreamAddressIndex,
+    build_batch_probe_owner_code, build_batch_recorder_code,
+    compile_l0_single_leg_dirty_evm_calldata, compile_startup_prefix_batch_probe,
+    decode_l0_single_leg_dirty_evm_return_data, is_excluded_expansion_address,
+    l0_single_leg_recorder_address, CommitSnapshotMeta, L0DirtyEvmSingleLegDecoded,
+    OfflineSqliteStateFixture, ProbeCommitPolicy, QuoteSnapshotRejectReason, R2OverlayCoordinator,
+    SharedErc20BalanceSlotMap, StartupPrefixLegSpec, StateStreamAddressIndex,
+    L0_PROBE_TX_GAS_LIMIT,
 };
 use mev_core::ready::{
     build_static_topology, load_ready_runtime, LoadedReadyRuntime, ReadyEdgeMeta, ReadyLoadConfig,
@@ -83,7 +83,7 @@ use mev_core::touch::{
     is_evm_precompile_address, BlockTouchSet, LogScopeKind, RawEthLog, TouchIndex,
 };
 use mev_graph_enum::unified::UnifiedEnumTable;
-use mev_revm::exec_facts::{BATCH_PROBE_MAGIC, DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP};
+use mev_revm::exec_facts::DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP;
 use mev_revm::revm_core::{bulk_pool_threads, hot_pool_threads, RevmCoreInner};
 use mev_revm::revm_types::{
     WireBundleId, WireMdbxAccountOverride, WireMdbxDirtyEdgeInput, WireMdbxDirtyEdgeReq,
@@ -98,10 +98,7 @@ use mev_revm::state_db::{
     assert_mdbx_ro_thread_allowed, MdbxOpenMode, MdbxThreadPolicy, StateDb, StateDbConfig,
     StateDbReadRecorder,
 };
-use mev_selector_vm::declarative_execution::{
-    fast_balance_of_calldata, hex_to_bytes_strict, runtime_program_script, RuntimeAmountProgram,
-    RuntimeCallOptions,
-};
+use mev_selector_vm::declarative_execution::{fast_balance_of_calldata, hex_to_bytes_strict};
 use mev_selector_vm::definition::{SelectorFamilyRegistry, SelectorNativeCatalog};
 use mev_selector_vm::folding::FamilyCallFoldingPolicy;
 use mev_selector_vm::identity::L1FamilyFingerprint;
@@ -4626,7 +4623,6 @@ fn resolve_replay_logs_fixture_dir(cfg: &ResolvedRuntimeConfig) -> Option<PathBu
     None
 }
 
-type SharedErc20BalanceSlotMap = Arc<RwLock<HashMap<(Address, Address), (Address, U256)>>>;
 type DirtyEvmTokenBalancesAndSlots = (HashMap<Address, U256>, HashMap<Address, (Address, U256)>);
 type RunnableDirtyEdgeItem = (usize, Vec<u8>, Vec<WireMdbxAccountOverride>, bool);
 
@@ -5227,147 +5223,6 @@ struct DynamicReadSetBinder {
     applied_bindings: BTreeMap<Address, BTreeSet<String>>,
 }
 
-#[inline]
-fn l0_single_leg_recorder_address(executor: Address) -> Address {
-    let hash = keccak256(format!("l0-single-leg-receipt:{executor:#x}").as_bytes());
-    Address::from_slice(&hash.as_slice()[12..32])
-}
-
-/// Encodes `record(uint256,uint256,uint256,uint256)` 132-byte calldata template whose 4 word slots
-/// are patched at runtime with `(pre_in, post_in, pre_out, post_out)` via `default_recorder`.
-fn l0_single_leg_record_calldata_template() -> [u8; 132] {
-    let sel = keccak256(b"record(uint256,uint256,uint256,uint256)");
-    let mut out = [0u8; 132];
-    out[0..4].copy_from_slice(&sel.as_slice()[0..4]);
-    out
-}
-
-/// Wraps a single compiled execution leg (`leg_bytes` from shared `ReadySelectorExecutionLegSession`)
-/// into a BotVM `execute(bytes)` + `StartupPrefixBatchProbe::runBatch` payload for `mev-revm`'s
-/// sole `DirtyEvm` execution path (`C12.3A` Dedup #1 + #2).
-///
-/// Captures exact `(pre_in, post_in, pre_out, post_out)` balances on `executor` around the leg
-/// execution inside ONE EVM call so Rust computes exact `0 wei` `amount_spent = pre_in - post_in`
-/// and `amount_out = post_out - pre_out` (100% parity for ERC-20 and native ETH `Address::ZERO`).
-#[allow(clippy::too_many_arguments)]
-fn compile_l0_single_leg_dirty_evm_calldata(
-    executor: Address,
-    recorder: Address,
-    token_in: Address,
-    token_out: Address,
-    amount_in_raw: U256,
-    leg_bytes: &[u8],
-    gas_cap: u64,
-) -> Result<Vec<u8>, String> {
-    let bal_cd = hex_to_bytes_strict(&fast_balance_of_calldata(&format!("{executor:#x}"))?)?;
-    let static_opts = RuntimeCallOptions {
-        is_static: true,
-        ..RuntimeCallOptions::default()
-    };
-    let read_asset_bal = |p: &mut RuntimeAmountProgram, asset: Address, reg: u8| -> Result<(), String> {
-        if asset.is_zero() {
-            p.native_balance(reg)?;
-        } else {
-            p.call(&format!("{asset:#x}"), &bal_cd, &static_opts)?;
-            p.load(reg, 0)?;
-        }
-        Ok(())
-    };
-
-    let mut program = RuntimeAmountProgram::new();
-    // reg[0] starts initialized to `amount_in_raw` via `runtime_program_script`.
-    read_asset_bal(&mut program, token_in, 1)?; // reg[1] = pre_in
-    read_asset_bal(&mut program, token_out, 2)?; // reg[2] = pre_out
-    program.run(leg_bytes, 0, 3, false)?; // execute single leg with input reg[0]
-    read_asset_bal(&mut program, token_in, 4)?; // reg[4] = post_in
-    read_asset_bal(&mut program, token_out, 5)?; // reg[5] = post_out
-
-    let rec_cd = l0_single_leg_record_calldata_template();
-    let rec_opts = RuntimeCallOptions {
-        patches: vec![(4, 1), (36, 4), (68, 2), (100, 5)],
-        ..RuntimeCallOptions::default()
-    };
-    program.call(&format!("{recorder:#x}"), &rec_cd, &rec_opts)?;
-
-    let amount_bi = u256_to_bigint(amount_in_raw);
-    let script_bytes = runtime_program_script(&program.bytes()?, &amount_bi)?;
-    let exec_cd = build_botvm_execute_calldata(&script_bytes);
-    // For native ETH (`token_in == Address::ZERO`), `batch_probe_owner::probeOne` transfers
-    // `amount_in_raw` wei from `owner` to `executor` right before invoking `executor.execute`.
-    // For ERC-20 `token_in`, `executor`'s token slot is seeded via `extra_overrides`, so
-    // `eth_funding == 0`.
-    let eth_funding = if token_in.is_zero() {
-        amount_in_raw
-    } else {
-        U256::ZERO
-    };
-    Ok(encode_startup_batch_single_item(eth_funding, gas_cap, &exec_cd))
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum L0DirtyEvmSingleLegDecoded {
-    Success {
-        pre_in: U256,
-        post_in: U256,
-        pre_out: U256,
-        post_out: U256,
-    },
-    Reverted,
-}
-
-fn decode_l0_single_leg_dirty_evm_return_data(
-    return_data: &[u8],
-) -> Result<L0DirtyEvmSingleLegDecoded, String> {
-    if return_data.len() < 192 {
-        return Err(format!(
-            "l0_batch_probe_truncated_return: len={}",
-            return_data.len()
-        ));
-    }
-    let processed = U256::from_be_slice(&return_data[0..32]);
-    if processed != U256::from(1u64) {
-        return Err(format!(
-            "l0_batch_probe_unexpected_processed: {processed}"
-        ));
-    }
-    let rsize_u256 = U256::from_be_slice(&return_data[32..64]);
-    let rsize = usize::try_from(rsize_u256)
-        .map_err(|_| format!("l0_batch_probe_rsize_overflow: {rsize_u256}"))?;
-    let item_end = 64usize
-        .checked_add(rsize)
-        .ok_or_else(|| "l0_batch_probe_rsize_add_overflow".to_string())?;
-    if rsize < 128 || item_end > return_data.len() {
-        return Err(format!(
-            "l0_batch_probe_truncated_item: rsize={rsize} len={}",
-            return_data.len()
-        ));
-    }
-    let magic = U256::from_be_slice(&return_data[64..96]);
-    if magic != U256::from(BATCH_PROBE_MAGIC) {
-        return Err(format!("l0_batch_probe_bad_magic: {magic:#x}"));
-    }
-    let ok_word = U256::from_be_slice(&return_data[96..128]);
-    if ok_word.is_zero() {
-        return Ok(L0DirtyEvmSingleLegDecoded::Reverted);
-    }
-    if ok_word != U256::from(1u64) {
-        return Err(format!("l0_batch_probe_bad_ok_flag: {ok_word}"));
-    }
-    let count = U256::from_be_slice(&return_data[160..192]);
-    if count != U256::from(1u64) || rsize < 256 || return_data.len() < 320 {
-        return Err(format!(
-            "l0_batch_probe_invalid_receipt_count: count={count} rsize={rsize} len={}",
-            return_data.len()
-        ));
-    }
-    Ok(L0DirtyEvmSingleLegDecoded::Success {
-        pre_in: U256::from_be_slice(&return_data[192..224]),
-        post_in: U256::from_be_slice(&return_data[224..256]),
-        pre_out: U256::from_be_slice(&return_data[256..288]),
-        post_out: U256::from_be_slice(&return_data[288..320]),
-    })
-}
-
 fn edge_probe_result_from_effective_row(
     req: &EdgeProbeRequest,
     row: &EffectiveMidRow,
@@ -5427,9 +5282,6 @@ fn edge_probe_result_from_effective_row(
 /// Fixed non-zero probe origin fallback used strictly when an offline/unit test passes
 /// `owner == Address::ZERO`, guaranteeing `tx.origin != address(0)` on every L0 DirtyEvm call.
 const FALLBACK_NONZERO_L0_PROBE_ORIGIN: Address = Address::repeat_byte(0x11);
-
-/// Per-tx L0 probe gas limit (`4_000_000`, strictly `< 16.95M` matching R3a / EIP-7825).
-const L0_PROBE_TX_GAS_LIMIT: u64 = 4_000_000;
 
 /// Builds the real committed-block L0 quoting environment (`number = parent_number`,
 /// `timestamp = parent_ts`, `base_fee_per_gas = next_base_fee.max(1)`, non-zero `prevrandao`)
@@ -12571,13 +12423,15 @@ fn build_production_opportunity_evaluator_with_shared(
     enriched_touch_index: Option<Arc<TouchIndex>>,
     discovered_readset_bindings: Option<&BTreeMap<Address, BTreeSet<String>>>,
     shared_address_index: Option<SharedR2AddressIndex>,
+    erc20_balance_slots: Option<SharedErc20BalanceSlotMap>,
 ) -> Result<(Arc<UnifiedOpportunityEvaluator>, bool), String> {
     let probe_diagnostic_key = process_probe_diagnostic_key();
     let hop_diag_slot = hop_diagnostic_slot();
+    let l0_recorder = l0_single_leg_recorder_address(boot.safety_config.executor_address);
     let split_overrides = build_r3a_overrides_r12_clean(
         boot.safety_config.owner_address,
         boot.safety_config.executor_address,
-        &[boot.safety_config.owner_address],
+        &[boot.safety_config.owner_address, l0_recorder],
         &[HotInternalAccountOverrideWire {
             address: format!("{:#x}", boot.safety_config.owner_address),
             balance: Some("10000000000000000000".to_string()),
@@ -12648,6 +12502,7 @@ fn build_production_opportunity_evaluator_with_shared(
         require_trusted_metadata_for_wave: boot.safety_config.require_trusted_metadata_for_wave,
         base_r2_overrides: split_overrides.base_r2_overrides,
         base_r3a_overrides: split_overrides.base_r3a_overrides,
+        forbidden_r2_harness_addresses: vec![l0_recorder],
         required_code_bundle_ids: split_overrides.r3a_required_code_bundle_ids,
         // C6.2: `build_shared_revm_core` unconditionally registers `"default_recorder"` on
         // `shared_revm.revm_core`; wire it into all live R2 / victim / self-heal probe batches so
@@ -12676,6 +12531,9 @@ fn build_production_opportunity_evaluator_with_shared(
     .with_telemetry_sink(Arc::clone(&boot.telemetry));
     if let Some(cold_compiler) = cold_probe_compiler {
         evaluator = evaluator.with_cold_probe_compiler(cold_compiler);
+    }
+    if let Some(slots) = erc20_balance_slots {
+        evaluator = evaluator.with_erc20_balance_slots(slots);
     }
 
     let effective_touch_index: Option<Arc<TouchIndex>> = enriched_touch_index.or_else(|| {
@@ -12813,6 +12671,7 @@ pub fn build_production_opportunity_evaluator(
         &shared_revm,
         route_compiler,
         leg_session,
+        None,
         None,
         None,
         None,
@@ -13015,7 +12874,7 @@ pub fn build_production_runtime_components_with_env(
         pricing_state_keys,
         seed_outcome.replay_deltas_by_block,
         leg_session.clone(),
-        seed_outcome.erc20_balance_slots,
+        Arc::clone(&seed_outcome.erc20_balance_slots),
         shared_probe_manager,
         seed_outcome.enriched_touch_index.clone(),
         shared_r2_address_index.clone(),
@@ -13025,6 +12884,7 @@ pub fn build_production_runtime_components_with_env(
     )?;
 
     // 6. Concrete `Arc<UnifiedOpportunityEvaluator>` (with Claim provider + ColdProbeCompiler +
+    //    shared `erc20_balance_slots` for C13.3 Victim R2 direct single-leg probing +
     //    C12.3B/C13-2 enriched `TouchIndex` & `StateStreamAddressIndex`).
     let (evaluator, claim_provider_attached) = build_production_opportunity_evaluator_with_shared(
         cfg,
@@ -13037,6 +12897,7 @@ pub fn build_production_runtime_components_with_env(
         (!seed_outcome.discovered_readset_bindings.is_empty())
             .then_some(&seed_outcome.discovered_readset_bindings),
         shared_r2_address_index.clone(),
+        Some(Arc::clone(&seed_outcome.erc20_balance_slots)),
     )?;
 
     let _ = boot.telemetry.emit_live_log_line(&format!(
@@ -17045,6 +16906,7 @@ mod tests {
             &cfg,
             &boot,
             &shared_revm,
+            None,
             None,
             None,
             None,
