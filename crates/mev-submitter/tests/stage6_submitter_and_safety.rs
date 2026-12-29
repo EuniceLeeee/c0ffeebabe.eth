@@ -32,24 +32,27 @@ use mev_contracts::{
 };
 use mev_submitter::{
     assert_channel_endpoint_allowed, build_safe_state_stream_bundle_json_rpc,
-    canonical_coinbase_tipper_codehash, capped_bribe_wei, classify_http_response_ambiguity,
-    classify_submission_receipt, compute_submission_fees, derive_signer_address,
-    encode_builder_cancel_json_rpc, encode_builder_wire_replacement_uuid,
+    canonical_coinbase_tipper_codehash, capped_bribe_wei, clamp_ofa_target_block_span,
+    classify_http_response_ambiguity, classify_submission_receipt, compute_submission_fees,
+    default_mev_share_privacy_builders, default_mev_share_stream_builder_map,
+    derive_signer_address, encode_builder_cancel_json_rpc, encode_builder_wire_replacement_uuid,
     encode_mev_blocker_send_bundle_json_rpc, encode_mev_blocker_send_raw_tx_json_rpc,
     encode_mev_share_send_bundle_json_rpc, encode_mev_share_send_bundle_json_rpc_with_privacy,
+    encode_mev_share_send_bundle_json_rpc_with_privacy_and_span,
     encode_mev_share_wire_replacement_uuid, encode_servo_send_bundle_json_rpc,
     encode_servo_wire_replacement_uuid, fast_sign_flashbots_auth_header_value,
     parse_chrony_tracking, positive_gross_profit_bid, production_economics_safety_reject,
     resolve_dynamic_expected_inner_gas, resolve_mev_share_privacy_builders,
-    shape_builder_bundle_json_rpc, sign_eip1559_and_flashbots_header,
-    default_mev_share_privacy_builders, default_mev_share_stream_builder_map,
-    standing_position_safety_reject, validate_live_safety, BoundedLiveSessionBounds,
-    BoundedLiveSessionMarker, BribeGasBasis, BribePaymentMode, BuilderEndpointConfig,
-    BundleSubmissionMode, ChannelRouteConfig, CircuitBreakerConfig, ClockSyncStatus,
-    DryRunWaveSink, HttpResponseAmbiguityKind, LiveBroadcastSafetyInput, LiveMultiChannelWaveSink,
-    LiveSafetyRuntimeState, LiveSafetyViolation, MevBlockerWireMode, PrivateChannelEndpointKind,
-    ProductionEconomicsInput, ProfitMode, ReceiptOutcome, ReceiptStatusKind, SubmissionFeeInput,
-    SubmissionFollowup, COINBASE_TIPPER_RUNTIME_BYTES,
+    sanitize_http_error_body_snippet, shape_builder_bundle_json_rpc,
+    sign_eip1559_and_flashbots_header, standing_position_safety_reject, validate_live_safety,
+    BoundedLiveSessionBounds, BoundedLiveSessionMarker, BribeGasBasis, BribePaymentMode,
+    BuilderEndpointConfig, BundleSubmissionMode, ChannelRouteConfig, CircuitBreakerConfig,
+    ClockSyncStatus, DryRunWaveSink, HttpResponseAmbiguityKind, LiveBroadcastSafetyInput,
+    LiveMultiChannelWaveSink, LiveSafetyRuntimeState, LiveSafetyViolation,
+    MevBlockerBundleTransport, MevBlockerTransportError, MevBlockerWireMode,
+    PrivateChannelEndpointKind, ProductionEconomicsInput, ProfitMode, ReceiptOutcome,
+    ReceiptStatusKind, SubmissionFeeInput, SubmissionFollowup, COINBASE_TIPPER_RUNTIME_BYTES,
+    MAX_HTTP_ERROR_SNIPPET_CHARS,
 };
 
 // Public deterministic Anvil/Hardhat test fixture key #0 (non-secret test fixture).
@@ -814,7 +817,7 @@ fn fact_gate_3_live_mev_share_mev_blocker_and_servo_channels_and_r26_tokio_safet
     assert!(share_reqs[0].body.contains(r#""canRevert":false"#));
     assert!(share_reqs[0].body.contains(&victim_hash));
     assert!(share_reqs[0].body.contains(
-        r#""privacy":{"builders":["flashbots","beaverbuild.org","rsync","Titan","builder0x69","f1b.io"]}"#
+        r#""privacy":{"builders":["flashbots","beaverbuild.org","Titan","builder0x69","f1b.io"]}"#
     ));
     assert!(share_reqs[0].headers.contains_key("x-flashbots-signature"));
 
@@ -2622,7 +2625,7 @@ fn track1_b0_mev_share_privacy_builders_end_to_end_bundle_a_b_and_fail_closed() 
     )
     .expect("wire Bundle A");
     assert!(wire_a.contains(
-        r#""privacy":{"builders":["flashbots","beaverbuild.org","rsync","Titan","builder0x69","f1b.io"]}"#
+        r#""privacy":{"builders":["flashbots","beaverbuild.org","Titan","builder0x69","f1b.io"]}"#
     ));
 
     // 2. Bundle A (`overlay_builder_stream = None`) -> full MEV-Share builder list on wire.
@@ -2693,7 +2696,6 @@ fn track1_b0_mev_share_privacy_builders_end_to_end_bundle_a_b_and_fail_closed() 
         serde_json::json!([
             "flashbots",
             "beaverbuild.org",
-            "rsync",
             "Titan",
             "builder0x69",
             "f1b.io"
@@ -2705,4 +2707,399 @@ fn track1_b0_mev_share_privacy_builders_end_to_end_bundle_a_b_and_fail_closed() 
     );
     assert!(reqs[0].headers.contains_key("x-flashbots-signature"));
     assert!(reqs[1].headers.contains_key("x-flashbots-signature"));
+}
+
+#[test]
+fn c14_2_wire_core_preserves_non_json_http_error_body() {
+    // 1. Standard 400 plain-text error body MUST NOT be swallowed into bare `"http_error:400"`.
+    let raw_400 = "eth_sendBundle must use wss://searchers.mevblocker.io\r\nnot HTTP POST\n";
+    let c400 = classify_submission_receipt(false, false, 400, raw_400, 1);
+    assert!(!c400.accepted);
+    assert_eq!(c400.receipt_status, ReceiptStatusKind::Unconfirmed);
+    assert_eq!(
+        classify_http_response_ambiguity(400, c400.receipt_status),
+        HttpResponseAmbiguityKind::DefiniteRejection
+    );
+    let err400 = c400.error.expect("400 error message");
+    assert!(
+        err400.starts_with("http_error:400:"),
+        "expected http_error:400:<snippet>, got {err400}"
+    );
+    assert!(
+        err400.contains("eth_sendBundle must use wss://searchers.mevblocker.io not HTTP POST"),
+        "root-cause text lost: {err400}"
+    );
+    assert!(!err400.contains('\n') && !err400.contains('\r'));
+
+    // 2. Titan non-JSON 502 plain-text error body is ALSO preserved (and stays PostSendUnknown!).
+    let c502 = classify_submission_receipt(true, false, 502, "502 Bad Gateway\nnginx upstream down", 1);
+    assert!(!c502.accepted);
+    assert_eq!(c502.receipt_status, ReceiptStatusKind::Unconfirmed);
+    assert_eq!(
+        classify_http_response_ambiguity(502, c502.receipt_status),
+        HttpResponseAmbiguityKind::PostSendUnknown
+    );
+    let err502 = c502.error.expect("502 error message");
+    assert!(err502.contains("http_error:502:502 Bad Gateway nginx upstream down"), "{err502}");
+
+    // 3. Long error bodies are bounded strictly to <= 160 chars in snippet.
+    let long_body = format!("ERROR: {}", "x".repeat(320));
+    let snippet = sanitize_http_error_body_snippet(&long_body);
+    assert!(
+        snippet.chars().count() <= MAX_HTTP_ERROR_SNIPPET_CHARS,
+        "snippet exceeded {} chars: len={}",
+        MAX_HTTP_ERROR_SNIPPET_CHARS,
+        snippet.chars().count()
+    );
+    assert!(snippet.ends_with("..."), "expected ellipsis truncation: {snippet}");
+
+    // 4. Secret-bearing tokens in error bodies are redacted cleanly.
+    let leaky = "Unauthorized Authorization: Bearer sk_secret_bearer_9999 api_key=my_secret_key_8888";
+    let safe_snippet = sanitize_http_error_body_snippet(leaky);
+    assert!(safe_snippet.contains("Unauthorized"), "{safe_snippet}");
+    assert!(!safe_snippet.contains("sk_secret_bearer_9999"), "{safe_snippet}");
+    assert!(!safe_snippet.contains("my_secret_key_8888"), "{safe_snippet}");
+    assert!(safe_snippet.contains("[REDACTED]"), "{safe_snippet}");
+
+    // 5. E2E LiveMultiChannelWaveSink preserves non-JSON 400 body text in disposition reason!
+    let owner = derive_signer_address(TEST_PK_ANVIL_0).expect("derive owner");
+    let now_ms = 1_798_006_000_000u64;
+    let target_block = 26_709_100u64;
+    let clock = VirtualClock::new(now_ms);
+    let srv_400 = LocalMockHttpServer::start(|_, _| {
+        MockHttpReply::status_json(
+            "HTTP/1.1 400 Bad Request",
+            "invalid flashbots auth signature\nplease check signer",
+        )
+    });
+    let sink = LiveMultiChannelWaveSink::new_multi_channel(
+        vec![ChannelRouteConfig::builder_bundle(vec![
+            BuilderEndpointConfig::buildernet(srv_400.url()),
+        ])],
+        make_live_safety_config(owner, true),
+    )
+    .expect("sink")
+    .with_signer_private_key(TEST_PK_ANVIL_0)
+    .with_followup(make_followup())
+    .with_safety_state(make_armed_runtime_state(owner, now_ms, target_block));
+    sink.sync_onchain_nonce(77).expect("sync nonce");
+
+    let mut cand = make_candidate(target_block, now_ms);
+    cand.stream_name = "block-scan".to_string();
+    cand.nonce = 0;
+    let disp = sink.submit_wave(&cand, &clock);
+    assert_eq!(disp.kind, WaveDispositionKind::ChannelError);
+    assert!(!disp.remote_order_unknown);
+    let reason = disp.reason.expect("disposition reason");
+    assert!(
+        reason.contains("http_error:400:invalid flashbots auth signature please check signer"),
+        "E2E disposition swallowed plain-text 400 body: {reason}"
+    );
+    // BuilderNet endpoint MUST sign `X-Flashbots-Signature` header!
+    assert!(srv_400.requests()[0]
+        .headers
+        .contains_key("x-flashbots-signature"));
+}
+
+#[test]
+fn c14_2_ofa_target_block_span_two_covers_next_block() {
+    struct MockMevBlockerWsTransport {
+        captured: Arc<Mutex<Vec<(u64, String)>>>,
+    }
+
+    impl MevBlockerBundleTransport for MockMevBlockerWsTransport {
+        fn send_json_rpc<'a>(
+            &'a self,
+            rpc_id: u64,
+            payload_json: String,
+            _timeout: Duration,
+        ) -> mev_contracts::BoxFuture<'a, Result<String, MevBlockerTransportError>> {
+            self.captured
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((rpc_id, payload_json.clone()));
+            let is_cancel = payload_json.contains("eth_cancelBundle");
+            Box::pin(async move {
+                if is_cancel {
+                    Ok(format!(r#"{{"jsonrpc":"2.0","id":{rpc_id},"result":200}}"#))
+                } else {
+                    Ok(format!(
+                        r#"{{"jsonrpc":"2.0","id":{rpc_id},"result":"0x{:064x}"}}"#,
+                        rpc_id
+                    ))
+                }
+            })
+        }
+    }
+
+    // 1. Direct wire helper & clamping checks (`1..=3`).
+    assert_eq!(clamp_ofa_target_block_span(0), 1);
+    assert_eq!(clamp_ofa_target_block_span(1), 1);
+    assert_eq!(clamp_ofa_target_block_span(2), 2);
+    assert_eq!(clamp_ofa_target_block_span(3), 3);
+    assert_eq!(clamp_ofa_target_block_span(99), 3);
+
+    let owner = derive_signer_address(TEST_PK_ANVIL_0).expect("derive owner");
+    let now_ms = 1_798_007_000_000u64;
+    let target_block = 26_740_500u64;
+    let block_b_hex = format!("0x{target_block:x}");
+    let block_b1_hex = format!("0x{:x}", target_block + 1);
+    let clock = VirtualClock::new(now_ms);
+    let victim_hash = B256::repeat_byte(0x7a);
+    let victim_hash_hex = format!("{victim_hash:#x}");
+
+    let wire_span2 = encode_mev_share_send_bundle_json_rpc_with_privacy_and_span(
+        std::slice::from_ref(&victim_hash_hex),
+        "0x02f805",
+        target_block,
+        2,
+        None,
+    )
+    .expect("wire span 2");
+    let v_wire2: serde_json::Value = serde_json::from_str(&wire_span2).expect("parse wire2");
+    assert_eq!(v_wire2["params"][0]["inclusion"]["block"], block_b_hex);
+    assert_eq!(v_wire2["params"][0]["inclusion"]["maxBlock"], block_b1_hex);
+
+    // 2. E2E multi-channel OFA sink with `targetBlockSpan = 2` covering MEV-Share + MEV-Blocker
+    //    (over bidirectional WSS transport!) + SERVO!
+    let share_srv = LocalMockHttpServer::start(|_, _| {
+        MockHttpReply::ok_json(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"bundleHash":"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#,
+        )
+    });
+    let servo_srv = LocalMockHttpServer::start(|_, req| {
+        let parsed: serde_json::Value = serde_json::from_str(&req.body).expect("servo req json");
+        let id = parsed["id"].as_u64().unwrap_or(1);
+        MockHttpReply::ok_json(format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"bundleHash":"0x{:064x}"}}}}"#,
+            0x500 + id
+        ))
+    });
+    let mb_ws_captured = Arc::new(Mutex::new(Vec::<(u64, String)>::new()));
+    let mb_ws_transport: Arc<dyn MevBlockerBundleTransport> =
+        Arc::new(MockMevBlockerWsTransport {
+            captured: Arc::clone(&mb_ws_captured),
+        });
+
+    let sink_span2 = LiveMultiChannelWaveSink::new_multi_channel(
+        vec![
+            ChannelRouteConfig::mev_share(share_srv.url()),
+            ChannelRouteConfig::mev_blocker(
+                "wss://searchers.mevblocker.io",
+                Some("mb-test-key".to_string()),
+                MevBlockerWireMode::SendBundle,
+            ),
+            ChannelRouteConfig::servo(servo_srv.url(), Some("servo-test-key".to_string())),
+        ],
+        make_live_safety_config(owner, true),
+    )
+    .expect("ofa span2 sink")
+    .with_signer_private_key(TEST_PK_ANVIL_0)
+    .with_allow_localhost_for_tests(true)
+    .with_mev_blocker_transport(mb_ws_transport)
+    .with_ofa_target_block_span(2)
+    .with_followup(make_followup())
+    .with_safety_state(make_armed_runtime_state(owner, now_ms, target_block));
+    sink_span2.sync_onchain_nonce(90).expect("sync nonce");
+    assert_eq!(sink_span2.ofa_target_block_span(), 2);
+
+    let mut cand = make_candidate(target_block, now_ms);
+    cand.nonce = 0;
+    cand.stream_name = "mev-share".to_string();
+    cand.logical_replacement_uuid = "victim:ofa:span2-test".to_string();
+    let ctx_all_ofa = SubmissionContext {
+        victim_raw_txs: Vec::new(),
+        victim_tx_hashes: vec![victim_hash],
+        target_channels: vec![
+            WaveChannelKind::MevShare,
+            WaveChannelKind::MevBlocker,
+            WaveChannelKind::Servo,
+        ],
+        requires_victim_context: true,
+        overlay_builder_stream: None,
+        ofa_fanout_authorized: false,
+    };
+    let disp = sink_span2.submit_wave_with_context(&cand, &ctx_all_ofa, &clock);
+    assert_eq!(disp.kind, WaveDispositionKind::Submitted);
+
+    // 2a. MEV-Share sent 1 bundle with `block = B` and `maxBlock = B + 1`!
+    let share_reqs = share_srv.requests();
+    assert_eq!(share_reqs.len(), 1);
+    let ms_json: serde_json::Value = serde_json::from_str(&share_reqs[0].body).expect("ms json");
+    assert_eq!(ms_json["params"][0]["inclusion"]["block"], block_b_hex);
+    assert_eq!(ms_json["params"][0]["inclusion"]["maxBlock"], block_b1_hex);
+
+    // 2b. MEV-Blocker sent 2 bundles over WSS transport covering `B` and `B + 1` with distinct UUIDs!
+    {
+        let mb_frames = mb_ws_captured.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(mb_frames.len(), 2, "MEV-Blocker span=2 must dispatch B and B+1 over WSS");
+        let parsed: Vec<serde_json::Value> = mb_frames
+            .iter()
+            .map(|(_, body)| serde_json::from_str(body).expect("mb json"))
+            .collect();
+        let blocks: Vec<&str> = parsed
+            .iter()
+            .map(|v| v["params"][0]["blockNumber"].as_str().expect("blockNumber"))
+            .collect();
+        assert!(blocks.contains(&block_b_hex.as_str()));
+        assert!(blocks.contains(&block_b1_hex.as_str()));
+        assert_ne!(
+            parsed[0]["params"][0]["replacementUuid"],
+            parsed[1]["params"][0]["replacementUuid"]
+        );
+        assert_ne!(mb_frames[0].0, mb_frames[1].0);
+    }
+
+    // 2c. SERVO sent 2 bundles covering `B` and `B + 1` with `X-API-Key`!
+    let servo_reqs = servo_srv.requests();
+    assert_eq!(servo_reqs.len(), 2, "SERVO span=2 must dispatch B and B+1");
+    let servo_blocks: Vec<String> = servo_reqs
+        .iter()
+        .map(|r| {
+            assert_eq!(
+                r.headers.get("x-api-key").map(String::as_str),
+                Some("servo-test-key")
+            );
+            let v: serde_json::Value = serde_json::from_str(&r.body).expect("servo json");
+            v["params"][0]["blockNumber"]
+                .as_str()
+                .expect("blockNumber")
+                .to_string()
+        })
+        .collect();
+    assert!(servo_blocks.contains(&block_b_hex));
+    assert!(servo_blocks.contains(&block_b1_hex));
+
+    // 2d. Cancelling MEV-Blocker span=2 cancels BOTH `B` and `B + 1` wire UUIDs over WSS!
+    let rev = sink_span2
+        .revoke_or_replace(
+            &RevokeOrReplaceRequest {
+                stream_name: cand.stream_name.clone(),
+                target_block,
+                logical_replacement_uuid: cand.logical_replacement_uuid.clone(),
+                cancel_gen: 1,
+                reason: "cancel_span2".to_string(),
+                revoked_venue_keys: vec![],
+                replacement: None,
+                requested_at_ms: now_ms + 20,
+            },
+            &clock,
+        )
+        .expect("revoke span2");
+    assert_eq!(rev, RevokeOrReplaceOutcome::Revoked);
+    {
+        let mb_frames = mb_ws_captured.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            mb_frames.len(),
+            4,
+            "MEV-Blocker span=2 revoke must send 2 eth_cancelBundle frames over WSS"
+        );
+        let cancel_count = mb_frames
+            .iter()
+            .filter(|(_, body)| body.contains(r#""method":"eth_cancelBundle""#))
+            .count();
+        assert_eq!(cancel_count, 2);
+    }
+
+    // 3. PropAMM overlay wave (`overlay_builder_stream = Some("titan-eu")`) stays strictly
+    //    single-block (`maxBlock == block`) even when `ofa_target_block_span == 2`!
+    let mut cand_ov = make_candidate(target_block, now_ms);
+    cand_ov.nonce = 0;
+    cand_ov.logical_replacement_uuid = "victim:ofa:span2-overlay".to_string();
+    cand_ov.calldata = Bytes::from_static(&[0xaa, 0xbb, 0xcc]);
+    let ctx_ov = SubmissionContext {
+        victim_raw_txs: Vec::new(),
+        victim_tx_hashes: vec![victim_hash],
+        target_channels: vec![WaveChannelKind::MevShare],
+        requires_victim_context: true,
+        overlay_builder_stream: Some("titan-eu".to_string()),
+        ofa_fanout_authorized: false,
+    };
+    assert_eq!(
+        sink_span2
+            .submit_wave_with_context(&cand_ov, &ctx_ov, &clock)
+            .kind,
+        WaveDispositionKind::Submitted
+    );
+    let ov_json: serde_json::Value =
+        serde_json::from_str(&share_srv.requests()[1].body).expect("ov json");
+    assert_eq!(ov_json["params"][0]["inclusion"]["block"], block_b_hex);
+    assert_eq!(ov_json["params"][0]["inclusion"]["maxBlock"], block_b_hex);
+
+    // 4. `targetBlockSpan = 1` reproduces exact single-block behavior (`maxBlock == block`, 1 SERVO bundle).
+    let sink_span1 = LiveMultiChannelWaveSink::new_multi_channel(
+        vec![
+            ChannelRouteConfig::mev_share(share_srv.url()),
+            ChannelRouteConfig::servo(servo_srv.url(), Some("servo-test-key".to_string())),
+        ],
+        make_live_safety_config(owner, true),
+    )
+    .expect("ofa span1 sink")
+    .with_signer_private_key(TEST_PK_ANVIL_0)
+    .with_allow_localhost_for_tests(true)
+    .with_ofa_target_block_span(1)
+    .with_followup(make_followup())
+    .with_safety_state(make_armed_runtime_state(owner, now_ms, target_block));
+    sink_span1.sync_onchain_nonce(91).expect("sync nonce");
+    let mut cand_s1 = make_candidate(target_block, now_ms);
+    cand_s1.nonce = 0;
+    cand_s1.logical_replacement_uuid = "victim:ofa:span1-test".to_string();
+    let ctx_s1 = SubmissionContext {
+        victim_raw_txs: Vec::new(),
+        victim_tx_hashes: vec![victim_hash],
+        target_channels: vec![WaveChannelKind::MevShare, WaveChannelKind::Servo],
+        requires_victim_context: true,
+        overlay_builder_stream: None,
+        ofa_fanout_authorized: false,
+    };
+    assert_eq!(
+        sink_span1
+            .submit_wave_with_context(&cand_s1, &ctx_s1, &clock)
+            .kind,
+        WaveDispositionKind::Submitted
+    );
+    let ms_s1: serde_json::Value =
+        serde_json::from_str(&share_srv.requests()[2].body).expect("ms s1 json");
+    assert_eq!(ms_s1["params"][0]["inclusion"]["block"], block_b_hex);
+    assert_eq!(ms_s1["params"][0]["inclusion"]["maxBlock"], block_b_hex);
+    assert_eq!(
+        servo_srv.requests().len(),
+        3,
+        "span=1 must send exactly 1 SERVO bundle (total 2 + 1 = 3)"
+    );
+
+    // 5. MEV-Blocker `wss://` endpoint WITHOUT attached `MevBlockerBundleTransport` fails closed
+    //    cleanly instead of attempting `reqwest::Client::post("wss://...")`!
+    let sink_missing_ws = LiveMultiChannelWaveSink::new_multi_channel(
+        vec![ChannelRouteConfig::mev_blocker(
+            "wss://searchers.mevblocker.io",
+            Some("mb-test-key".to_string()),
+            MevBlockerWireMode::SendBundle,
+        )],
+        make_live_safety_config(owner, true),
+    )
+    .expect("missing ws sink")
+    .with_signer_private_key(TEST_PK_ANVIL_0)
+    .with_followup(make_followup())
+    .with_safety_state(make_armed_runtime_state(owner, now_ms, target_block));
+    sink_missing_ws.sync_onchain_nonce(92).expect("sync nonce");
+    let ctx_mb_only = SubmissionContext {
+        victim_raw_txs: Vec::new(),
+        victim_tx_hashes: vec![victim_hash],
+        target_channels: vec![WaveChannelKind::MevBlocker],
+        requires_victim_context: true,
+        overlay_builder_stream: None,
+        ofa_fanout_authorized: false,
+    };
+    let disp_missing = sink_missing_ws.submit_wave_with_context(&cand_s1, &ctx_mb_only, &clock);
+    assert_eq!(disp_missing.kind, WaveDispositionKind::ChannelError);
+    assert!(!disp_missing.remote_order_unknown);
+    assert!(
+        disp_missing
+            .reason
+            .as_deref()
+            .is_some_and(|r| r.contains("mev_blocker_ws_transport_missing")),
+        "expected mev_blocker_ws_transport_missing, got {:?}",
+        disp_missing.reason
+    );
 }

@@ -111,10 +111,11 @@ use mev_streams::orderflow::replay::{
 };
 use mev_streams::orderflow::{
     ClaimFeedConfig, ClaimOrderflowFeed, MevBlockerFeedConfig, MevBlockerOrderflowFeed,
-    MevShareFeedConfig, MevShareOrderflowFeed, PublicMempoolFeedConfig, PublicMempoolOrderflowFeed,
-    ReplayOrderflowFeed, ReplayOrderflowOptions, ServoFeedConfig, ServoOrderflowFeed,
-    StateStreamFeedConfig, StateStreamOrderflowFeed, UnifiedOrderflowFeed,
-    DEFAULT_MEV_BLOCKER_WS_URL, DEFAULT_MEV_SHARE_SSE_URL, DEFAULT_SERVO_WS_URL,
+    MevBlockerWsSendError, MevBlockerWsSender, MevShareFeedConfig, MevShareOrderflowFeed,
+    PublicMempoolFeedConfig, PublicMempoolOrderflowFeed, ReplayOrderflowFeed,
+    ReplayOrderflowOptions, ServoFeedConfig, ServoOrderflowFeed, StateStreamFeedConfig,
+    StateStreamOrderflowFeed, UnifiedOrderflowFeed, DEFAULT_MEV_BLOCKER_WS_URL,
+    DEFAULT_MEV_SHARE_SSE_URL, DEFAULT_SERVO_WS_URL,
 };
 use mev_streams::state_stream_codec::{
     derive_stream_name, DEFAULT_BUILDER_STATE_STREAM_URL, DEFAULT_STATE_STREAM_VENUE_TTL_MS,
@@ -130,8 +131,8 @@ use mev_submitter::safety::{
 use mev_submitter::{
     assert_channel_endpoint_allowed, derive_signer_address, BuilderEndpointConfig,
     ChannelRouteConfig, CircuitBreakerConfig, DryRunWaveSink, FnQuoteDependencyValidator,
-    LiveMultiChannelWaveSink, MevBlockerWireMode, PrivateChannelEndpointKind,
-    QuoteDependencyValidator, SubmissionFollowup,
+    LiveMultiChannelWaveSink, MevBlockerBundleTransport, MevBlockerTransportError,
+    MevBlockerWireMode, PrivateChannelEndpointKind, QuoteDependencyValidator, SubmissionFollowup,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -972,6 +973,10 @@ pub struct BootstrappedRuntime {
     /// and on every confirmed [`BlockHeadPricer::on_snapshot_committed`] cutover (consumed by
     /// `ServoFeedConfig::fallback_head_block`, `C13.1`).
     pub shared_head_block: Arc<AtomicU64>,
+    /// Shared late-bound MEV-Blocker bidirectional WSS bundle sender populated when
+    /// `MevBlockerOrderflowFeed` is instantiated and consumed by `LiveMultiChannelWaveSink`'s
+    /// `MevBlockerBundleTransport` adapter (`R1-P0-1`, `C14.2`).
+    pub shared_mev_blocker_ws_sender: Arc<RwLock<Option<MevBlockerWsSender>>>,
     pub telemetry: Arc<UnifiedTelemetrySink>,
     pub ready_report: ReadyBootstrapReport,
     pub selector_report: SelectorVmBootstrapReport,
@@ -1169,6 +1174,7 @@ pub fn bootstrap_ready_and_telemetry(
     });
     let snapshots = Arc::new(BlockSnapshotStore::new(initial_snap));
     let shared_head_block = Arc::new(AtomicU64::new(ready_report.anchor_block));
+    let shared_mev_blocker_ws_sender = Arc::new(RwLock::new(None));
 
     Ok(BootstrappedRuntime {
         entry_mode: cfg.entry_mode,
@@ -1178,6 +1184,7 @@ pub fn bootstrap_ready_and_telemetry(
         clock: Arc::clone(&cfg.clock),
         snapshots,
         shared_head_block,
+        shared_mev_blocker_ws_sender,
         telemetry,
         ready_report,
         selector_report,
@@ -2037,17 +2044,109 @@ fn resolve_max_executor_standing_weth_wei(env: &dyn EnvSource) -> Result<U256, S
     )
 }
 
-/// Default MEV Blocker searcher `eth_sendBundle` RPC endpoint (`C13.1`, verified in
-/// `mev_submitter::wire_core::assert_channel_endpoint_allowed`).
-pub const DEFAULT_MEV_BLOCKER_RPC_URL: &str = "https://searchers.mevblocker.io";
+/// Default MEV Blocker searcher bidirectional WSS `eth_sendBundle`/`eth_cancelBundle` endpoint
+/// (`R1-P0-1`, verified in `mev_submitter::wire_core::assert_channel_endpoint_allowed`).
+pub const DEFAULT_MEV_BLOCKER_RPC_URL: &str = "wss://searchers.mevblocker.io";
 
-/// Resolves the MEV Blocker RPC submission endpoint from `MEV_BLOCKER_RPC_URL`, defaulting to
-/// [`DEFAULT_MEV_BLOCKER_RPC_URL`] (`https://searchers.mevblocker.io`, `C13.1`).
+/// Default public-bundle builder relay endpoints (`R1-P0-5`: dead `rsync-builder.xyz` dropped;
+/// `BuilderNet` added cleanly alongside `titan`, `beaverbuild`, and `flashbots`).
+pub const DEFAULT_TITAN_RELAY_URL: &str = "https://eu.rpc.titanbuilder.xyz";
+pub const DEFAULT_BEAVERBUILD_RELAY_URL: &str = "https://rpc.beaverbuild.org";
+pub const DEFAULT_FLASHBOTS_RELAY_URL: &str = "https://relay.flashbots.net";
+pub const DEFAULT_BUILDERNET_RELAY_URL: &str = "https://rpc.buildernet.org";
+
+/// Resolves the MEV Blocker submission endpoint from `MEV_BLOCKER_RPC_URL`, defaulting to
+/// [`DEFAULT_MEV_BLOCKER_RPC_URL`] (`wss://searchers.mevblocker.io`, `R1-P0-1`).
 pub fn resolve_mev_blocker_rpc_url(env: &dyn EnvSource) -> String {
     env.get("MEV_BLOCKER_RPC_URL")
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| DEFAULT_MEV_BLOCKER_RPC_URL.to_string())
+}
+
+/// Resolves the default public-bundle builder fanout (`titan`, `beaverbuild`, `flashbots`,
+/// `buildernet`) plus opt-in `RSYNC_RELAY_URL` (dead `https://rsync-builder.xyz` is NEVER included
+/// by default) and `BOMBORA_RELAY_URL` (`R1-P0-5`).
+pub fn resolve_default_builder_endpoints_from_env(
+    env: &dyn EnvSource,
+) -> Vec<BuilderEndpointConfig> {
+    let titan_url = env
+        .get("TITAN_RELAY_URL")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_TITAN_RELAY_URL.to_string());
+    let beaver_url = env
+        .get("BEAVERBUILD_RELAY_URL")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_BEAVERBUILD_RELAY_URL.to_string());
+    let flashbots_url = env
+        .get("FLASHBOTS_RELAY_URL")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_FLASHBOTS_RELAY_URL.to_string());
+    let buildernet_url = env
+        .get("BUILDERNET_RELAY_URL")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_BUILDERNET_RELAY_URL.to_string());
+    let mut endpoints = vec![
+        BuilderEndpointConfig::titan(titan_url),
+        BuilderEndpointConfig::beaverbuild(beaver_url),
+        BuilderEndpointConfig::flashbots(flashbots_url),
+        BuilderEndpointConfig::buildernet(buildernet_url),
+    ];
+    if let Some(rsync_url) = env.get("RSYNC_RELAY_URL") {
+        let trimmed = rsync_url.trim();
+        if !trimmed.is_empty() {
+            endpoints.push(BuilderEndpointConfig::rsync(trimmed));
+        }
+    }
+    if let Some(bombora_url) = env.get("BOMBORA_RELAY_URL") {
+        let trimmed = bombora_url.trim();
+        if !trimmed.is_empty() {
+            endpoints.push(BuilderEndpointConfig::bombora(trimmed));
+        }
+    }
+    endpoints
+}
+
+/// Bridges `LiveMultiChannelWaveSink`'s [`MevBlockerBundleTransport`] trait onto the shared
+/// [`MevBlockerWsSender`] exposed by [`MevBlockerOrderflowFeed::bundle_sender`] (`R1-P0-1`).
+struct SharedMevBlockerWsTransport {
+    sender_slot: Arc<RwLock<Option<MevBlockerWsSender>>>,
+}
+
+impl MevBlockerBundleTransport for SharedMevBlockerWsTransport {
+    fn send_json_rpc<'a>(
+        &'a self,
+        rpc_id: u64,
+        payload_json: String,
+        timeout: Duration,
+    ) -> BoxFuture<'a, Result<String, MevBlockerTransportError>> {
+        let sender_opt = self
+            .sender_slot
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        Box::pin(async move {
+            let Some(sender) = sender_opt else {
+                return Err(MevBlockerTransportError::pre_send(
+                    "mev_blocker_ws_transport_unconnected: MevBlockerOrderflowFeed WSS stream not initialized",
+                ));
+            };
+            sender
+                .send_json_rpc(rpc_id, payload_json, timeout)
+                .await
+                .map_err(|err| match err {
+                    MevBlockerWsSendError::PreSend(msg) => MevBlockerTransportError::pre_send(msg),
+                    MevBlockerWsSendError::Timeout(msg) => MevBlockerTransportError::timeout(msg),
+                    MevBlockerWsSendError::PostSendUnknown(msg) => {
+                        MevBlockerTransportError::post_send_unknown(msg)
+                    }
+                })
+        })
+    }
 }
 
 /// Stage 6.5 P0-2 fail-fast preflight guard (`C13.1`):
@@ -2767,35 +2866,9 @@ pub fn build_production_wave_sink_with_env(
     for &channel in &dedup_channels {
         match channel {
             WaveChannelKind::BuilderBundle => {
-                let flashbots_url = env
-                    .get("FLASHBOTS_RELAY_URL")
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "https://relay.flashbots.net".to_string());
-                let titan_url = env
-                    .get("TITAN_RELAY_URL")
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "https://eu.rpc.titanbuilder.xyz".to_string());
-                let beaver_url = env
-                    .get("BEAVERBUILD_RELAY_URL")
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "https://rpc.beaverbuild.org".to_string());
-                let rsync_url = env
-                    .get("RSYNC_RELAY_URL")
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "https://rsync-builder.xyz".to_string());
-                let mut endpoints = vec![
-                    BuilderEndpointConfig::flashbots(flashbots_url),
-                    BuilderEndpointConfig::titan(titan_url),
-                    BuilderEndpointConfig::beaverbuild(beaver_url),
-                    BuilderEndpointConfig::rsync(rsync_url),
-                ];
-                if let Some(bombora_url) = env.get("BOMBORA_RELAY_URL") {
-                    let trimmed = bombora_url.trim();
-                    if !trimmed.is_empty() {
-                        endpoints.push(BuilderEndpointConfig::bombora(trimmed));
-                    }
-                }
-                routes.push(ChannelRouteConfig::builder_bundle(endpoints));
+                routes.push(ChannelRouteConfig::builder_bundle(
+                    resolve_default_builder_endpoints_from_env(env),
+                ));
             }
             WaveChannelKind::MevShare => {
                 routes.push(build_mev_share_channel_route(env, false)?);
@@ -2831,8 +2904,14 @@ pub fn build_production_wave_sink_with_env(
     }
 
     let telemetry_for_receipts = Arc::clone(&boot.telemetry);
+    let mev_blocker_transport: Arc<dyn MevBlockerBundleTransport> =
+        Arc::new(SharedMevBlockerWsTransport {
+            sender_slot: Arc::clone(&boot.shared_mev_blocker_ws_sender),
+        });
     let sink = LiveMultiChannelWaveSink::new_multi_channel(routes, boot.safety_config.clone())?
         .with_signer_private_key(signer_pk)
+        .with_mev_blocker_transport(mev_blocker_transport)
+        .with_ofa_target_block_span(cfg.ofa_target_block_span)
         .with_quote_validator(validator)
         .with_safety_state(safety_state)
         .with_followup(followup)
@@ -3498,6 +3577,10 @@ pub fn build_production_orderflow_feed_with_r2_and_env(
                                 },
                                 Arc::clone(&boot.clock),
                             )?;
+                            *boot
+                                .shared_mev_blocker_ws_sender
+                                .write()
+                                .unwrap_or_else(|p| p.into_inner()) = Some(feed.bundle_sender());
                             builder = builder.add_feed(Box::new(feed));
                             wired_streams.push("MevBlocker".to_string());
                         } else {
@@ -12501,13 +12584,20 @@ pub struct ProductionRuntimeComponents {
 }
 
 fn resolve_overlay_dispatch_policy_from_env(env: &dyn EnvSource) -> OverlayDispatchPolicy {
-    let allow_ofa_fanout_for_mev_blocker = env
-        .get("MEV_ALLOW_OFA_FANOUT_MEV_BLOCKER")
-        .map(|v| {
+    // R1-P0-1: Default Pass B MEV-Blocker OFA fanout to `true` when unset/blank while preserving
+    // explicit `=0`/`=false` opt-out, strict `target_channels=[MevBlocker]`, +20% boost floor,
+    // `MevBlockerAbCircuitBreaker`, and 0 victim leak to Titan.
+    let allow_ofa_fanout_for_mev_blocker = match env.get("MEV_ALLOW_OFA_FANOUT_MEV_BLOCKER") {
+        None => true,
+        Some(v) => {
             let norm = v.trim().to_ascii_lowercase();
-            norm == "1" || norm == "true"
-        })
-        .unwrap_or(false);
+            if norm.is_empty() {
+                true
+            } else {
+                norm == "1" || norm == "true"
+            }
+        }
+    };
     let mev_blocker_min_boost_bps = env
         .get("MEV_BLOCKER_MIN_BOOST_BPS")
         .and_then(|v| v.trim().parse::<u64>().ok())
@@ -17040,6 +17130,7 @@ mod tests {
             },
             snapshots,
             shared_head_block: Arc::new(AtomicU64::new(26_708_683)),
+            shared_mev_blocker_ws_sender: Arc::new(RwLock::new(None)),
             telemetry: Arc::clone(&telemetry),
             clock,
         };
@@ -24331,21 +24422,21 @@ mod tests {
 
     #[test]
     fn c13_1_mev_blocker_default_url_is_searchers_endpoint() {
-        // 1. Default (unset or whitespace-only) MUST be `https://searchers.mevblocker.io`.
+        // 1. Default (unset or whitespace-only) MUST be `wss://searchers.mevblocker.io` (R1-P0-1).
         let default_url = resolve_mev_blocker_rpc_url(&MapEnv::default());
-        assert_eq!(default_url, "https://searchers.mevblocker.io");
-        assert_eq!(DEFAULT_MEV_BLOCKER_RPC_URL, "https://searchers.mevblocker.io");
+        assert_eq!(default_url, "wss://searchers.mevblocker.io");
+        assert_eq!(DEFAULT_MEV_BLOCKER_RPC_URL, "wss://searchers.mevblocker.io");
         assert_channel_endpoint_allowed(
             PrivateChannelEndpointKind::MevBlocker,
             &default_url,
             false,
         )
-        .expect("https://searchers.mevblocker.io must be allowed in MevBlocker allowlist");
+        .expect("wss://searchers.mevblocker.io must be allowed in MevBlocker allowlist");
 
         let blank_env = MapEnv::default().with("MEV_BLOCKER_RPC_URL", "   ");
         assert_eq!(
             resolve_mev_blocker_rpc_url(&blank_env),
-            "https://searchers.mevblocker.io"
+            "wss://searchers.mevblocker.io"
         );
 
         // 2. Explicit `MEV_BLOCKER_RPC_URL` override is preserved cleanly (with whitespace trimmed).
@@ -25088,7 +25179,6 @@ mod tests {
             vec![
                 "flashbots",
                 "beaverbuild.org",
-                "rsync",
                 "Titan",
                 "builder0x69",
                 "f1b.io"
@@ -25144,15 +25234,26 @@ mod tests {
 
     #[test]
     fn wave2_overlay_dispatch_policy_env_defaults_fail_closed() {
+        // R1-P0-1: Unset default activates MEV-Blocker Pass B with +20% boost floor preserved.
         let default_policy = resolve_overlay_dispatch_policy_from_env(&MapEnv::default());
-        assert!(!default_policy.allow_ofa_fanout_for_mev_blocker);
+        assert!(default_policy.allow_ofa_fanout_for_mev_blocker);
         assert_eq!(
             default_policy.mev_blocker_min_boost_bps,
             DEFAULT_MEV_BLOCKER_MIN_BOOST_BPS
         );
         assert_eq!(resolve_pass_b_max_hops_from_env(&MapEnv::default(), 6), 6);
 
-        // Non-explicit values stay fail-closed `false`.
+        // Explicit `=0` / `=false` opt-out disables MEV-Blocker Pass B cleanly.
+        for opt_out_val in ["0", "false", "FALSE"] {
+            let opt_out = MapEnv::default().with("MEV_ALLOW_OFA_FANOUT_MEV_BLOCKER", opt_out_val);
+            assert!(
+                !resolve_overlay_dispatch_policy_from_env(&opt_out)
+                    .allow_ofa_fanout_for_mev_blocker,
+                "explicit MEV_ALLOW_OFA_FANOUT_MEV_BLOCKER={opt_out_val} must disable Pass B"
+            );
+        }
+
+        // Non-explicit fuzzy values stay fail-closed `false`.
         let fuzzy = MapEnv::default().with("MEV_ALLOW_OFA_FANOUT_MEV_BLOCKER", "yes");
         assert!(!resolve_overlay_dispatch_policy_from_env(&fuzzy).allow_ofa_fanout_for_mev_blocker);
 
@@ -25165,5 +25266,141 @@ mod tests {
         assert!(p.allow_ofa_fanout_for_mev_blocker);
         assert_eq!(p.mev_blocker_min_boost_bps, 2_500);
         assert_eq!(resolve_pass_b_max_hops_from_env(&opt_in, 6), 5);
+    }
+
+    #[test]
+    fn c14_2_default_builders_drop_dead_rsync_and_include_buildernet() {
+        // 1. Default public-bundle fanout MUST drop dead `rsync-builder.xyz` and include BuilderNet.
+        let defaults = resolve_default_builder_endpoints_from_env(&MapEnv::default());
+        let names: Vec<&str> = defaults.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["titan", "beaverbuild", "flashbots", "buildernet"]
+        );
+        assert!(
+            defaults
+                .iter()
+                .all(|e| !e.name.eq_ignore_ascii_case("rsync") && !e.url.contains("rsync-builder.xyz")),
+            "dead rsync-builder.xyz must NEVER be in default builder fanout: {defaults:?}"
+        );
+        let bn = defaults
+            .iter()
+            .find(|e| e.name == "buildernet")
+            .expect("buildernet endpoint present");
+        assert_eq!(bn.url, "https://rpc.buildernet.org");
+        assert!(bn.auth_signer, "BuilderNet requires Flashbots auth signing");
+        assert!(bn.supports_cancel);
+        assert!(bn.supports_replacement_uuid);
+        assert!(bn.supports_reverting_tx_hashes);
+        assert!(!bn.is_titan);
+
+        // 2. Explicit `RSYNC_RELAY_URL` opt-in & `BUILDERNET_RELAY_URL` override are honored.
+        let custom_env = MapEnv::default()
+            .with("RSYNC_RELAY_URL", "https://custom-rsync.example")
+            .with("BUILDERNET_RELAY_URL", "https://custom.buildernet.org")
+            .with("BOMBORA_RELAY_URL", "https://rpc.bombora.build");
+        let custom = resolve_default_builder_endpoints_from_env(&custom_env);
+        let custom_names: Vec<&str> = custom.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            custom_names,
+            vec![
+                "titan",
+                "beaverbuild",
+                "flashbots",
+                "buildernet",
+                "rsync",
+                "bombora"
+            ]
+        );
+        assert_eq!(
+            custom
+                .iter()
+                .find(|e| e.name == "buildernet")
+                .map(|e| e.url.as_str()),
+            Some("https://custom.buildernet.org")
+        );
+        assert_eq!(
+            custom
+                .iter()
+                .find(|e| e.name == "rsync")
+                .map(|e| e.url.as_str()),
+            Some("https://custom-rsync.example")
+        );
+
+        // 3. Default MEV-Share `privacy.builders` is also clean of dead `rsync`.
+        let ms_route =
+            build_mev_share_channel_route(&MapEnv::default(), false).expect("mev-share route");
+        assert!(
+            !ms_route
+                .mev_share_privacy_builders
+                .iter()
+                .any(|b| b.eq_ignore_ascii_case("rsync")),
+            "MEV-Share default privacy.builders must exclude dead rsync: {:?}",
+            ms_route.mev_share_privacy_builders
+        );
+        assert!(ms_route
+            .mev_share_privacy_builders
+            .iter()
+            .any(|b| b == "flashbots"));
+        assert!(ms_route
+            .mev_share_privacy_builders
+            .iter()
+            .any(|b| b == "Titan"));
+        assert!(ms_route
+            .mev_share_privacy_builders
+            .iter()
+            .any(|b| b == "beaverbuild.org"));
+    }
+
+    #[test]
+    fn c14_2_shared_mev_blocker_ws_transport_bridges_feed_to_live_sink() {
+        let sender_slot: Arc<RwLock<Option<MevBlockerWsSender>>> = Arc::new(RwLock::new(None));
+        let transport: Arc<dyn MevBlockerBundleTransport> =
+            Arc::new(SharedMevBlockerWsTransport {
+                sender_slot: Arc::clone(&sender_slot),
+            });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("tokio rt");
+
+        // 1. Before MevBlockerOrderflowFeed populates the shared slot -> definite pre-send error.
+        let err_unconnected = rt
+            .block_on(transport.send_json_rpc(
+                2,
+                r#"{"jsonrpc":"2.0","id":2,"method":"eth_sendBundle","params":[]}"#.to_string(),
+                Duration::from_millis(500),
+            ))
+            .expect_err("unconnected slot must fail closed");
+        assert!(!err_unconnected.post_send_unknown);
+        assert!(err_unconnected
+            .message
+            .contains("mev_blocker_ws_transport_unconnected"));
+
+        // 2. Populating slot with `feed.bundle_sender()` wires directly into `SharedMevBlockerWsTransport`.
+        let clock: Arc<dyn RuntimeClock> = Arc::new(mev_contracts::VirtualClock::new(1_798_500_000_000));
+        let feed = MevBlockerOrderflowFeed::new(
+            MevBlockerFeedConfig {
+                endpoint_url: DEFAULT_MEV_BLOCKER_WS_URL.to_string(),
+                api_key: "test-key-bridge-12345678".to_string(),
+                ..MevBlockerFeedConfig::default()
+            },
+            clock,
+        )
+        .expect("construct feed");
+        *sender_slot.write().unwrap_or_else(|p| p.into_inner()) = Some(feed.bundle_sender());
+
+        // Not started/connected yet -> definite pre-send `mev_blocker_ws_disconnected` (zero secret leak).
+        let err_disc = rt
+            .block_on(transport.send_json_rpc(
+                3,
+                r#"{"jsonrpc":"2.0","id":3,"method":"eth_sendBundle","params":[]}"#.to_string(),
+                Duration::from_millis(500),
+            ))
+            .expect_err("disconnected feed must fail closed pre-send");
+        assert!(!err_disc.post_send_unknown);
+        assert!(err_disc.message.contains("mev_blocker_ws_disconnected"));
+        assert!(!err_disc.message.contains("test-key-bridge-12345678"));
     }
 }

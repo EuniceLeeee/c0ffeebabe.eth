@@ -43,10 +43,10 @@ use mev_streams::orderflow::{
     assert_mev_blocker_endpoint_allowed, assert_mev_share_endpoint_allowed,
     assert_servo_endpoint_allowed, parse_pending_tx_payload, ClaimFeedConfig, ClaimLogTriggerEvent,
     ClaimOrderflowFeed, ClaimTargetRegistration, MevBlockerFeedConfig, MevBlockerOrderflowFeed,
-    MevShareFeedConfig, MevShareOrderflowFeed, OrderflowPayloadSidecarRecord,
-    PublicMempoolFeedConfig, PublicMempoolOrderflowFeed, ReplayOrderflowFeed,
-    ReplayOrderflowOptions, ServoFeedConfig, ServoOrderflowFeed, StateStreamFeedConfig,
-    StateStreamOrderflowFeed, UnifiedOrderflowFeed,
+    MevBlockerWsSendError, MevShareFeedConfig, MevShareOrderflowFeed,
+    OrderflowPayloadSidecarRecord, PublicMempoolFeedConfig, PublicMempoolOrderflowFeed,
+    ReplayOrderflowFeed, ReplayOrderflowOptions, ServoFeedConfig, ServoOrderflowFeed,
+    StateStreamFeedConfig, StateStreamOrderflowFeed, UnifiedOrderflowFeed,
 };
 use mev_streams::state_stream_codec::QuoteSnapshotRejectReason;
 use mev_streams::ws_stream::{
@@ -2309,4 +2309,389 @@ async fn astra_r2_g03_canonical_orderflow_payload_record_roundtrip_all_five_payl
     }
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+// ============================================================================
+// C14.2 Regression Tests: MEV-Blocker Bidirectional WSS + MEV-Share Full Tx Preservation
+// ============================================================================
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c14_2_mev_blocker_bidirectional_wss_send_and_cancel_bundle() {
+    let td = TempDir::new("c14-2-mb-wss");
+    let (ca_pem, scfg) = generate_loopback_tls_material(&td.path);
+
+    let listener = StdTcpListener::bind("127.0.0.1:0").expect("bind tls wss listener");
+    let port = listener.local_addr().expect("addr").port();
+    let secret_api_key = "mb_super_secret_api_key_9876543210";
+    let victim_hash = format!("{:#x}", B256::repeat_byte(0xab));
+    let raw_backrun_tx = "0x02f86c0101843b9aca008504a817c8008252089411111111111111111111111111111111111111118080c001a01111111111111111111111111111111111111111111111111111111111111111a02222222222222222222222222222222222222222222222222222222222222222";
+    let expected_uuid_1 = "11111111-2222-5333-8444-555555555555";
+    let expected_uuid_2 = "66666666-7777-5888-8999-aaaaaaaaaaaa";
+
+    let ping_rtt_us = Arc::new(AtomicU64::new(u64::MAX));
+    let ping_rtt_us_srv = Arc::clone(&ping_rtt_us);
+    let sub_verified = Arc::new(AtomicBool::new(false));
+    let sub_verified_srv = Arc::clone(&sub_verified);
+    let send_frames = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let send_frames_srv = Arc::clone(&send_frames);
+    let cancel_frames = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
+    let cancel_frames_srv = Arc::clone(&cancel_frames);
+
+    let srv_thread = thread::spawn(move || {
+        let Ok((tcp, _)) = listener.accept() else {
+            return;
+        };
+        let _ = tcp.set_nodelay(true);
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
+        let Ok(conn) = rustls::ServerConnection::new(scfg) else {
+            return;
+        };
+        let Ok(mut ws) =
+            tokio_tungstenite::tungstenite::accept(rustls::StreamOwned::new(conn, tcp))
+        else {
+            return;
+        };
+
+        // 1. Authenticate via `eth_subscribe([api_key])`.
+        let Ok(Message::Text(sub_txt)) = ws.read() else {
+            return;
+        };
+        let sub_val: Value = serde_json::from_str(sub_txt.as_str()).expect("sub json");
+        assert_eq!(sub_val["method"].as_str(), Some("eth_subscribe"));
+        assert_eq!(sub_val["params"][0].as_str(), Some(secret_api_key));
+        sub_verified_srv.store(true, Ordering::Release);
+        ws.send(Message::Text(
+            json!({"jsonrpc": "2.0", "id": 1, "result": "0xsub_c14_2"}).to_string().into(),
+        ))
+        .expect("send sub ack");
+        ws.flush().expect("flush sub ack");
+
+        // 2. Verify immediate RFC 6455 Ping -> Pong (< 5 ms).
+        let ping_payload = b"c14-2-ping-check".to_vec();
+        let t0 = Instant::now();
+        ws.send(Message::Ping(ping_payload.clone().into()))
+            .expect("send ping");
+        ws.flush().expect("flush ping");
+        let Ok(Message::Pong(pong_payload)) = ws.read() else {
+            panic!("expected Pong frame");
+        };
+        let rtt = u64::try_from(t0.elapsed().as_micros()).unwrap_or(u64::MAX);
+        assert_eq!(pong_payload.as_ref(), ping_payload.as_slice());
+        ping_rtt_us_srv.store(rtt, Ordering::Release);
+
+        // 3. Emit an inbound `eth_subscription` hint to verify read loop still delivers orderflow.
+        ws.send(Message::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "method": "eth_subscription",
+                "params": {
+                    "subscription": "0xsub_c14_2",
+                    "result": {
+                        "hash": format!("{:#x}", B256::repeat_byte(0xcd)),
+                        "to": "0x1111111111111111111111111111111111111111",
+                        "gas": "0x30d40"
+                    }
+                }
+            })
+            .to_string()
+            .into(),
+        ))
+        .expect("send hint");
+        ws.flush().expect("flush hint");
+
+        // 4. Receive TWO concurrent `eth_sendBundle` requests and reply OUT-OF-ORDER to prove
+        //    strict JSON-RPC `id -> oneshot` correlation!
+        let Ok(Message::Text(req1_txt)) = ws.read() else {
+            panic!("expected first eth_sendBundle");
+        };
+        let Ok(Message::Text(req2_txt)) = ws.read() else {
+            panic!("expected second eth_sendBundle");
+        };
+        assert!(!req1_txt.contains(secret_api_key), "API key must never appear in eth_sendBundle");
+        assert!(!req2_txt.contains(secret_api_key), "API key must never appear in eth_sendBundle");
+        let req1: Value = serde_json::from_str(req1_txt.as_str()).expect("req1 json");
+        let req2: Value = serde_json::from_str(req2_txt.as_str()).expect("req2 json");
+        send_frames_srv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend([req1.clone(), req2.clone()]);
+        let id1 = req1["id"].as_u64().expect("id1");
+        let id2 = req2["id"].as_u64().expect("id2");
+        assert_ne!(id1, id2);
+        // Reply id2 FIRST, then id1!
+        let bh1 = format!("0x{:064x}", id1);
+        let bh2 = format!("0x{:064x}", id2);
+        ws.send(Message::Text(
+            json!({"jsonrpc": "2.0", "id": id2, "result": bh2}).to_string().into(),
+        ))
+        .expect("send resp2");
+        ws.send(Message::Text(
+            json!({"jsonrpc": "2.0", "id": id1, "result": bh1}).to_string().into(),
+        ))
+        .expect("send resp1");
+        ws.flush().expect("flush sendBundle replies");
+
+        // 5. Receive `eth_cancelBundle` and reply `result: 200`.
+        let Ok(Message::Text(cancel_txt)) = ws.read() else {
+            panic!("expected eth_cancelBundle");
+        };
+        let cancel_val: Value = serde_json::from_str(cancel_txt.as_str()).expect("cancel json");
+        cancel_frames_srv
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(cancel_val.clone());
+        let cancel_id = cancel_val["id"].as_u64().expect("cancel id");
+        ws.send(Message::Text(
+            json!({"jsonrpc": "2.0", "id": cancel_id, "result": 200}).to_string().into(),
+        ))
+        .expect("send cancel reply");
+        ws.flush().expect("flush cancel reply");
+
+        // 6. Receive one RPC that echoes the API key in an error message -> client MUST scrub it!
+        let Ok(Message::Text(leak_txt)) = ws.read() else {
+            panic!("expected scrub check rpc");
+        };
+        let leak_val: Value = serde_json::from_str(leak_txt.as_str()).expect("leak json");
+        let leak_id = leak_val["id"].as_u64().expect("leak id");
+        ws.send(Message::Text(
+            json!({
+                "jsonrpc": "2.0",
+                "id": leak_id,
+                "error": {"code": -32000, "message": format!("rejected for {secret_api_key}")}
+            })
+            .to_string()
+            .into(),
+        ))
+        .expect("send error reply");
+        ws.flush().expect("flush error reply");
+
+        // 7. Receive one final RPC and immediately close socket WITHOUT replying -> clean
+        //    disconnect error propagation!
+        let _ = ws.read();
+        let _ = ws.close(None);
+    });
+
+    let clock: Arc<dyn RuntimeClock> = Arc::new(VirtualClock::new(1_798_500_000_000));
+    let mut feed = MevBlockerOrderflowFeed::new(
+        MevBlockerFeedConfig {
+            endpoint_url: format!("wss://127.0.0.1:{port}"),
+            api_key: secret_api_key.to_string(),
+            allow_localhost_for_tests: true,
+            custom_tls_ca_pem: Some(ca_pem),
+            reconnect_base_ms: 500,
+            reconnect_max_ms: 500,
+            ..MevBlockerFeedConfig::default()
+        },
+        Arc::clone(&clock),
+    )
+    .expect("construct MevBlockerOrderflowFeed");
+    let sender = feed.bundle_sender();
+    assert!(
+        !format!("{sender:?}").contains(secret_api_key),
+        "Debug formatting of MevBlockerWsSender must NEVER leak API key"
+    );
+
+    feed.start().expect("start feed");
+
+    // Wait for TLS handshake, eth_subscribe, Ping->Pong, and inbound hint event!
+    let hint_ev = tokio::time::timeout(Duration::from_secs(4), feed.next_event(clock.as_ref()))
+        .await
+        .expect("hint timeout")
+        .expect("hint event");
+    assert!(matches!(
+        hint_ev.payload,
+        OrderflowPayload::MevBlocker { tx_hash, .. } if tx_hash == B256::repeat_byte(0xcd)
+    ));
+    assert!(sub_verified.load(Ordering::Acquire));
+    assert!(sender.is_connected());
+    let measured_rtt_us = ping_rtt_us.load(Ordering::Acquire);
+    assert!(
+        measured_rtt_us < 5_000,
+        "RFC 6455 Ping->Pong on bidirectional MEV-Blocker WSS exceeded 5 ms: {measured_rtt_us} us"
+    );
+
+    // Send 2 concurrent `eth_sendBundle` calls and verify strict out-of-order response correlation!
+    let txs = vec![victim_hash.clone(), raw_backrun_tx.to_string()];
+    let s1 = sender.clone();
+    let s2 = sender.clone();
+    let txs1 = txs.clone();
+    let txs2 = txs.clone();
+    let (res1, res2) = tokio::join!(
+        s1.send_bundle(&txs1, 26_740_001, Some(expected_uuid_1), Duration::from_secs(3)),
+        s2.send_bundle(&txs2, 26_740_002, Some(expected_uuid_2), Duration::from_secs(3)),
+    );
+    let r1: Value = serde_json::from_str(&res1.expect("send_bundle 1 ok")).expect("r1 json");
+    let r2: Value = serde_json::from_str(&res2.expect("send_bundle 2 ok")).expect("r2 json");
+    let got_id1 = r1["id"].as_u64().expect("r1 id");
+    let got_id2 = r2["id"].as_u64().expect("r2 id");
+    assert_eq!(
+        r1["result"].as_str(),
+        Some(format!("0x{:064x}", got_id1).as_str()),
+        "response 1 must correlate strictly to request 1 id"
+    );
+    assert_eq!(
+        r2["result"].as_str(),
+        Some(format!("0x{:064x}", got_id2).as_str()),
+        "response 2 must correlate strictly to request 2 id"
+    );
+
+    // Send `eth_cancelBundle` over the exact same authenticated WSS stream!
+    let cancel_raw = sender
+        .cancel_bundle(expected_uuid_1, Duration::from_secs(3))
+        .await
+        .expect("cancel_bundle ok");
+    let cancel_resp: Value = serde_json::from_str(&cancel_raw).expect("cancel resp json");
+    assert_eq!(cancel_resp["result"].as_u64(), Some(200));
+
+    // Verify API key scrubbing on server-returned error text!
+    let scrub_raw = sender
+        .cancel_bundle(expected_uuid_2, Duration::from_secs(3))
+        .await
+        .expect("error json returned");
+    assert!(
+        !scrub_raw.contains(secret_api_key),
+        "API key leaked in RPC response: {scrub_raw}"
+    );
+    assert!(scrub_raw.contains("[REDACTED]"), "expected redaction marker: {scrub_raw}");
+
+    // Verify clean disconnect error propagation when socket closes mid-flight!
+    let disc_err = sender
+        .cancel_bundle(expected_uuid_2, Duration::from_secs(3))
+        .await
+        .expect_err("disconnect must propagate error");
+    assert!(
+        matches!(disc_err, MevBlockerWsSendError::PostSendUnknown(_)),
+        "expected PostSendUnknown on mid-flight disconnect, got {disc_err:?}"
+    );
+
+    feed.stop_ingress();
+    let _ = srv_thread.join();
+
+    // Verify wire payloads received by the server!
+    let sends = send_frames.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(sends.len(), 2);
+    for frame in sends.iter() {
+        assert_eq!(frame["method"].as_str(), Some("eth_sendBundle"));
+        assert_eq!(frame["params"][0]["txs"][0].as_str(), Some(victim_hash.as_str()));
+        assert_eq!(frame["params"][0]["txs"][1].as_str(), Some(raw_backrun_tx));
+    }
+    let blocks: BTreeSet<String> = sends
+        .iter()
+        .filter_map(|f| f["params"][0]["blockNumber"].as_str().map(str::to_string))
+        .collect();
+    assert_eq!(
+        blocks,
+        BTreeSet::from([format!("0x{:x}", 26_740_001u64), format!("0x{:x}", 26_740_002u64)])
+    );
+    let cancels = cancel_frames.lock().unwrap_or_else(|e| e.into_inner());
+    assert_eq!(cancels.len(), 1);
+    assert_eq!(cancels[0]["method"].as_str(), Some("eth_cancelBundle"));
+    assert_eq!(
+        cancels[0]["params"][0]["replacementUuid"].as_str(),
+        Some(expected_uuid_1)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn c14_2_mev_share_preserves_txs_calldata_for_r1() {
+    let clock: Arc<dyn RuntimeClock> = Arc::new(VirtualClock::new(1_798_500_001_000));
+    let (ms_url, ms_tx, ms_ready, ms_srv) = spawn_mock_sse_server().await;
+
+    let mut ms_feed = MevShareOrderflowFeed::new(
+        MevShareFeedConfig {
+            sse_url: ms_url,
+            allow_localhost_for_tests: true,
+            ..MevShareFeedConfig::default()
+        },
+        Arc::clone(&clock),
+    )
+    .expect("ms feed");
+    ms_feed.start().expect("start ms");
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !ms_feed.metrics().connected {
+            ms_ready.notified().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("mev-share connected");
+
+    let h_txs = B256::repeat_byte(0x51);
+    let h_top = B256::repeat_byte(0x52);
+    let h_empty_txs = B256::repeat_byte(0x53);
+    let h_logs_only = B256::repeat_byte(0x54);
+
+    // 1. SSE event with non-empty `txs` containing `to` + `callData` + `functionSelector` + `logs`.
+    let _ = ms_tx.send(format!(
+        "data: {{\"hash\":\"{h_txs:#x}\",\"logs\":[{{\"address\":\"0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640\",\"topics\":[],\"data\":\"0x\"}}],\"txs\":[{{\"to\":\"0x7a250d5630b4cf539739df2c5dacb4c659f2488d\",\"functionSelector\":\"0x38ed1739\",\"callData\":\"0x38ed17390000000000000000000000000000000000000000000000000de0b6b3a7640000\"}}]}}\n\n"
+    ));
+    // 2. SSE event with top-level `to` + `callData` (no `txs` array).
+    let _ = ms_tx.send(format!(
+        "data: {{\"hash\":\"{h_top:#x}\",\"to\":\"0xe592427a0aece92de3edee1f18e0157c05861564\",\"callData\":\"0x414bf389deadbeef\"}}\n\n"
+    ));
+    // 3. SSE event with empty `txs: []` -> must keep backward-compatible `logs` JSON array!
+    let _ = ms_tx.send(format!(
+        "data: {{\"hash\":\"{h_empty_txs:#x}\",\"txs\":[],\"logs\":[{{\"address\":\"0x1111111111111111111111111111111111111111\",\"topics\":[],\"data\":\"0x01\"}}]}}\n\n"
+    ));
+    // 4. SSE event with no `txs` and no `to`/`callData` -> must keep backward-compatible `logs` array!
+    let _ = ms_tx.send(format!(
+        "data: {{\"hash\":\"{h_logs_only:#x}\",\"logs\":[{{\"address\":\"0x2222222222222222222222222222222222222222\",\"topics\":[],\"data\":\"0x02\"}}]}}\n\n"
+    ));
+
+    let mut received = BTreeMap::<B256, String>::new();
+    for _ in 0..4 {
+        let ev = tokio::time::timeout(Duration::from_secs(3), ms_feed.next_event(clock.as_ref()))
+            .await
+            .expect("ms event timeout")
+            .expect("ms event");
+        let OrderflowPayload::MevShare {
+            hint_hash,
+            logs_json,
+        } = ev.payload
+        else {
+            panic!("expected MevShare payload");
+        };
+        received.insert(hint_hash, logs_json);
+    }
+
+    // Verify #1 preserves FULL JSON object including `txs`, `callData`, `to`, and `logs`!
+    let v1: Value = serde_json::from_str(&received[&h_txs]).expect("parse v1");
+    assert!(v1.is_object(), "non-empty txs must preserve full JSON object: {v1}");
+    assert_eq!(
+        v1["txs"][0]["to"].as_str(),
+        Some("0x7a250d5630b4cf539739df2c5dacb4c659f2488d")
+    );
+    assert_eq!(
+        v1["txs"][0]["callData"].as_str(),
+        Some("0x38ed17390000000000000000000000000000000000000000000000000de0b6b3a7640000")
+    );
+    assert_eq!(v1["logs"].as_array().map(Vec::len), Some(1));
+
+    // Verify #2 preserves FULL JSON object with top-level `to` and `callData`!
+    let v2: Value = serde_json::from_str(&received[&h_top]).expect("parse v2");
+    assert!(v2.is_object(), "top-level to/callData must preserve full JSON object: {v2}");
+    assert_eq!(
+        v2["to"].as_str(),
+        Some("0xe592427a0aece92de3edee1f18e0157c05861564")
+    );
+    assert_eq!(v2["callData"].as_str(), Some("0x414bf389deadbeef"));
+
+    // Verify #3 and #4 keep backward-compatible JSON array serialization for `logs`!
+    let v3: Value = serde_json::from_str(&received[&h_empty_txs]).expect("parse v3");
+    assert!(v3.is_array(), "empty txs must serialize logs array: {v3}");
+    assert_eq!(
+        v3[0]["address"].as_str(),
+        Some("0x1111111111111111111111111111111111111111")
+    );
+    let v4: Value = serde_json::from_str(&received[&h_logs_only]).expect("parse v4");
+    assert!(v4.is_array(), "absent txs must serialize logs array: {v4}");
+    assert_eq!(
+        v4[0]["address"].as_str(),
+        Some("0x2222222222222222222222222222222222222222")
+    );
+
+    ms_feed.stop_ingress();
+    ms_srv.abort();
 }

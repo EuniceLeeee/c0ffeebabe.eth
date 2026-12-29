@@ -47,23 +47,28 @@ pub use safety::{
 };
 pub use wave_sink::{
     BuilderEndpointConfig, ChannelRouteConfig, DryRunWaveSink, EndpointDispatchOutcome,
-    FnQuoteDependencyValidator, LiveMultiChannelWaveSink, MevBlockerWireMode,
-    PendingWaveSubmission, QuoteDependencyValidator, TimeBoundsQuoteValidator,
-    DEFAULT_ASYNC_DISPATCH_CAPACITY, DEFAULT_LIVE_HTTP_TIMEOUT_MS,
+    FnQuoteDependencyValidator, LiveMultiChannelWaveSink, MevBlockerBundleTransport,
+    MevBlockerTransportError, MevBlockerWireMode, PendingWaveSubmission, QuoteDependencyValidator,
+    TimeBoundsQuoteValidator, DEFAULT_ASYNC_DISPATCH_CAPACITY, DEFAULT_LIVE_HTTP_TIMEOUT_MS,
     DEFAULT_STATE_STREAM_HTTP_TIMEOUT_MS,
 };
 pub use wire_core::{
     assert_channel_endpoint_allowed, build_safe_state_stream_bundle_json_rpc,
-    classify_http_response_ambiguity, classify_submission_receipt,
+    clamp_ofa_target_block_span, classify_http_response_ambiguity, classify_submission_receipt,
     default_mev_share_privacy_builders, default_mev_share_stream_builder_map,
-    encode_builder_cancel_json_rpc, encode_builder_wire_replacement_uuid,
-    encode_mev_blocker_send_bundle_json_rpc, encode_mev_blocker_send_raw_tx_json_rpc,
-    encode_mev_share_send_bundle_json_rpc, encode_mev_share_send_bundle_json_rpc_with_privacy,
+    encode_builder_cancel_json_rpc, encode_builder_cancel_json_rpc_with_id,
+    encode_builder_wire_replacement_uuid, encode_mev_blocker_send_bundle_json_rpc,
+    encode_mev_blocker_send_raw_tx_json_rpc, encode_mev_share_send_bundle_json_rpc,
+    encode_mev_share_send_bundle_json_rpc_with_privacy,
+    encode_mev_share_send_bundle_json_rpc_with_privacy_and_span,
     encode_mev_share_wire_replacement_uuid, encode_servo_send_bundle_json_rpc,
-    encode_servo_wire_replacement_uuid, resolve_mev_share_privacy_builders,
+    encode_servo_wire_replacement_uuid, format_http_error_with_body_snippet,
+    resolve_mev_share_privacy_builders, sanitize_http_error_body_snippet,
     shape_builder_bundle_json_rpc, sign_eip1559_and_flashbots_header, Eip1559SignedTxAndHeader,
     HttpResponseAmbiguityKind, PrivateChannelEndpointKind, ReceiptStatusKind,
     SubmissionReceiptClassification, DEFAULT_MEV_SHARE_PRIVACY_BUILDERS,
+    DEFAULT_OFA_TARGET_BLOCK_SPAN, MAX_HTTP_ERROR_SNIPPET_CHARS, MAX_OFA_TARGET_BLOCK_SPAN,
+    MIN_OFA_TARGET_BLOCK_SPAN,
 };
 
 #[cfg(test)]

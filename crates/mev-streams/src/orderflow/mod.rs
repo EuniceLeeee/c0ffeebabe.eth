@@ -39,7 +39,7 @@ pub use claim::{
 };
 pub use mev_blocker::{
     assert_mev_blocker_endpoint_allowed, MevBlockerFeedConfig, MevBlockerFeedMetrics,
-    MevBlockerOrderflowFeed, DEFAULT_MEV_BLOCKER_WS_URL,
+    MevBlockerOrderflowFeed, MevBlockerWsSendError, MevBlockerWsSender, DEFAULT_MEV_BLOCKER_WS_URL,
 };
 pub use mev_share::{
     assert_mev_share_endpoint_allowed, MevShareFeedConfig, MevShareFeedMetrics,

@@ -47,15 +47,17 @@ use crate::safety::{
 };
 use crate::wire_core::{
     assert_channel_endpoint_allowed, build_safe_state_stream_bundle_json_rpc,
-    build_safe_state_stream_bundle_json_rpc_with_seq, classify_http_response_ambiguity,
-    classify_submission_receipt, default_mev_share_privacy_builders,
-    default_mev_share_stream_builder_map, encode_builder_cancel_json_rpc,
+    build_safe_state_stream_bundle_json_rpc_with_seq, clamp_ofa_target_block_span,
+    classify_http_response_ambiguity, classify_submission_receipt,
+    default_mev_share_privacy_builders, default_mev_share_stream_builder_map,
+    encode_builder_cancel_json_rpc, encode_builder_cancel_json_rpc_with_id,
     encode_builder_wire_replacement_uuid, encode_mev_blocker_send_bundle_json_rpc,
-    encode_mev_blocker_send_raw_tx_json_rpc, encode_mev_share_send_bundle_json_rpc_with_privacy,
+    encode_mev_blocker_send_raw_tx_json_rpc,
+    encode_mev_share_send_bundle_json_rpc_with_privacy_and_span,
     encode_mev_share_wire_replacement_uuid, encode_servo_send_bundle_json_rpc,
-    encode_servo_wire_replacement_uuid, resolve_mev_share_privacy_builders,
-    shape_builder_bundle_json_rpc_with_seq, HttpResponseAmbiguityKind,
-    PrivateChannelEndpointKind,
+    encode_servo_wire_replacement_uuid, format_http_error_with_body_snippet,
+    resolve_mev_share_privacy_builders, shape_builder_bundle_json_rpc_with_seq,
+    HttpResponseAmbiguityKind, PrivateChannelEndpointKind,
 };
 
 /// Default per-request HTTP timeout for live channel calls (milliseconds).
@@ -66,6 +68,52 @@ pub const DEFAULT_STATE_STREAM_HTTP_TIMEOUT_MS: u64 = 350;
 
 /// Default bounded in-flight capacity for non-blocking `mev-submitter-io` wave dispatch (`P1-03`).
 pub const DEFAULT_ASYNC_DISPATCH_CAPACITY: usize = 64;
+
+/// Structured error returned by [`MevBlockerBundleTransport`] preserving R-15 / P1-05 separation
+/// between definite pre-send errors and post-send unknown errors.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MevBlockerTransportError {
+    pub message: String,
+    pub timed_out: bool,
+    pub post_send_unknown: bool,
+}
+
+impl MevBlockerTransportError {
+    pub fn pre_send(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            timed_out: false,
+            post_send_unknown: false,
+        }
+    }
+
+    pub fn timeout(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            timed_out: true,
+            post_send_unknown: true,
+        }
+    }
+
+    pub fn post_send_unknown(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            timed_out: false,
+            post_send_unknown: true,
+        }
+    }
+}
+
+/// Async bidirectional transport for `WaveChannelKind::MevBlocker` JSON-RPC bundle operations
+/// (`eth_sendBundle` & `eth_cancelBundle`) over the authenticated MEV-Blocker WSS stream (`R1-P0-1`).
+pub trait MevBlockerBundleTransport: Send + Sync {
+    fn send_json_rpc<'a>(
+        &'a self,
+        rpc_id: u64,
+        payload_json: String,
+        timeout: Duration,
+    ) -> mev_contracts::BoxFuture<'a, Result<String, MevBlockerTransportError>>;
+}
 
 type AsyncFinalizeHook = Arc<dyn Fn() + Send + Sync>;
 type ReceiptLogger = Arc<dyn Fn(&str) + Send + Sync>;
@@ -924,6 +972,19 @@ impl BuilderEndpointConfig {
         }
     }
 
+    /// BuilderNet (`https://rpc.buildernet.org`) Flashbots-signed `eth_sendBundle` endpoint (`R1-P0-5`).
+    pub fn buildernet(url: impl Into<String>) -> Self {
+        Self {
+            name: "buildernet".to_string(),
+            url: url.into(),
+            auth_signer: true,
+            supports_cancel: true,
+            supports_replacement_uuid: true,
+            supports_reverting_tx_hashes: true,
+            is_titan: false,
+        }
+    }
+
     pub fn bombora(url: impl Into<String>) -> Self {
         Self {
             name: "bombora".to_string(),
@@ -1165,6 +1226,8 @@ pub struct LiveMultiChannelWaveSink {
     allow_localhost_for_tests: bool,
     http_timeout_ms: u64,
     mev_blocker_wire_mode: MevBlockerWireMode,
+    mev_blocker_transport: Option<Arc<dyn MevBlockerBundleTransport>>,
+    ofa_target_block_span: u64,
     state_stream_atomic_mode: bool,
     victim_tx_hashes: Mutex<Vec<String>>,
     victim_raw_tx: Mutex<Option<String>>,
@@ -1216,6 +1279,8 @@ impl LiveMultiChannelWaveSink {
             allow_localhost_for_tests: false,
             http_timeout_ms,
             mev_blocker_wire_mode: MevBlockerWireMode::SendBundle,
+            mev_blocker_transport: None,
+            ofa_target_block_span: 1,
             state_stream_atomic_mode: true,
             victim_tx_hashes: Mutex::new(Vec::new()),
             victim_raw_tx: Mutex::new(None),
@@ -1469,6 +1534,30 @@ impl LiveMultiChannelWaveSink {
         }
         self.mev_blocker_wire_mode = mode;
         self
+    }
+
+    /// Attaches a bidirectional WSS [`MevBlockerBundleTransport`] so `WaveChannelKind::MevBlocker`
+    /// `eth_sendBundle` and `eth_cancelBundle` frames dispatch over the authenticated MEV-Blocker
+    /// WSS stream instead of HTTP POST (`R1-P0-1`).
+    pub fn with_mev_blocker_transport(
+        mut self,
+        transport: Arc<dyn MevBlockerBundleTransport>,
+    ) -> Self {
+        self.mev_blocker_transport = Some(transport);
+        self
+    }
+
+    /// Configures OFA `targetBlockSpan` (`1..=3`, clamped) across OFA channels (`MevShare`,
+    /// `MevBlocker`, `Servo`) (`R1-P0-2`). `1` reproduces exact single-block behavior; `2` covers
+    /// `B` and `B+1`. PropAMM overlay waves remain strictly single-block (`B`).
+    pub fn with_ofa_target_block_span(mut self, span: u64) -> Self {
+        self.ofa_target_block_span = clamp_ofa_target_block_span(span);
+        self
+    }
+
+    /// Returns the configured OFA `targetBlockSpan` (`1..=3`).
+    pub fn ofa_target_block_span(&self) -> u64 {
+        self.ofa_target_block_span
     }
 
     pub fn with_state_stream_atomic_mode(mut self, atomic: bool) -> Self {
@@ -2411,6 +2500,18 @@ impl LiveMultiChannelWaveSink {
             .map(|h| format!("{h:#x}"))
             .collect();
 
+        let has_overlay_stream = ctx
+            .overlay_builder_stream
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        // Finite PropAMM quote overlays are valid strictly for `target_block` (`N+1`).
+        let effective_ofa_span = if has_overlay_stream {
+            1
+        } else {
+            clamp_ofa_target_block_span(self.ofa_target_block_span)
+        };
+
         for route in routes {
             let wire_uuid = self.derive_wire_uuid_for_channel(
                 route.channel,
@@ -2517,10 +2618,11 @@ impl LiveMultiChannelWaveSink {
                         &route.mev_share_privacy_builders,
                         &route.mev_share_stream_builder_map,
                     )?;
-                    let body = encode_mev_share_send_bundle_json_rpc_with_privacy(
+                    let body = encode_mev_share_send_bundle_json_rpc_with_privacy_and_span(
                         &victims,
                         signed_raw_tx_hex,
                         target_block,
+                        effective_ofa_span,
                         Some(&privacy_builders),
                     )?;
                     let flashbots_sig =
@@ -2538,50 +2640,74 @@ impl LiveMultiChannelWaveSink {
                         api_key: None,
                     });
                 }
-                WaveChannelKind::MevBlocker => {
-                    let rpc_id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
-                    let body = match route.mev_blocker_wire_mode {
-                        MevBlockerWireMode::SendRawTransaction => {
-                            encode_mev_blocker_send_raw_tx_json_rpc(rpc_id, signed_raw_tx_hex)?
+                WaveChannelKind::MevBlocker => match route.mev_blocker_wire_mode {
+                    MevBlockerWireMode::SendRawTransaction => {
+                        let rpc_id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
+                        let body =
+                            encode_mev_blocker_send_raw_tx_json_rpc(rpc_id, signed_raw_tx_hex)?;
+                        reqs.push(ChannelHttpRequest {
+                            channel: WaveChannelKind::MevBlocker,
+                            endpoint_name: "mev-blocker".to_string(),
+                            url: route.endpoint_url.clone(),
+                            body,
+                            expected_rpc_id: rpc_id as i64,
+                            is_titan: false,
+                            is_cancel_rpc: false,
+                            replacement_seq_number: None,
+                            flashbots_signature: None,
+                            api_key: route.api_key.clone().or_else(|| self.api_key.clone()),
+                        });
+                    }
+                    MevBlockerWireMode::SendBundle => {
+                        let mut txs = if !ctx_victim_raw_hexes.is_empty() {
+                            ctx_victim_raw_hexes.clone()
+                        } else if !ctx_victim_hash_hexes.is_empty() {
+                            ctx_victim_hash_hexes.clone()
+                        } else {
+                            lock_unpoisoned(&self.victim_tx_hashes).clone()
+                        };
+                        if txs.is_empty() && route.require_victim_context {
+                            return Err(
+                                "mev_blocker_bundle_missing_victim_tx: SendBundle requires victim raw tx or hash"
+                                    .to_string(),
+                            );
                         }
-                        MevBlockerWireMode::SendBundle => {
-                            let mut txs = if !ctx_victim_raw_hexes.is_empty() {
-                                ctx_victim_raw_hexes.clone()
-                            } else if !ctx_victim_hash_hexes.is_empty() {
-                                ctx_victim_hash_hexes.clone()
+                        txs.push(signed_raw_tx_hex.to_string());
+                        let api_key = route.api_key.clone().or_else(|| self.api_key.clone());
+                        for offset in 0..effective_ofa_span {
+                            let rpc_id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
+                            let blk = target_block.saturating_add(offset);
+                            let span_wire_uuid = if offset == 0 {
+                                wire_uuid.clone()
                             } else {
-                                lock_unpoisoned(&self.victim_tx_hashes).clone()
+                                self.derive_wire_uuid_for_channel(
+                                    WaveChannelKind::MevBlocker,
+                                    &format!("{logical_replacement_uuid}:span+{offset}"),
+                                    cancel_gen,
+                                )
                             };
-                            if txs.is_empty() && route.require_victim_context {
-                                return Err(
-                                    "mev_blocker_bundle_missing_victim_tx: SendBundle requires victim raw tx or hash"
-                                        .to_string(),
-                                );
-                            }
-                            txs.push(signed_raw_tx_hex.to_string());
-                            encode_mev_blocker_send_bundle_json_rpc(
+                            let body = encode_mev_blocker_send_bundle_json_rpc(
                                 rpc_id,
                                 &txs,
-                                target_block,
-                                Some(&wire_uuid),
-                            )?
+                                blk,
+                                Some(&span_wire_uuid),
+                            )?;
+                            reqs.push(ChannelHttpRequest {
+                                channel: WaveChannelKind::MevBlocker,
+                                endpoint_name: "mev-blocker".to_string(),
+                                url: route.endpoint_url.clone(),
+                                body,
+                                expected_rpc_id: rpc_id as i64,
+                                is_titan: false,
+                                is_cancel_rpc: false,
+                                replacement_seq_number: None,
+                                flashbots_signature: None,
+                                api_key: api_key.clone(),
+                            });
                         }
-                    };
-                    reqs.push(ChannelHttpRequest {
-                        channel: WaveChannelKind::MevBlocker,
-                        endpoint_name: "mev-blocker".to_string(),
-                        url: route.endpoint_url.clone(),
-                        body,
-                        expected_rpc_id: rpc_id as i64,
-                        is_titan: false,
-                        is_cancel_rpc: false,
-                        replacement_seq_number: None,
-                        flashbots_signature: None,
-                        api_key: route.api_key.clone().or_else(|| self.api_key.clone()),
-                    });
-                }
+                    }
+                },
                 WaveChannelKind::Servo => {
-                    let rpc_id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
                     let victims = if !ctx_victim_raw_hexes.is_empty() {
                         ctx_victim_raw_hexes.clone()
                     } else if !ctx_victim_hash_hexes.is_empty() {
@@ -2607,25 +2733,38 @@ impl LiveMultiChannelWaveSink {
                             "servo_missing_api_key: SERVO channel requires API key".to_string()
                         );
                     }
-                    let body = encode_servo_send_bundle_json_rpc(
-                        rpc_id,
-                        &victims,
-                        signed_raw_tx_hex,
-                        target_block,
-                        Some(&wire_uuid),
-                    )?;
-                    reqs.push(ChannelHttpRequest {
-                        channel: WaveChannelKind::Servo,
-                        endpoint_name: "servo".to_string(),
-                        url: route.endpoint_url.clone(),
-                        body,
-                        expected_rpc_id: rpc_id as i64,
-                        is_titan: false,
-                        is_cancel_rpc: false,
-                        replacement_seq_number: None,
-                        flashbots_signature: None,
-                        api_key,
-                    });
+                    for offset in 0..effective_ofa_span {
+                        let rpc_id = self.next_rpc_id.fetch_add(1, Ordering::Relaxed);
+                        let blk = target_block.saturating_add(offset);
+                        let span_wire_uuid = if offset == 0 {
+                            wire_uuid.clone()
+                        } else {
+                            self.derive_wire_uuid_for_channel(
+                                WaveChannelKind::Servo,
+                                &format!("{logical_replacement_uuid}:span+{offset}"),
+                                cancel_gen,
+                            )
+                        };
+                        let body = encode_servo_send_bundle_json_rpc(
+                            rpc_id,
+                            &victims,
+                            signed_raw_tx_hex,
+                            blk,
+                            Some(&span_wire_uuid),
+                        )?;
+                        reqs.push(ChannelHttpRequest {
+                            channel: WaveChannelKind::Servo,
+                            endpoint_name: "servo".to_string(),
+                            url: route.endpoint_url.clone(),
+                            body,
+                            expected_rpc_id: rpc_id as i64,
+                            is_titan: false,
+                            is_cancel_rpc: false,
+                            replacement_seq_number: None,
+                            flashbots_signature: None,
+                            api_key: api_key.clone(),
+                        });
+                    }
                 }
                 WaveChannelKind::DryRun => {
                     return Err(
@@ -2756,7 +2895,14 @@ impl LiveMultiChannelWaveSink {
         };
         let mut secrets = self.collect_api_key_secrets(&prep.routes);
         secrets.push(prep.private_key_hex.clone());
-        let outcomes = dispatch_http_requests(self.http_client.clone(), reqs, secrets).await;
+        let outcomes = dispatch_http_requests(
+            self.http_client.clone(),
+            self.mev_blocker_transport.clone(),
+            self.http_timeout_ms,
+            reqs,
+            secrets,
+        )
+        .await;
         self.finalize_dispatch_outcomes(candidate, prep, &outcomes, clock)
     }
 
@@ -2887,19 +3033,48 @@ impl LiveMultiChannelWaveSink {
                         &route.endpoint_url,
                         self.allow_localhost_for_tests,
                     )?;
-                    let body = encode_builder_cancel_json_rpc(&wire_uuid)?;
-                    cancel_reqs.push(ChannelHttpRequest {
-                        channel: WaveChannelKind::MevBlocker,
-                        endpoint_name: "mev-blocker".to_string(),
-                        url: route.endpoint_url.clone(),
-                        body,
-                        expected_rpc_id: 1,
-                        is_titan: false,
-                        is_cancel_rpc: true,
-                        replacement_seq_number: None,
-                        flashbots_signature: None,
-                        api_key: route.api_key.clone().or_else(|| self.api_key.clone()),
-                    });
+                    let has_overlay = overlay_builder_stream
+                        .map(str::trim)
+                        .is_some_and(|s| !s.is_empty());
+                    let effective_cancel_span = if has_overlay
+                        || route.mev_blocker_wire_mode != MevBlockerWireMode::SendBundle
+                    {
+                        1
+                    } else {
+                        clamp_ofa_target_block_span(self.ofa_target_block_span)
+                    };
+                    let use_unique_ws_id =
+                        self.mev_blocker_transport.is_some() || is_ws_url(&route.endpoint_url);
+                    let api_key = route.api_key.clone().or_else(|| self.api_key.clone());
+                    for offset in 0..effective_cancel_span {
+                        let cancel_uuid = if offset == 0 {
+                            wire_uuid.clone()
+                        } else {
+                            self.derive_wire_uuid_for_channel(
+                                WaveChannelKind::MevBlocker,
+                                &format!("{}:span+{offset}", active.logical_replacement_uuid),
+                                active.cancel_gen,
+                            )
+                        };
+                        let rpc_id = if use_unique_ws_id {
+                            self.next_rpc_id.fetch_add(1, Ordering::Relaxed)
+                        } else {
+                            1
+                        };
+                        let body = encode_builder_cancel_json_rpc_with_id(rpc_id, &cancel_uuid)?;
+                        cancel_reqs.push(ChannelHttpRequest {
+                            channel: WaveChannelKind::MevBlocker,
+                            endpoint_name: "mev-blocker".to_string(),
+                            url: route.endpoint_url.clone(),
+                            body,
+                            expected_rpc_id: rpc_id as i64,
+                            is_titan: false,
+                            is_cancel_rpc: true,
+                            replacement_seq_number: None,
+                            flashbots_signature: None,
+                            api_key: api_key.clone(),
+                        });
+                    }
                 }
                 // MEV-Share & SERVO 2.0 do not support eth_cancelBundle; evict local tracking & bump cancel_gen.
                 WaveChannelKind::MevShare | WaveChannelKind::Servo | WaveChannelKind::DryRun => {}
@@ -3108,8 +3283,14 @@ impl LiveMultiChannelWaveSink {
             )?;
             let mut secrets = self.collect_api_key_secrets(&routes);
             secrets.push(pk);
-            let outcomes =
-                dispatch_http_requests(self.http_client.clone(), http_reqs, secrets).await;
+            let outcomes = dispatch_http_requests(
+                self.http_client.clone(),
+                self.mev_blocker_transport.clone(),
+                self.http_timeout_ms,
+                http_reqs,
+                secrets,
+            )
+            .await;
             return self.finalize_replacement_outcomes(
                 req,
                 repl,
@@ -3155,8 +3336,14 @@ impl LiveMultiChannelWaveSink {
 
         let mut secrets = self.collect_api_key_secrets(&routes);
         secrets.push(pk);
-        let outcomes =
-            dispatch_http_requests(self.http_client.clone(), cancel_reqs, secrets).await;
+        let outcomes = dispatch_http_requests(
+            self.http_client.clone(),
+            self.mev_blocker_transport.clone(),
+            self.http_timeout_ms,
+            cancel_reqs,
+            secrets,
+        )
+        .await;
         self.finalize_cancel_outcomes(req, &outcomes)
     }
 
@@ -3277,6 +3464,8 @@ impl LiveMultiChannelWaveSink {
         );
 
         let client = self.http_client.clone();
+        let mev_blocker_transport = self.mev_blocker_transport.clone();
+        let timeout_ms = self.http_timeout_ms;
         let mut secrets = self.collect_api_key_secrets(&prep.routes);
         secrets.push(prep.private_key_hex.clone());
         let order_state = Arc::clone(&self.order_state);
@@ -3291,7 +3480,9 @@ impl LiveMultiChannelWaveSink {
         handle.spawn(async move {
             let _in_flight_guard = in_flight_guard;
             let _permit = permit;
-            let outcomes = dispatch_http_requests(client, reqs, secrets).await;
+            let outcomes =
+                dispatch_http_requests(client, mev_blocker_transport, timeout_ms, reqs, secrets)
+                    .await;
             let settled_disp = finalize_dispatch_outcomes_shared(
                 &order_state,
                 &submission_contexts,
@@ -3377,10 +3568,12 @@ impl LiveMultiChannelWaveSink {
         };
 
         let client = self.http_client.clone();
+        let mev_blocker_transport = self.mev_blocker_transport.clone();
+        let timeout_ms = self.http_timeout_ms;
         let mut secrets = self.collect_api_key_secrets(&prep.routes);
         secrets.push(prep.private_key_hex.clone());
         let outcomes = match run_on_submitter_io(async move {
-            dispatch_http_requests(client, reqs, secrets).await
+            dispatch_http_requests(client, mev_blocker_transport, timeout_ms, reqs, secrets).await
         }) {
             Ok(o) => o,
             Err(err) => {
@@ -3532,10 +3725,19 @@ impl WaveSink for LiveMultiChannelWaveSink {
                 &auth_signer,
             )?;
             let client = self.http_client.clone();
+            let mev_blocker_transport = self.mev_blocker_transport.clone();
+            let timeout_ms = self.http_timeout_ms;
             let mut secrets = self.collect_api_key_secrets(&routes);
             secrets.push(pk);
             let outcomes = run_on_submitter_io(async move {
-                dispatch_http_requests(client, http_reqs, secrets).await
+                dispatch_http_requests(
+                    client,
+                    mev_blocker_transport,
+                    timeout_ms,
+                    http_reqs,
+                    secrets,
+                )
+                .await
             })?;
             return self.finalize_replacement_outcomes(
                 req,
@@ -3580,10 +3782,19 @@ impl WaveSink for LiveMultiChannelWaveSink {
         }
 
         let client = self.http_client.clone();
+        let mev_blocker_transport = self.mev_blocker_transport.clone();
+        let timeout_ms = self.http_timeout_ms;
         let mut secrets = self.collect_api_key_secrets(&routes);
         secrets.push(pk);
         let outcomes = run_on_submitter_io(async move {
-            dispatch_http_requests(client, cancel_reqs, secrets).await
+            dispatch_http_requests(
+                client,
+                mev_blocker_transport,
+                timeout_ms,
+                cancel_reqs,
+                secrets,
+            )
+            .await
         })?;
         self.finalize_cancel_outcomes(req, &outcomes)
     }
@@ -4115,7 +4326,7 @@ fn classify_cancel_rpc_outcome(
             Some(if ok {
                 "malformed_cancel_response".to_string()
             } else {
-                format!("http_error:{status_code}")
+                format_http_error_with_body_snippet(status_code, body_text)
             }),
         );
     };
@@ -4134,7 +4345,11 @@ fn classify_cancel_rpc_outcome(
     }
     if !ok {
         let definite_4xx = (400..=499).contains(&status_code) && status_code != 408;
-        return (false, !definite_4xx, Some(format!("http_error:{status_code}")));
+        return (
+            false,
+            !definite_4xx,
+            Some(format_http_error_with_body_snippet(status_code, body_text)),
+        );
     }
     let id_ok = obj
         .get("id")
@@ -4152,6 +4367,27 @@ fn classify_cancel_rpc_outcome(
     }
 }
 
+fn is_ws_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    trimmed.starts_with("wss://")
+        || trimmed.starts_with("ws://")
+        || trimmed.starts_with("WSS://")
+        || trimmed.starts_with("WS://")
+}
+
+fn is_loopback_http_url(url: &str) -> bool {
+    let Ok(parsed) = reqwest::Url::parse(url.trim()) else {
+        return false;
+    };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
+    matches!(
+        parsed.host_str().map(str::to_ascii_lowercase).as_deref(),
+        Some("127.0.0.1" | "localhost" | "::1" | "[::1]")
+    )
+}
+
 /// Classifies a `reqwest::Error` from `.send().await` into definite pre-send failure vs
 /// post-send ambiguous unknown (`P1-05`).
 ///
@@ -4165,10 +4401,107 @@ fn is_send_error_post_send_unknown(err: &reqwest::Error) -> bool {
 
 async fn dispatch_single_http_request(
     client: reqwest::Client,
+    mev_blocker_transport: Option<Arc<dyn MevBlockerBundleTransport>>,
+    timeout_ms: u64,
     req: ChannelHttpRequest,
     secrets: Vec<String>,
 ) -> EndpointDispatchOutcome {
     let started = std::time::Instant::now();
+
+    // R1-P0-1: Route `WaveChannelKind::MevBlocker` (both submit & cancel!) over the bidirectional
+    // WSS transport whenever attached or when URL is `ws://`/`wss://`. Keep HTTP fallback ONLY for
+    // explicit loopback HTTP mock tests (`http://127.0.0.1:...`).
+    if req.channel == WaveChannelKind::MevBlocker {
+        let should_use_ws = mev_blocker_transport.is_some()
+            || is_ws_url(&req.url)
+            || !is_loopback_http_url(&req.url);
+        if should_use_ws {
+            let Some(transport) = mev_blocker_transport else {
+                let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                return EndpointDispatchOutcome {
+                    channel: req.channel,
+                    endpoint_name: req.endpoint_name,
+                    http_status: None,
+                    accepted: false,
+                    timed_out: false,
+                    post_send_unknown: false,
+                    bundle_hash: None,
+                    replacement_seq_number: req.replacement_seq_number,
+                    elapsed_ms,
+                    error: Some(
+                        "mev_blocker_ws_transport_missing: MEV-Blocker requires bidirectional WSS transport"
+                            .to_string(),
+                    ),
+                };
+            };
+            let rpc_id = u64::try_from(req.expected_rpc_id).unwrap_or(1);
+            let ws_res = transport
+                .send_json_rpc(rpc_id, req.body, Duration::from_millis(timeout_ms.max(1)))
+                .await;
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            return match ws_res {
+                Ok(body_text) => {
+                    if req.is_cancel_rpc {
+                        let (accepted, post_send_unknown, error) = classify_cancel_rpc_outcome(
+                            true,
+                            200,
+                            &body_text,
+                            req.expected_rpc_id,
+                        );
+                        EndpointDispatchOutcome {
+                            channel: req.channel,
+                            endpoint_name: req.endpoint_name,
+                            http_status: None,
+                            accepted,
+                            timed_out: false,
+                            post_send_unknown,
+                            bundle_hash: None,
+                            replacement_seq_number: req.replacement_seq_number,
+                            elapsed_ms,
+                            error: error.map(|e| scrub_secrets(&e, &secrets)),
+                        }
+                    } else {
+                        let classified = classify_submission_receipt(
+                            false,
+                            true,
+                            200,
+                            &body_text,
+                            req.expected_rpc_id,
+                        );
+                        let ambiguity =
+                            classify_http_response_ambiguity(200, classified.receipt_status);
+                        let post_send_unknown =
+                            matches!(ambiguity, HttpResponseAmbiguityKind::PostSendUnknown);
+                        EndpointDispatchOutcome {
+                            channel: req.channel,
+                            endpoint_name: req.endpoint_name,
+                            http_status: None,
+                            accepted: classified.accepted,
+                            timed_out: false,
+                            post_send_unknown,
+                            bundle_hash: classified.bundle_hash,
+                            replacement_seq_number: req.replacement_seq_number,
+                            elapsed_ms,
+                            error: classified.error.map(|e| scrub_secrets(&e, &secrets)),
+                        }
+                    }
+                }
+                Err(err) => EndpointDispatchOutcome {
+                    channel: req.channel,
+                    endpoint_name: req.endpoint_name,
+                    http_status: None,
+                    accepted: false,
+                    timed_out: err.timed_out,
+                    post_send_unknown: err.post_send_unknown,
+                    bundle_hash: None,
+                    replacement_seq_number: req.replacement_seq_number,
+                    elapsed_ms,
+                    error: Some(scrub_secrets(&err.message, &secrets)),
+                },
+            };
+        }
+    }
+
     let mut builder = client
         .post(&req.url)
         .header(reqwest::header::CONTENT_TYPE, "application/json");
@@ -4279,21 +4612,33 @@ async fn dispatch_single_http_request(
 
 async fn dispatch_http_requests(
     client: reqwest::Client,
+    mev_blocker_transport: Option<Arc<dyn MevBlockerBundleTransport>>,
+    timeout_ms: u64,
     reqs: Vec<ChannelHttpRequest>,
     secrets: Vec<String>,
 ) -> Vec<EndpointDispatchOutcome> {
     if reqs.len() <= 1 {
         let mut out = Vec::with_capacity(reqs.len());
         for r in reqs {
-            out.push(dispatch_single_http_request(client.clone(), r, secrets.clone()).await);
+            out.push(
+                dispatch_single_http_request(
+                    client.clone(),
+                    mev_blocker_transport.clone(),
+                    timeout_ms,
+                    r,
+                    secrets.clone(),
+                )
+                .await,
+            );
         }
         return out;
     }
     let mut set = tokio::task::JoinSet::new();
     for r in reqs {
         let c = client.clone();
+        let mb = mev_blocker_transport.clone();
         let sec = secrets.clone();
-        set.spawn(async move { dispatch_single_http_request(c, r, sec).await });
+        set.spawn(async move { dispatch_single_http_request(c, mb, timeout_ms, r, sec).await });
     }
     let mut outcomes = Vec::new();
     while let Some(joined) = set.join_next().await {
@@ -6087,7 +6432,6 @@ mod tests {
             serde_json::json!([
                 "flashbots",
                 "beaverbuild.org",
-                "rsync",
                 "Titan",
                 "builder0x69",
                 "f1b.io"

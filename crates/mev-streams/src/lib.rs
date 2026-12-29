@@ -14,7 +14,7 @@ pub mod ws_stream;
 
 pub use block_feed::{AcceptBlockFeed, LiveBlockFeed, ReplayBlockFeed};
 pub use orderflow::{
-    ClaimOrderflowFeed, MevBlockerOrderflowFeed, MevShareOrderflowFeed,
-    PublicMempoolOrderflowFeed, ReplayOrderflowFeed, ServoOrderflowFeed,
+    ClaimOrderflowFeed, MevBlockerOrderflowFeed, MevBlockerWsSendError, MevBlockerWsSender,
+    MevShareOrderflowFeed, PublicMempoolOrderflowFeed, ReplayOrderflowFeed, ServoOrderflowFeed,
     StateStreamOrderflowFeed, UnifiedOrderflowFeed,
 };

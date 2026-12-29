@@ -22,6 +22,150 @@ use sha2::{Digest, Sha256};
 
 const MAX_SAFE_INTEGER_U64: u64 = 9_007_199_254_740_991;
 
+/// Default OFA multi-block target span (`SEARCHER_OFA_TARGET_BLOCK_SPAN`, `C14.2`).
+pub const DEFAULT_OFA_TARGET_BLOCK_SPAN: u64 = 2;
+/// Minimum allowed OFA target block span (`1` = exact single-block behavior).
+pub const MIN_OFA_TARGET_BLOCK_SPAN: u64 = 1;
+/// Maximum allowed OFA target block span (`3` = `B..=B+2`).
+pub const MAX_OFA_TARGET_BLOCK_SPAN: u64 = 3;
+/// Maximum character length of sanitized HTTP error body snippets (`R1-P0-1`).
+pub const MAX_HTTP_ERROR_SNIPPET_CHARS: usize = 160;
+
+/// Clamps an OFA `targetBlockSpan` into `1..=3` (`MIN_OFA_TARGET_BLOCK_SPAN..=MAX_OFA_TARGET_BLOCK_SPAN`).
+pub const fn clamp_ofa_target_block_span(span: u64) -> u64 {
+    if span < MIN_OFA_TARGET_BLOCK_SPAN {
+        MIN_OFA_TARGET_BLOCK_SPAN
+    } else if span > MAX_OFA_TARGET_BLOCK_SPAN {
+        MAX_OFA_TARGET_BLOCK_SPAN
+    } else {
+        span
+    }
+}
+
+/// Sanitizes an HTTP error response body for structured diagnostics (`R1-P0-1`):
+/// - Strips newlines, tabs, and control characters (collapsing consecutive whitespace).
+/// - Redacts common credential/secret patterns (`Bearer ...`, `Authorization: ...`,
+///   `X-API-Key: ...`, `X-Flashbots-Signature: ...`, `api_key=...`, `token=...`, `secret=...`,
+///   `private_key=...`, `password=...`, `key=...`).
+/// - Bounds output strictly to `<= 160` characters (`MAX_HTTP_ERROR_SNIPPET_CHARS`).
+pub fn sanitize_http_error_body_snippet(body: &str) -> String {
+    let mut normalized = String::with_capacity(body.len().min(512));
+    let mut prev_space = true;
+    for ch in body.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                normalized.push(' ');
+                prev_space = true;
+            }
+        } else {
+            normalized.push(ch);
+            prev_space = false;
+        }
+        if normalized.len() >= 1024 {
+            break;
+        }
+    }
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+
+    let tokens: Vec<&str> = trimmed.split(' ').collect();
+    let mut redacted = String::with_capacity(trimmed.len().min(MAX_HTTP_ERROR_SNIPPET_CHARS + 16));
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if !redacted.is_empty() {
+            redacted.push(' ');
+        }
+        let tok = tokens[i];
+        let tok_lower = tok.to_ascii_lowercase();
+        if tok_lower == "authorization:"
+            && tokens
+                .get(i + 1)
+                .is_some_and(|next| next.eq_ignore_ascii_case("bearer"))
+            && i + 2 < tokens.len()
+        {
+            redacted.push_str(tok);
+            redacted.push_str(" Bearer [REDACTED]");
+            i += 3;
+            continue;
+        }
+        if tok_lower == "bearer"
+            || tok_lower == "authorization:"
+            || tok_lower == "x-api-key:"
+            || tok_lower == "x-flashbots-signature:"
+        {
+            redacted.push_str(tok);
+            if i + 1 < tokens.len() {
+                redacted.push_str(" [REDACTED]");
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        let mut replaced_kv = false;
+        for sep in ['=', ':'] {
+            if let Some((k, v)) = tok.split_once(sep) {
+                let key_tail = k
+                    .rsplit(['?', '&', '/'])
+                    .next()
+                    .unwrap_or(k)
+                    .trim_matches(|c: char| matches!(c, '"' | '\'' | '{' | '[' | '('))
+                    .to_ascii_lowercase();
+                let is_secret_key = matches!(
+                    key_tail.as_str(),
+                    "api_key"
+                        | "apikey"
+                        | "x-api-key"
+                        | "x-flashbots-signature"
+                        | "authorization"
+                        | "token"
+                        | "access_token"
+                        | "secret"
+                        | "password"
+                        | "private_key"
+                        | "privatekey"
+                        | "key"
+                );
+                if is_secret_key && !v.is_empty() {
+                    redacted.push_str(k);
+                    redacted.push(sep);
+                    redacted.push_str("[REDACTED]");
+                    replaced_kv = true;
+                    break;
+                }
+            }
+        }
+        if !replaced_kv {
+            redacted.push_str(tok);
+        }
+        i += 1;
+    }
+
+    if redacted.chars().count() <= MAX_HTTP_ERROR_SNIPPET_CHARS {
+        redacted
+    } else {
+        let mut out: String = redacted
+            .chars()
+            .take(MAX_HTTP_ERROR_SNIPPET_CHARS.saturating_sub(3))
+            .collect();
+        out.push_str("...");
+        out
+    }
+}
+
+/// Formats an HTTP error classification reason preserving a sanitized bounded snippet (`<= 160`
+/// chars) whenever `body` contains non-empty diagnostic text.
+pub fn format_http_error_with_body_snippet(status: u16, body: &str) -> String {
+    let snippet = sanitize_http_error_body_snippet(body);
+    if snippet.is_empty() {
+        format!("http_error:{status}")
+    } else {
+        format!("http_error:{status}:{snippet}")
+    }
+}
+
 /// Half of secp256k1 curve order `N / 2` for EIP-2 canonical low-S check.
 const SECP256K1_HALF_ORDER: U256 = U256::from_be_bytes([
     0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
@@ -201,12 +345,11 @@ struct MevShareBundleParam<'a> {
 /// Official Flashbots MEV-Share registered builder names (respecting exact Flashbots casing).
 ///
 /// Used as the default Bundle A (`overlay_builder_stream == None`) `privacy.builders` target list
-/// when no explicit override is configured. Omitting `privacy.builders` causes Flashbots MEV-Share
-/// to route exclusively to Flashbots' own builder, dropping Titan, Beaverbuild, Rsync, etc.
+/// when no explicit override is configured. Excludes dead `rsync` (`R1-P0-5`) while preserving
+/// active Flashbots/BuilderNet, Beaverbuild, Titan, builder0x69, and f1b.io routing.
 pub const DEFAULT_MEV_SHARE_PRIVACY_BUILDERS: &[&str] = &[
     "flashbots",
     "beaverbuild.org",
-    "rsync",
     "Titan",
     "builder0x69",
     "f1b.io",
@@ -227,6 +370,7 @@ pub fn default_mev_share_stream_builder_map() -> BTreeMap<String, String> {
         ("titan-eu".to_string(), "Titan".to_string()),
         ("titan".to_string(), "Titan".to_string()),
         ("beaverbuild".to_string(), "beaverbuild.org".to_string()),
+        ("buildernet".to_string(), "flashbots".to_string()),
         ("rsync".to_string(), "rsync".to_string()),
         ("flashbots".to_string(), "flashbots".to_string()),
     ])
@@ -236,8 +380,8 @@ fn builtin_mev_share_builder_for_stream(stream_lower: &str) -> Option<&'static s
     match stream_lower {
         "titan-eu" | "titan" => Some("Titan"),
         "beaverbuild" => Some("beaverbuild.org"),
+        "buildernet" | "flashbots" => Some("flashbots"),
         "rsync" => Some("rsync"),
-        "flashbots" => Some("flashbots"),
         _ => None,
     }
 }
@@ -382,16 +526,24 @@ pub fn shape_builder_bundle_json_rpc_with_seq(
         .map_err(|e| format!("serialize eth_sendBundle: {e}"))
 }
 
-/// Encodes `eth_cancelBundle` JSON-RPC 2.0 wire payload byte-exact vs `cancelBundleAtBuilder`.
-pub fn encode_builder_cancel_json_rpc(replacement_uuid: &str) -> Result<String, String> {
+/// Encodes `eth_cancelBundle` JSON-RPC 2.0 wire payload with explicit JSON-RPC `id`.
+pub fn encode_builder_cancel_json_rpc_with_id(
+    id: u64,
+    replacement_uuid: &str,
+) -> Result<String, String> {
     let req = JsonRpcRequest {
         jsonrpc: "2.0",
-        id: 1,
+        id,
         method: "eth_cancelBundle",
         params: [EthCancelBundleParam { replacement_uuid }],
         _marker: std::marker::PhantomData,
     };
     serde_json::to_string(&req).map_err(|e| format!("serialize eth_cancelBundle: {e}"))
+}
+
+/// Encodes `eth_cancelBundle` JSON-RPC 2.0 wire payload byte-exact vs `cancelBundleAtBuilder`.
+pub fn encode_builder_cancel_json_rpc(replacement_uuid: &str) -> Result<String, String> {
+    encode_builder_cancel_json_rpc_with_id(1, replacement_uuid)
 }
 
 /// Encodes Flashbots MEV-Share `mev_sendBundle` JSON-RPC 2.0 payload byte-exact vs `mev-share-channel.ts`
@@ -410,7 +562,7 @@ pub fn encode_mev_share_send_bundle_json_rpc(
 }
 
 /// Encodes Flashbots MEV-Share `mev_sendBundle` JSON-RPC 2.0 payload with optional
-/// `privacy.builders` routing targets.
+/// `privacy.builders` routing targets (single-block `maxBlock == block`).
 ///
 /// - `builders == None`: omits the `privacy` object completely.
 /// - `builders == Some(list)`: emits `"privacy":{"builders":[...]}` and fails closed if `list` is
@@ -421,7 +573,28 @@ pub fn encode_mev_share_send_bundle_json_rpc_with_privacy(
     target_block: u64,
     builders: Option<&[String]>,
 ) -> Result<String, String> {
-    if target_block == 0 || target_block > MAX_SAFE_INTEGER_U64 {
+    encode_mev_share_send_bundle_json_rpc_with_privacy_and_span(
+        victim_hashes,
+        signed_backrun_raw_tx,
+        target_block,
+        1,
+        builders,
+    )
+}
+
+/// Encodes Flashbots MEV-Share `mev_sendBundle` JSON-RPC 2.0 payload with optional
+/// `privacy.builders` routing targets and multi-block `target_block_span` (clamped `1..=3`),
+/// setting `inclusion.maxBlock = target_block + clamped_span - 1` (`R1-P0-2`).
+pub fn encode_mev_share_send_bundle_json_rpc_with_privacy_and_span(
+    victim_hashes: &[String],
+    signed_backrun_raw_tx: &str,
+    target_block: u64,
+    target_block_span: u64,
+    builders: Option<&[String]>,
+) -> Result<String, String> {
+    let clamped_span = clamp_ofa_target_block_span(target_block_span);
+    let max_block = target_block.saturating_add(clamped_span - 1);
+    if target_block == 0 || max_block > MAX_SAFE_INTEGER_U64 {
         return Err("MEV-Share target block must be a positive safe integer".to_string());
     }
     let privacy = match builders {
@@ -439,6 +612,7 @@ pub fn encode_mev_share_send_bundle_json_rpc_with_privacy(
         }
     };
     let block_hex = format!("0x{target_block:x}");
+    let max_block_hex = format!("0x{max_block:x}");
     let mut body = Vec::with_capacity(victim_hashes.len() + 1);
     for h in victim_hashes {
         body.push(MevShareBodyItem::Hash {
@@ -453,7 +627,7 @@ pub fn encode_mev_share_send_bundle_json_rpc_with_privacy(
         version: "v0.1",
         inclusion: MevShareInclusion {
             block: &block_hex,
-            max_block: &block_hex,
+            max_block: &max_block_hex,
         },
         body,
         privacy,
@@ -1117,10 +1291,12 @@ pub fn classify_submission_receipt(
     let parsed: ParsedRpcEnvelope = match serde_json::from_str(body) {
         Ok(env) => env,
         Err(_) => {
-            return if is_titan || ok {
-                SubmissionReceiptClassification::unconfirmed("malformed_response")
+            return if !ok {
+                SubmissionReceiptClassification::unconfirmed(
+                    format_http_error_with_body_snippet(status, body),
+                )
             } else {
-                SubmissionReceiptClassification::unconfirmed(format!("http_error:{status}"))
+                SubmissionReceiptClassification::unconfirmed("malformed_response")
             };
         }
     };
@@ -1157,7 +1333,9 @@ pub fn classify_submission_receipt(
             }
         }
         if !ok {
-            return SubmissionReceiptClassification::unconfirmed(format!("http_error:{status}"));
+            return SubmissionReceiptClassification::unconfirmed(
+                format_http_error_with_body_snippet(status, body),
+            );
         }
         return match parsed.result {
             RpcResultField::Object {
@@ -1236,7 +1414,9 @@ pub fn classify_submission_receipt(
         }
     }
     if !ok {
-        return SubmissionReceiptClassification::unconfirmed(format!("http_error:{status}"));
+        return SubmissionReceiptClassification::unconfirmed(format_http_error_with_body_snippet(
+            status, body,
+        ));
     }
     if !matches!(parsed.id, RpcIdField::SafeInt(v) if v == expected_id) {
         return SubmissionReceiptClassification::unconfirmed("response_id_mismatch");
@@ -1696,7 +1876,7 @@ mod tests {
         assert_eq!(
             full_json,
             format!(
-                r#"{{"jsonrpc":"2.0","id":1,"method":"mev_sendBundle","params":[{{"version":"v0.1","inclusion":{{"block":"0x1978acd","maxBlock":"0x1978acd"}},"body":[{{"hash":"{victim_hash_lower}"}},{{"tx":"{raw_tx}","canRevert":false}}],"privacy":{{"builders":["flashbots","beaverbuild.org","rsync","Titan","builder0x69","f1b.io"]}}}}]}}"#
+                r#"{{"jsonrpc":"2.0","id":1,"method":"mev_sendBundle","params":[{{"version":"v0.1","inclusion":{{"block":"0x1978acd","maxBlock":"0x1978acd"}},"body":[{{"hash":"{victim_hash_lower}"}},{{"tx":"{raw_tx}","canRevert":false}}],"privacy":{{"builders":["flashbots","beaverbuild.org","Titan","builder0x69","f1b.io"]}}}}]}}"#
             )
         );
 
@@ -1748,7 +1928,6 @@ mod tests {
             vec![
                 "flashbots",
                 "beaverbuild.org",
-                "rsync",
                 "Titan",
                 "builder0x69",
                 "f1b.io"

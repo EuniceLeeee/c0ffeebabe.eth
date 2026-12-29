@@ -158,10 +158,29 @@ impl MevShareShared {
             }
         }
 
-        let logs_json = obj
-            .get("logs")
-            .and_then(|l| serde_json::to_string(l).ok())
-            .unwrap_or_else(|| "[]".to_string());
+        // R1-P0-2: Preserve the full MEV-Share SSE JSON object whenever `txs` is non-empty or
+        // top-level `callData`/`to` fields are present so downstream R1 victim execution receives
+        // full calldata/target details; keep `logs` array serialization when `txs` is absent/empty.
+        let has_non_empty_txs = obj
+            .get("txs")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+        let has_top_level_call_fields = obj
+            .get("callData")
+            .or_else(|| obj.get("calldata"))
+            .and_then(Value::as_str)
+            .is_some_and(|s| !s.trim().is_empty())
+            || obj
+                .get("to")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+        let logs_json = if has_non_empty_txs || has_top_level_call_fields {
+            serde_json::to_string(&val).unwrap_or_else(|_| "{}".to_string())
+        } else {
+            obj.get("logs")
+                .and_then(|l| serde_json::to_string(l).ok())
+                .unwrap_or_else(|| "[]".to_string())
+        };
         let target_block = obj
             .get("targetBlock")
             .or_else(|| obj.get("target_block"))

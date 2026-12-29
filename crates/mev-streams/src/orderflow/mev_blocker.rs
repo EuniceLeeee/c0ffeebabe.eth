@@ -9,7 +9,8 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -21,7 +22,7 @@ use mev_contracts::{
     RuntimeClock,
 };
 use serde_json::{json, Value};
-use tokio::sync::{watch, Notify};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::task::JoinHandle;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::protocol::Message;
@@ -41,6 +42,223 @@ pub const DEFAULT_MEV_BLOCKER_WS_URL: &str = "wss://searchers.mevblocker.io";
 const ALLOWED_MEV_BLOCKER_HOSTS: &[&str] = &["searchers.mevblocker.io", "rpc.mevblocker.io"];
 const DEFAULT_HIGH_WATERMARK: usize = 256;
 const DEFAULT_MAX_SEEN_HASHES: usize = 16_384;
+const OUTBOUND_RPC_CHANNEL_CAPACITY: usize = 256;
+const MAX_PENDING_RPC_MAP_SIZE: usize = 1024;
+const DEFAULT_WS_RPC_TIMEOUT_MS: u64 = 5_000;
+
+fn scrub_api_key(text: &str, api_key: &str) -> String {
+    let trimmed = api_key.trim();
+    if trimmed.len() < 8 {
+        return text.to_string();
+    }
+    let bare = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    let mut out = text.replace(trimmed, "[REDACTED]");
+    if bare.len() >= 8 {
+        out = out.replace(bare, "[REDACTED]");
+    }
+    out
+}
+
+/// Typed error returned by [`MevBlockerWsSender`] when sending JSON-RPC requests over the
+/// authenticated MEV-Blocker WebSocket connection.
+///
+/// Preserves R-15 / P1-05 separation between definite pre-send failures (never written to socket)
+/// and post-send ambiguous failures (timeout or disconnect after write).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MevBlockerWsSendError {
+    /// Request was never written to the WebSocket (disconnected, stopped, SSE-only, or queue full).
+    PreSend(String),
+    /// Request timed out waiting for a correlated JSON-RPC response on the WebSocket.
+    Timeout(String),
+    /// Connection dropped or shut down after writing the request, before a response arrived.
+    PostSendUnknown(String),
+}
+
+impl MevBlockerWsSendError {
+    fn scrub(self, api_key: &str) -> Self {
+        match self {
+            Self::PreSend(msg) => Self::PreSend(scrub_api_key(&msg, api_key)),
+            Self::Timeout(msg) => Self::Timeout(scrub_api_key(&msg, api_key)),
+            Self::PostSendUnknown(msg) => Self::PostSendUnknown(scrub_api_key(&msg, api_key)),
+        }
+    }
+}
+
+impl fmt::Display for MevBlockerWsSendError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PreSend(msg) | Self::Timeout(msg) | Self::PostSendUnknown(msg) => {
+                f.write_str(msg)
+            }
+        }
+    }
+}
+
+impl std::error::Error for MevBlockerWsSendError {}
+
+struct OutboundWsRpcCommand {
+    rpc_id: u64,
+    payload_json: String,
+    reply_tx: oneshot::Sender<Result<String, MevBlockerWsSendError>>,
+}
+
+/// Cloneable handle for sending bidirectional JSON-RPC bundle frames (`eth_sendBundle` and
+/// `eth_cancelBundle`) over the authenticated [`MevBlockerOrderflowFeed`] WebSocket connection.
+#[derive(Clone)]
+pub struct MevBlockerWsSender {
+    endpoint_url: String,
+    api_key: String,
+    is_sse: bool,
+    shared: Arc<MevBlockerShared>,
+    cmd_tx: mpsc::Sender<OutboundWsRpcCommand>,
+    next_rpc_id: Arc<AtomicU64>,
+}
+
+impl fmt::Debug for MevBlockerWsSender {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MevBlockerWsSender")
+            .field("endpoint_url", &self.endpoint_url)
+            .field("is_sse", &self.is_sse)
+            .field("connected", &self.is_connected())
+            .finish()
+    }
+}
+
+impl MevBlockerWsSender {
+    /// Returns `true` iff the underlying MEV-Blocker WSS stream is actively subscribed & connected.
+    pub fn is_connected(&self) -> bool {
+        !self.is_sse
+            && !self.shared.stopped.load(Ordering::Acquire)
+            && self.shared.connected.load(Ordering::Acquire)
+    }
+
+    /// Configured MEV-Blocker endpoint URL (never contains API key).
+    pub fn endpoint_url(&self) -> &str {
+        &self.endpoint_url
+    }
+
+    /// Allocates a monotonically increasing JSON-RPC correlation ID (`>= 2`, never colliding with
+    /// `eth_subscribe`'s `id: 1`).
+    pub fn next_rpc_id(&self) -> u64 {
+        self.next_rpc_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Sends a serialized JSON-RPC 2.0 request frame (`eth_sendBundle`, `eth_cancelBundle`, etc.)
+    /// over the authenticated MEV-Blocker WebSocket and awaits the correlated raw response JSON.
+    pub async fn send_json_rpc(
+        &self,
+        rpc_id: u64,
+        payload_json: String,
+        timeout: Duration,
+    ) -> Result<String, MevBlockerWsSendError> {
+        if self.is_sse {
+            return Err(MevBlockerWsSendError::PreSend(
+                "mev_blocker_ws_unsupported_in_sse_mode".to_string(),
+            ));
+        }
+        if self.shared.stopped.load(Ordering::Acquire) {
+            return Err(MevBlockerWsSendError::PreSend(
+                "mev_blocker_ws_stopped".to_string(),
+            ));
+        }
+        if !self.shared.connected.load(Ordering::Acquire) {
+            return Err(MevBlockerWsSendError::PreSend(
+                "mev_blocker_ws_disconnected".to_string(),
+            ));
+        }
+        let (reply_tx, reply_rx) = oneshot::channel();
+        match self.cmd_tx.try_send(OutboundWsRpcCommand {
+            rpc_id,
+            payload_json,
+            reply_tx,
+        }) {
+            Ok(()) => {}
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                return Err(MevBlockerWsSendError::PreSend(
+                    "mev_blocker_ws_outbound_queue_full".to_string(),
+                ));
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => {
+                return Err(MevBlockerWsSendError::PreSend(
+                    "mev_blocker_ws_loop_closed".to_string(),
+                ));
+            }
+        }
+        let eff_timeout = if timeout.is_zero() {
+            Duration::from_millis(DEFAULT_WS_RPC_TIMEOUT_MS)
+        } else {
+            timeout
+        };
+        match tokio::time::timeout(eff_timeout, reply_rx).await {
+            Ok(Ok(Ok(raw_resp))) => Ok(scrub_api_key(&raw_resp, &self.api_key)),
+            Ok(Ok(Err(err))) => Err(err.scrub(&self.api_key)),
+            Ok(Err(_)) => Err(MevBlockerWsSendError::PostSendUnknown(
+                "mev_blocker_ws_response_channel_closed".to_string(),
+            )),
+            Err(_) => Err(MevBlockerWsSendError::Timeout(format!(
+                "mev_blocker_ws_rpc_timeout:{}ms",
+                eff_timeout.as_millis()
+            ))),
+        }
+    }
+
+    /// Sends an `eth_sendBundle` JSON-RPC request over the authenticated MEV-Blocker WebSocket.
+    pub async fn send_bundle(
+        &self,
+        txs: &[String],
+        target_block: u64,
+        replacement_uuid: Option<&str>,
+        timeout: Duration,
+    ) -> Result<String, MevBlockerWsSendError> {
+        if target_block == 0 {
+            return Err(MevBlockerWsSendError::PreSend(
+                "mev_blocker_ws_invalid_target_block:0".to_string(),
+            ));
+        }
+        let rpc_id = self.next_rpc_id();
+        let mut param = serde_json::Map::new();
+        param.insert("txs".to_string(), json!(txs));
+        param.insert(
+            "blockNumber".to_string(),
+            json!(format!("0x{target_block:x}")),
+        );
+        if let Some(uuid) = replacement_uuid.map(str::trim).filter(|s| !s.is_empty()) {
+            param.insert("replacementUuid".to_string(), json!(uuid));
+        }
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": "eth_sendBundle",
+            "params": [Value::Object(param)],
+        });
+        self.send_json_rpc(rpc_id, req.to_string(), timeout).await
+    }
+
+    /// Sends an `eth_cancelBundle` JSON-RPC request over the authenticated MEV-Blocker WebSocket.
+    pub async fn cancel_bundle(
+        &self,
+        replacement_uuid: &str,
+        timeout: Duration,
+    ) -> Result<String, MevBlockerWsSendError> {
+        let trimmed = replacement_uuid.trim();
+        if trimmed.is_empty() {
+            return Err(MevBlockerWsSendError::PreSend(
+                "mev_blocker_ws_empty_replacement_uuid".to_string(),
+            ));
+        }
+        let rpc_id = self.next_rpc_id();
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": rpc_id,
+            "method": "eth_cancelBundle",
+            "params": [{"replacementUuid": trimmed}],
+        });
+        self.send_json_rpc(rpc_id, req.to_string(), timeout).await
+    }
+}
 
 #[inline]
 fn lock_ok<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -236,10 +454,16 @@ impl MevBlockerShared {
 }
 
 /// Live MEV-Blocker WS/SSE hint stream implementing `mev_contracts::OrderflowFeed`.
+///
+/// In WebSocket mode (`ws://`/`wss://`), the stream is bidirectional: [`Self::bundle_sender`]
+/// returns a cloneable [`MevBlockerWsSender`] that sends `eth_sendBundle` and `eth_cancelBundle`
+/// JSON-RPC frames over the exact same `eth_subscribe`-authenticated WSS connection.
 pub struct MevBlockerOrderflowFeed {
     config: MevBlockerFeedConfig,
     is_sse: bool,
     shared: Arc<MevBlockerShared>,
+    bundle_sender: MevBlockerWsSender,
+    outbound_rx: Option<mpsc::Receiver<OutboundWsRpcCommand>>,
     shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
     task: Option<JoinHandle<()>>,
@@ -260,6 +484,8 @@ impl MevBlockerOrderflowFeed {
         let high_watermark = config.high_watermark.max(1);
         let max_seen = config.max_seen_hashes.max(64);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let (outbound_tx, outbound_rx) =
+            mpsc::channel::<OutboundWsRpcCommand>(OUTBOUND_RPC_CHANNEL_CAPACITY);
         let shared = Arc::new(MevBlockerShared {
             clock,
             high_watermark,
@@ -279,15 +505,31 @@ impl MevBlockerOrderflowFeed {
             dropped_high_watermark: AtomicU64::new(0),
             emitted: AtomicU64::new(0),
         });
+        let bundle_sender = MevBlockerWsSender {
+            endpoint_url: config.endpoint_url.clone(),
+            api_key: config.api_key.trim().to_string(),
+            is_sse,
+            shared: Arc::clone(&shared),
+            cmd_tx: outbound_tx,
+            next_rpc_id: Arc::new(AtomicU64::new(2)),
+        };
         Ok(Self {
             config,
             is_sse,
             shared,
+            bundle_sender,
+            outbound_rx: Some(outbound_rx),
             shutdown_tx,
             shutdown_rx,
             task: None,
             started: false,
         })
+    }
+
+    /// Returns a cloneable bidirectional [`MevBlockerWsSender`] handle bound to this feed's
+    /// authenticated WebSocket connection (`eth_sendBundle` & `eth_cancelBundle`).
+    pub fn bundle_sender(&self) -> MevBlockerWsSender {
+        self.bundle_sender.clone()
     }
 
     pub fn metrics(&self) -> MevBlockerFeedMetrics {
@@ -328,6 +570,9 @@ impl MevBlockerOrderflowFeed {
             }));
         } else {
             let connector = build_tls_connector(self.config.custom_tls_ca_pem.as_deref())?;
+            let outbound_rx = self.outbound_rx.take().ok_or_else(|| {
+                "mev-blocker outbound command receiver already moved".to_string()
+            })?;
             self.started = true;
             self.task = Some(tokio::spawn(async move {
                 run_mev_blocker_ws_loop(
@@ -338,6 +583,7 @@ impl MevBlockerOrderflowFeed {
                     base_backoff,
                     max_backoff,
                     handshake_ms,
+                    outbound_rx,
                     shutdown_rx,
                 )
                 .await;
@@ -400,9 +646,42 @@ impl OrderflowFeed for MevBlockerOrderflowFeed {
 
     fn stop_ingress(&self) {
         self.shared.stopped.store(true, Ordering::Release);
+        self.shared.connected.store(false, Ordering::Release);
         let _ = self.shutdown_tx.send(true);
         self.shared.clear_and_cancel();
         self.shared.event_notify.notify_waiters();
+    }
+}
+
+fn drain_outbound_disconnected(
+    outbound_rx: &mut mpsc::Receiver<OutboundWsRpcCommand>,
+    outbound_closed: &mut bool,
+    reason: &str,
+) {
+    while !*outbound_closed {
+        match outbound_rx.try_recv() {
+            Ok(cmd) => {
+                let _ = cmd
+                    .reply_tx
+                    .send(Err(MevBlockerWsSendError::PreSend(reason.to_string())));
+            }
+            Err(mpsc::error::TryRecvError::Empty) => break,
+            Err(mpsc::error::TryRecvError::Disconnected) => {
+                *outbound_closed = true;
+                break;
+            }
+        }
+    }
+}
+
+fn fail_all_pending_rpc(
+    pending_rpc: &mut HashMap<u64, oneshot::Sender<Result<String, MevBlockerWsSendError>>>,
+    reason: &str,
+) {
+    for (_, reply_tx) in pending_rpc.drain() {
+        let _ = reply_tx.send(Err(MevBlockerWsSendError::PostSendUnknown(
+            reason.to_string(),
+        )));
     }
 }
 
@@ -415,10 +694,18 @@ async fn run_mev_blocker_ws_loop(
     base_backoff_ms: u64,
     max_backoff_ms: u64,
     handshake_ms: u64,
+    mut outbound_rx: mpsc::Receiver<OutboundWsRpcCommand>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let mut backoff_ms = base_backoff_ms;
+    let mut outbound_closed = false;
     while !*shutdown_rx.borrow() && !shared.stopped.load(Ordering::Acquire) {
+        drain_outbound_disconnected(
+            &mut outbound_rx,
+            &mut outbound_closed,
+            "mev_blocker_ws_disconnected",
+        );
+
         let connect_fut = async {
             let req = ws_url
                 .as_str()
@@ -439,6 +726,7 @@ async fn run_mev_blocker_ws_loop(
             biased;
             res = shutdown_rx.changed() => {
                 if res.is_err() || *shutdown_rx.borrow() {
+                    drain_outbound_disconnected(&mut outbound_rx, &mut outbound_closed, "mev_blocker_ws_stopped");
                     return;
                 }
                 continue;
@@ -448,7 +736,9 @@ async fn run_mev_blocker_ws_loop(
                 Err(_) => {
                     shared.connected.store(false, Ordering::Release);
                     shared.reconnects.fetch_add(1, Ordering::Relaxed);
+                    drain_outbound_disconnected(&mut outbound_rx, &mut outbound_closed, "mev_blocker_ws_disconnected");
                     if wait_or_shutdown(&mut shutdown_rx, backoff_ms).await {
+                        drain_outbound_disconnected(&mut outbound_rx, &mut outbound_closed, "mev_blocker_ws_stopped");
                         return;
                     }
                     backoff_ms = backoff_ms.saturating_mul(2).min(max_backoff_ms);
@@ -476,7 +766,17 @@ async fn run_mev_blocker_ws_loop(
             || write.flush().await.is_err()
         {
             shared.reconnects.fetch_add(1, Ordering::Relaxed);
+            drain_outbound_disconnected(
+                &mut outbound_rx,
+                &mut outbound_closed,
+                "mev_blocker_ws_disconnected",
+            );
             if wait_or_shutdown(&mut shutdown_rx, backoff_ms).await {
+                drain_outbound_disconnected(
+                    &mut outbound_rx,
+                    &mut outbound_closed,
+                    "mev_blocker_ws_stopped",
+                );
                 return;
             }
             backoff_ms = backoff_ms.saturating_mul(2).min(max_backoff_ms);
@@ -492,6 +792,7 @@ async fn run_mev_blocker_ws_loop(
                 biased;
                 res = shutdown_rx.changed() => {
                     if res.is_err() || *shutdown_rx.borrow() {
+                        drain_outbound_disconnected(&mut outbound_rx, &mut outbound_closed, "mev_blocker_ws_stopped");
                         let _ = write.send(Message::Close(None)).await;
                         let _ = write.flush().await;
                         return;
@@ -523,7 +824,17 @@ async fn run_mev_blocker_ws_loop(
         let Some(active_sub) = sub_id else {
             shared.connected.store(false, Ordering::Release);
             shared.reconnects.fetch_add(1, Ordering::Relaxed);
+            drain_outbound_disconnected(
+                &mut outbound_rx,
+                &mut outbound_closed,
+                "mev_blocker_ws_disconnected",
+            );
             if wait_or_shutdown(&mut shutdown_rx, backoff_ms).await {
+                drain_outbound_disconnected(
+                    &mut outbound_rx,
+                    &mut outbound_closed,
+                    "mev_blocker_ws_stopped",
+                );
                 return;
             }
             backoff_ms = backoff_ms.saturating_mul(2).min(max_backoff_ms);
@@ -533,15 +844,19 @@ async fn run_mev_blocker_ws_loop(
         backoff_ms = base_backoff_ms;
         shared.connection_epoch.fetch_add(1, Ordering::AcqRel);
         shared.connected.store(true, Ordering::Release);
+        let mut pending_rpc: HashMap<u64, oneshot::Sender<Result<String, MevBlockerWsSendError>>> =
+            HashMap::new();
 
         loop {
             tokio::select! {
                 biased;
                 res = shutdown_rx.changed() => {
                     if res.is_err() || *shutdown_rx.borrow() {
+                        shared.connected.store(false, Ordering::Release);
+                        fail_all_pending_rpc(&mut pending_rpc, "mev_blocker_ws_stopped");
+                        drain_outbound_disconnected(&mut outbound_rx, &mut outbound_closed, "mev_blocker_ws_stopped");
                         let _ = write.send(Message::Close(None)).await;
                         let _ = write.flush().await;
-                        shared.connected.store(false, Ordering::Release);
                         return;
                     }
                 }
@@ -556,28 +871,64 @@ async fn run_mev_blocker_ws_loop(
                     }
                     Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
                     Some(Ok(Message::Text(txt))) => {
-                        handle_mev_blocker_ws_text(&shared, txt.as_str(), &active_sub);
+                        handle_mev_blocker_ws_text(&shared, txt.as_str(), &active_sub, &mut pending_rpc);
                     }
                     Some(Ok(Message::Binary(bin))) => {
                         if let Ok(txt) = std::str::from_utf8(bin.as_ref()) {
-                            handle_mev_blocker_ws_text(&shared, txt, &active_sub);
+                            handle_mev_blocker_ws_text(&shared, txt, &active_sub, &mut pending_rpc);
                         }
                     }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
+                },
+                cmd_opt = outbound_rx.recv(), if !outbound_closed => match cmd_opt {
+                    Some(cmd) => {
+                        if pending_rpc.len() >= MAX_PENDING_RPC_MAP_SIZE {
+                            pending_rpc.retain(|_, tx| !tx.is_closed());
+                        }
+                        if let Some(prev) = pending_rpc.insert(cmd.rpc_id, cmd.reply_tx) {
+                            let _ = prev.send(Err(MevBlockerWsSendError::PostSendUnknown(
+                                "mev_blocker_ws_duplicate_rpc_id".to_string(),
+                            )));
+                        }
+                        if write.send(Message::Text(cmd.payload_json.into())).await.is_err()
+                            || write.flush().await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                    None => {
+                        outbound_closed = true;
+                    }
                 }
             }
         }
 
         shared.connected.store(false, Ordering::Release);
+        fail_all_pending_rpc(&mut pending_rpc, "mev_blocker_ws_disconnected");
+        drain_outbound_disconnected(
+            &mut outbound_rx,
+            &mut outbound_closed,
+            "mev_blocker_ws_disconnected",
+        );
         if *shutdown_rx.borrow() || shared.stopped.load(Ordering::Acquire) {
             return;
         }
         shared.reconnects.fetch_add(1, Ordering::Relaxed);
         if wait_or_shutdown(&mut shutdown_rx, backoff_ms).await {
+            drain_outbound_disconnected(
+                &mut outbound_rx,
+                &mut outbound_closed,
+                "mev_blocker_ws_stopped",
+            );
             return;
         }
         backoff_ms = backoff_ms.saturating_mul(2).min(max_backoff_ms);
     }
+    drain_outbound_disconnected(
+        &mut outbound_rx,
+        &mut outbound_closed,
+        "mev_blocker_ws_stopped",
+    );
 }
 
 async fn run_mev_blocker_sse_loop(
@@ -664,14 +1015,30 @@ async fn run_mev_blocker_sse_loop(
     }
 }
 
-fn handle_mev_blocker_ws_text(shared: &MevBlockerShared, raw: &str, expected_sub: &str) {
+fn handle_mev_blocker_ws_text(
+    shared: &MevBlockerShared,
+    raw: &str,
+    expected_sub: &str,
+    pending_rpc: &mut HashMap<u64, oneshot::Sender<Result<String, MevBlockerWsSendError>>>,
+) {
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
         return;
     };
     let Some(obj) = val.as_object() else {
         return;
     };
-    if obj.get("method").and_then(Value::as_str) != Some("eth_subscription") {
+    let method = obj.get("method").and_then(Value::as_str);
+    if method != Some("eth_subscription") {
+        if let Some(rpc_id) = obj.get("id").and_then(|v| match v {
+            Value::Number(n) => n.as_u64(),
+            Value::String(s) => s.trim().parse::<u64>().ok(),
+            _ => None,
+        }) {
+            if let Some(reply_tx) = pending_rpc.remove(&rpc_id) {
+                let _ = reply_tx.send(Ok(raw.to_string()));
+                return;
+            }
+        }
         return;
     }
     let Some(params) = obj.get("params").and_then(Value::as_object) else {

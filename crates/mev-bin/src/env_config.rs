@@ -24,6 +24,7 @@ use mev_contracts::{
 use mev_core::evaluator::ReplayDiscipline;
 use mev_streams::orderflow::replay::{load_tape_manifest, DEFAULT_PERSISTENT_TAPE_DIR};
 use mev_submitter::safety::{assert_pending_bounded_live_session, BoundedLiveSessionMarker};
+use mev_submitter::{clamp_ofa_target_block_span, DEFAULT_OFA_TARGET_BLOCK_SPAN};
 use serde::Deserialize;
 
 use crate::cli::{AcceptArgs, CliReplayDiscipline, CommonBootstrapArgs, LiveArgs, ReplayArgs};
@@ -254,6 +255,7 @@ pub struct ResolvedRuntimeConfig {
     pub state_stream_max_probe_edges: u32,
     pub state_stream_max_replacements_per_block: u32,
     pub state_stream_max_maker_slots: usize,
+    pub ofa_target_block_span: u64,
     pub state_stream_min_bid_step_bps: u32,
     pub state_stream_min_bid_step_wei: U256,
     pub backrun_gas_used: u64,
@@ -316,6 +318,10 @@ impl ResolvedRuntimeConfig {
                 "stateStreamMaxMakerSlots".to_string(),
                 serde_json::json!(self.state_stream_max_maker_slots),
             );
+            obj.insert(
+                "ofaTargetBlockSpan".to_string(),
+                serde_json::json!(self.ofa_target_block_span),
+            );
         }
         val
     }
@@ -337,6 +343,7 @@ struct SharedResolvedFields {
     max_probe_edges: u32,
     max_replacements_per_block: u32,
     state_stream_max_maker_slots: usize,
+    ofa_target_block_span: u64,
     min_bid_step_bps: u32,
     min_bid_step_wei: U256,
     backrun_gas_used: u64,
@@ -811,6 +818,14 @@ fn resolve_shared_fields(
             None => 2usize,
         };
 
+    let ofa_target_block_span = match non_empty(env.get("SEARCHER_OFA_TARGET_BLOCK_SPAN")) {
+        Some(v) => {
+            let parsed = parse_u64_strict("SEARCHER_OFA_TARGET_BLOCK_SPAN", &v)?;
+            clamp_ofa_target_block_span(parsed)
+        }
+        None => DEFAULT_OFA_TARGET_BLOCK_SPAN,
+    };
+
     let min_bid_step_bps = match non_empty(env.get("SEARCHER_STATE_STREAM_MIN_BID_STEP_BPS")) {
         Some(v) => parse_u32_strict("SEARCHER_STATE_STREAM_MIN_BID_STEP_BPS", &v)?,
         None => 500,
@@ -954,6 +969,7 @@ fn resolve_shared_fields(
         max_probe_edges,
         max_replacements_per_block,
         state_stream_max_maker_slots,
+        ofa_target_block_span,
         min_bid_step_bps,
         min_bid_step_wei,
         backrun_gas_used,
@@ -1259,6 +1275,7 @@ pub fn resolve_live_config(args: &LiveArgs, env: &dyn EnvSource) -> Result<Resol
         state_stream_max_probe_edges: shared.max_probe_edges,
         state_stream_max_replacements_per_block: shared.max_replacements_per_block,
         state_stream_max_maker_slots: shared.state_stream_max_maker_slots,
+        ofa_target_block_span: shared.ofa_target_block_span,
         state_stream_min_bid_step_bps: shared.min_bid_step_bps,
         state_stream_min_bid_step_wei: shared.min_bid_step_wei,
         backrun_gas_used: shared.backrun_gas_used,
@@ -1629,6 +1646,7 @@ pub fn resolve_replay_config(
         state_stream_max_probe_edges: shared.max_probe_edges,
         state_stream_max_replacements_per_block: shared.max_replacements_per_block,
         state_stream_max_maker_slots: shared.state_stream_max_maker_slots,
+        ofa_target_block_span: shared.ofa_target_block_span,
         state_stream_min_bid_step_bps: shared.min_bid_step_bps,
         state_stream_min_bid_step_wei: shared.min_bid_step_wei,
         backrun_gas_used: shared.backrun_gas_used,
@@ -1855,6 +1873,7 @@ pub fn resolve_accept_config(
         state_stream_max_probe_edges: shared.max_probe_edges,
         state_stream_max_replacements_per_block: shared.max_replacements_per_block,
         state_stream_max_maker_slots: shared.state_stream_max_maker_slots,
+        ofa_target_block_span: shared.ofa_target_block_span,
         state_stream_min_bid_step_bps: shared.min_bid_step_bps,
         state_stream_min_bid_step_wei: shared.min_bid_step_wei,
         backrun_gas_used: shared.backrun_gas_used,
@@ -2138,5 +2157,47 @@ mod c61_defaults_tests {
                 "unexpected error for '{bad}': {err}"
             );
         }
+    }
+
+    #[test]
+    fn c14_2_env_ofa_target_block_span_defaults_to_two_and_clamps_one_to_three() {
+        let cli = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            "/tmp/c14-2-ofa-span-test",
+            "--release-dir",
+            "/tmp/c14-2-release",
+            "--expected-release-sha256",
+            "f455f6fd8ae18fac99ca4966c14bc75ece73e6ac0275ad1bda9408ad5e0af291",
+            "--dry-run",
+        ])
+        .expect("parse live args");
+        let Command::Live(live_args) = cli.command else {
+            panic!("expected live command");
+        };
+
+        // Default when unset is 2 (`B` and `B+1`).
+        let default_cfg =
+            resolve_live_config(&live_args, &MapEnv::default()).expect("resolve default");
+        assert_eq!(default_cfg.ofa_target_block_span, 2);
+        assert_eq!(default_cfg.audit_summary_json()["ofaTargetBlockSpan"], 2);
+
+        // Explicit 1 reproduces single-block behavior; 2 and 3 preserved; out-of-range clamped 1..=3.
+        for (raw, expected) in [("0", 1u64), ("1", 1), ("2", 2), ("3", 3), ("7", 3)] {
+            let env = MapEnv::default().with("SEARCHER_OFA_TARGET_BLOCK_SPAN", raw);
+            let cfg = resolve_live_config(&live_args, &env).expect("resolve span");
+            assert_eq!(
+                cfg.ofa_target_block_span, expected,
+                "SEARCHER_OFA_TARGET_BLOCK_SPAN={raw}"
+            );
+        }
+
+        // Non-numeric values fail closed.
+        let bad_env = MapEnv::default().with("SEARCHER_OFA_TARGET_BLOCK_SPAN", "two");
+        let err = resolve_live_config(&live_args, &bad_env)
+            .err()
+            .expect("non-numeric span must fail closed");
+        assert!(err.contains("SEARCHER_OFA_TARGET_BLOCK_SPAN"), "{err}");
     }
 }
