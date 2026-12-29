@@ -969,6 +969,10 @@ pub struct BootstrappedRuntime {
     pub safety_config: LiveSafetyConfig,
     pub clock: Arc<dyn RuntimeClock>,
     pub snapshots: Arc<BlockSnapshotStore>,
+    /// Shared canonical head block number updated via `Ordering::Release` after initial seeding
+    /// and on every confirmed [`BlockHeadPricer::on_snapshot_committed`] cutover (consumed by
+    /// `ServoFeedConfig::fallback_head_block`, `C13.1`).
+    pub shared_head_block: Arc<AtomicU64>,
     pub telemetry: Arc<UnifiedTelemetrySink>,
     pub ready_report: ReadyBootstrapReport,
     pub selector_report: SelectorVmBootstrapReport,
@@ -1165,6 +1169,7 @@ pub fn bootstrap_ready_and_telemetry(
         quote_overlay: Arc::new(QuoteOverlay::default()),
     });
     let snapshots = Arc::new(BlockSnapshotStore::new(initial_snap));
+    let shared_head_block = Arc::new(AtomicU64::new(ready_report.anchor_block));
 
     Ok(BootstrappedRuntime {
         entry_mode: cfg.entry_mode,
@@ -1173,6 +1178,7 @@ pub fn bootstrap_ready_and_telemetry(
         safety_config: cfg.safety_config.clone(),
         clock: Arc::clone(&cfg.clock),
         snapshots,
+        shared_head_block,
         telemetry,
         ready_report,
         selector_report,
@@ -1187,7 +1193,13 @@ const DRY_RUN_SIGNING_TEST_KEY: &str =
 fn is_known_non_state_stream_label(stream_name: &str) -> bool {
     matches!(
         stream_name.trim().to_ascii_lowercase().as_str(),
-        "blockscan" | "public-mempool" | "mev-blocker" | "servo" | "mev-share" | "claim"
+        "block-scan"
+            | "blockscan"
+            | "public-mempool"
+            | "mev-blocker"
+            | "servo"
+            | "mev-share"
+            | "claim"
     )
 }
 
@@ -1291,6 +1303,7 @@ fn build_r2_quote_dependency_validator(
 pub struct BuiltWaveSink {
     pub sink: Arc<dyn WaveSink>,
     pub live_sink: Option<Arc<LiveMultiChannelWaveSink>>,
+    spend_sync: Option<Arc<BoundedSessionSpendPersister>>,
     pub wired_channels: Vec<WaveChannelKind>,
     pub synced_onchain_nonce: Option<u64>,
     pub bounded_session_bounds: Option<BoundedLiveSessionBounds>,
@@ -1536,13 +1549,15 @@ impl BoundedSessionSpendPersister {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         // Fail-closed accounting: include both committed and in-flight reserved spend so an
-        // abrupt restart NEVER under-counts cumulative spend.
+        // abrupt restart NEVER under-counts cumulative spend, while allowing reconciled
+        // missed-block refunds (or definite pre-send rejections) to sync downward cleanly
+        // without ever resetting `initial_bounds.cumulative_spent_wei` (`C13.1`).
         let total_spent = self
             .initial_bounds
             .cumulative_spent_wei
             .saturating_add(budget.committed_wei())
             .saturating_add(budget.reserved_wei());
-        if total_spent > *last {
+        if total_spent != *last {
             let state = PersistedBoundedSessionState {
                 session_id: self.session_id.clone(),
                 start_block: self.initial_bounds.first_target_block,
@@ -1590,6 +1605,10 @@ impl PersistingBoundedSessionWaveSink {
 
     fn live_sink(&self) -> Arc<LiveMultiChannelWaveSink> {
         Arc::clone(&self.inner)
+    }
+
+    fn spend_persister(&self) -> Arc<BoundedSessionSpendPersister> {
+        Arc::clone(&self.persister)
     }
 
     fn sync_spend_state(&self) {
@@ -2019,6 +2038,67 @@ fn resolve_max_executor_standing_weth_wei(env: &dyn EnvSource) -> Result<U256, S
     )
 }
 
+/// Default MEV Blocker searcher `eth_sendBundle` RPC endpoint (`C13.1`, verified in
+/// `mev_submitter::wire_core::assert_channel_endpoint_allowed`).
+pub const DEFAULT_MEV_BLOCKER_RPC_URL: &str = "https://searchers.mevblocker.io";
+
+/// Resolves the MEV Blocker RPC submission endpoint from `MEV_BLOCKER_RPC_URL`, defaulting to
+/// [`DEFAULT_MEV_BLOCKER_RPC_URL`] (`https://searchers.mevblocker.io`, `C13.1`).
+pub fn resolve_mev_blocker_rpc_url(env: &dyn EnvSource) -> String {
+    env.get("MEV_BLOCKER_RPC_URL")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_MEV_BLOCKER_RPC_URL.to_string())
+}
+
+/// Stage 6.5 P0-2 fail-fast preflight guard (`C13.1`):
+/// If live `--broadcast` enables any `bombora` State-Stream (via default dual-stream config,
+/// `SEARCHER_BUILDER_STATE_STREAM_URLS`, `SEARCHER_BUILDER_STATE_STREAM_URL`, or
+/// `BOMBORA_STATE_STREAM_WS_URL`), require BOTH `WaveChannelKind::BuilderBundle` in
+/// `cfg.enabled_channels` AND a non-empty `BOMBORA_RELAY_URL` so Bombora waves can NEVER hit a
+/// missing origin-builder endpoint or silently leak to another builder.
+fn assert_live_broadcast_state_stream_builder_routes_ready(
+    cfg: &ResolvedRuntimeConfig,
+    env: &dyn EnvSource,
+) -> Result<(), String> {
+    if cfg.entry_mode != EntryMode::Live || !cfg.broadcast_enabled || cfg.dry_run {
+        return Ok(());
+    }
+    if !cfg.enabled_streams.contains(&OrderflowStreamKind::StateStream) {
+        return Ok(());
+    }
+    let is_offline_fixture = cfg.package_b_state_fixture.is_some()
+        || env
+            .get("SEARCHER_LIVE_FIXTURE_DIR")
+            .is_some_and(|v| !v.trim().is_empty());
+    let endpoints = match resolve_state_stream_endpoints_from_env(env, is_offline_fixture)? {
+        StateStreamEnvResolution::Endpoints(eps) => eps,
+        StateStreamEnvResolution::DisabledByEnv(_)
+        | StateStreamEnvResolution::SkippedOfflineFixture => return Ok(()),
+    };
+    let bombora_streams: Vec<&str> = endpoints
+        .iter()
+        .map(|ep| ep.stream_name.as_str())
+        .filter(|name| name.to_ascii_lowercase().contains("bombora"))
+        .collect();
+    if bombora_streams.is_empty() {
+        return Ok(());
+    }
+    let has_builder_bundle = cfg
+        .enabled_channels
+        .contains(&WaveChannelKind::BuilderBundle);
+    let has_bombora_relay_url = env
+        .get("BOMBORA_RELAY_URL")
+        .is_some_and(|v| !v.trim().is_empty());
+    if !has_builder_bundle || !has_bombora_relay_url {
+        return Err(format!(
+            "Stage 6.5 live broadcast fail-closed (P0-2): Bombora State-Stream [{}] is enabled without a matching Bombora builder endpoint (set BOMBORA_RELAY_URL with --channels including builder-bundle, or restrict SEARCHER_BUILDER_STATE_STREAM_URLS=titan-eu / off)",
+            bombora_streams.join(",")
+        ));
+    }
+    Ok(())
+}
+
 /// Verified read-only Stage 6.5 live broadcast preflight bundle shared between Step 0 fail-fast
 /// preflight (BEFORE 210s cold-start) and Step 6 full `LiveMultiChannelWaveSink` construction
 /// (AFTER cold-start). Strictly read-only: NEVER anchors `bounded-session-state.json` or syncs
@@ -2072,6 +2152,19 @@ fn verify_live_broadcast_readonly_preflight(
             boot.safety_config.owner_address
         ));
     }
+
+    if cfg.enabled_channels.is_empty() {
+        return Err(
+            "Stage 6.5 live broadcast guard (P0-14): enabled_channels cannot be empty".to_string(),
+        );
+    }
+    if cfg.enabled_channels.contains(&WaveChannelKind::DryRun) {
+        return Err(
+            "Stage 6.5 live broadcast guard: DryRun channel forbidden when --broadcast is set"
+                .to_string(),
+        );
+    }
+    assert_live_broadcast_state_stream_builder_routes_ready(cfg, env)?;
 
     // Require verified loopback Reth RPC for on-chain safety proofs & pending nonce sync (0 CU).
     let rpc_url = cfg.rpc_url.as_deref().ok_or_else(|| {
@@ -2173,18 +2266,6 @@ fn verify_live_broadcast_readonly_preflight(
     } else {
         None
     };
-
-    if cfg.enabled_channels.is_empty() {
-        return Err(
-            "Stage 6.5 live broadcast guard (P0-14): enabled_channels cannot be empty".to_string(),
-        );
-    }
-    if cfg.enabled_channels.contains(&WaveChannelKind::DryRun) {
-        return Err(
-            "Stage 6.5 live broadcast guard: DryRun channel forbidden when --broadcast is set"
-                .to_string(),
-        );
-    }
 
     Ok(VerifiedLiveBroadcastPreflight {
         signer_pk,
@@ -2389,6 +2470,7 @@ pub fn build_production_wave_sink_with_env(
                 cfg.entry_mode,
             )),
             live_sink: None,
+            spend_sync: None,
             wired_channels: vec![WaveChannelKind::DryRun],
             synced_onchain_nonce: None,
             bounded_session_bounds: None,
@@ -2576,6 +2658,7 @@ pub fn build_production_wave_sink_with_env(
             "Stage 6.5 live broadcast guard (P0-14): enabled_channels cannot be empty".to_string(),
         );
     }
+    assert_live_broadcast_state_stream_builder_routes_ready(cfg, env)?;
 
     let mut dedup_channels: Vec<WaveChannelKind> = Vec::with_capacity(cfg.enabled_channels.len());
     for &ch in &cfg.enabled_channels {
@@ -2633,10 +2716,7 @@ pub fn build_production_wave_sink_with_env(
                 routes.push(ChannelRouteConfig::mev_share(url));
             }
             WaveChannelKind::MevBlocker => {
-                let url = env
-                    .get("MEV_BLOCKER_RPC_URL")
-                    .filter(|s| !s.trim().is_empty())
-                    .unwrap_or_else(|| "https://rpc.mevblocker.io".to_string());
+                let url = resolve_mev_blocker_rpc_url(env);
                 assert_channel_endpoint_allowed(
                     PrivateChannelEndpointKind::MevBlocker,
                     &url,
@@ -2698,9 +2778,11 @@ pub fn build_production_wave_sink_with_env(
         bounded_session_bounds.clone(),
     );
     let live_sink = persisting_sink.live_sink();
+    let spend_sync = persisting_sink.spend_persister();
     Ok(BuiltWaveSink {
         sink: Arc::new(persisting_sink),
         live_sink: Some(live_sink),
+        spend_sync: Some(spend_sync),
         wired_channels,
         synced_onchain_nonce: Some(pending_nonce),
         bounded_session_bounds: Some(bounded_session_bounds),
@@ -3155,6 +3237,34 @@ fn orderflow_stream_diag_label(kind: OrderflowStreamKind) -> &'static str {
     }
 }
 
+/// Builds the live [`ServoFeedConfig`] wired to `boot.shared_head_block` so SERVO payloads
+/// omitting `targetBlock` resolve `head_block + 1` instead of dropping 100% of orders (`C13.1`).
+pub fn build_live_servo_feed_config(
+    boot: &BootstrappedRuntime,
+    env: &dyn EnvSource,
+) -> Option<ServoFeedConfig> {
+    let api_key = env
+        .get("SERVO_API_KEY")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())?;
+    let url = env
+        .get("SERVO_WS_URL")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_SERVO_WS_URL.to_string());
+    let current_snap_block = boot.snapshots.load().block_number;
+    if current_snap_block > 0 && boot.shared_head_block.load(Ordering::Acquire) == 0 {
+        boot.shared_head_block
+            .store(current_snap_block, Ordering::Release);
+    }
+    Some(ServoFeedConfig {
+        ws_url: url,
+        api_key,
+        fallback_head_block: Some(Arc::clone(&boot.shared_head_block)),
+        ..ServoFeedConfig::default()
+    })
+}
+
 /// Single Wave R4 production `OrderflowFeed` builder covering ALL 6 live Tokio streams
 /// (`StateStream`, `PublicMempool`, `MevBlocker`, `Servo`, `MevShare`, `Claim`) and offline
 /// [`ReplayOrderflowFeed`] (`Sequential | EventOverlap | Wall1x`) across `live | replay | accept`.
@@ -3313,24 +3423,8 @@ pub fn build_production_orderflow_feed_with_r2_and_env(
                         }
                     }
                     OrderflowStreamKind::Servo => {
-                        if let Some(api_key) = env
-                            .get("SERVO_API_KEY")
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                        {
-                            let url = env
-                                .get("SERVO_WS_URL")
-                                .map(|s| s.trim().to_string())
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or_else(|| DEFAULT_SERVO_WS_URL.to_string());
-                            let feed = ServoOrderflowFeed::new(
-                                ServoFeedConfig {
-                                    ws_url: url,
-                                    api_key,
-                                    ..ServoFeedConfig::default()
-                                },
-                                Arc::clone(&boot.clock),
-                            )?;
+                        if let Some(servo_cfg) = build_live_servo_feed_config(boot, env) {
+                            let feed = ServoOrderflowFeed::new(servo_cfg, Arc::clone(&boot.clock))?;
                             builder = builder.add_feed(Box::new(feed));
                             wired_streams.push("Servo".to_string());
                         } else {
@@ -10022,9 +10116,10 @@ pub type SharedR2AddressIndex = Arc<RwLock<Arc<StateStreamAddressIndex>>>;
 type LiveHeadAccountReader =
     Arc<dyn Fn(u64, B256, Address) -> Result<(u64, U256), String> + Send + Sync>;
 
-/// Per-head live nonce & ETH balance reconciler wired on `ProductionBlockPricer` (`C13-2` P0).
+/// Per-head live nonce, ETH balance & persisted spend reconciler wired on `ProductionBlockPricer` (`C13-2` P0 / `C13.1`).
 struct LiveHeadReconciler {
     sink: Arc<LiveMultiChannelWaveSink>,
+    spend_sync: Option<Arc<BoundedSessionSpendPersister>>,
     owner: Address,
     revm_core: Arc<RevmCoreInner>,
     clock: Arc<dyn RuntimeClock>,
@@ -10117,9 +10212,13 @@ pub struct ProductionBlockPricer<Q: HeaderAwareL0EdgeQuoter = ProductionL0EdgeQu
     /// and dropped immediately on `on_snapshot_discarded` or before the next build.
     pending_enum_table: Option<PendingEnumTableCandidate>,
     /// Uncommitted `(block_number, block_hash, graph_generation)` produced by `price_block`,
-    /// consumed inside `on_snapshot_committed` to reconcile live on-chain nonce & balance (`C13-2`).
+    /// consumed inside `on_snapshot_committed` to update `shared_head_block` and reconcile live
+    /// on-chain nonce, balance & persisted spend (`C13-2` / `C13.1`).
     pending_committed_head: Option<(u64, B256, u64)>,
-    /// Optional per-head live nonce & ETH balance reconciler (`C13-2` P0).
+    /// Optional shared canonical head block updated via `Ordering::Release` on every confirmed
+    /// `on_snapshot_committed` cutover (consumed by `ServoFeedConfig::fallback_head_block`, `C13.1`).
+    shared_head_block: Option<Arc<AtomicU64>>,
+    /// Optional per-head live nonce, ETH balance & persisted spend reconciler (`C13-2` P0 / `C13.1`).
     live_head_reconciler: Option<LiveHeadReconciler>,
     /// Set during `execute_full_cold_start_rebaseline` so the subsequent
     /// `prepare_snapshot_enum_table` forces a full `UnifiedEnumTable::from_block_snapshot` build.
@@ -10184,6 +10283,14 @@ impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
         self.r2_address_index.as_ref()
     }
 
+    /// Attaches a shared canonical head block atomic updated via `Ordering::Release` on every
+    /// confirmed `on_snapshot_committed` cutover (consumed by `ServoFeedConfig`, `C13.1`).
+    #[allow(dead_code)]
+    pub fn with_shared_head_block(mut self, shared_head_block: Arc<AtomicU64>) -> Self {
+        self.shared_head_block = Some(shared_head_block);
+        self
+    }
+
     /// Attaches the live per-head [`LiveMultiChannelWaveSink`] reconciler invoked on every
     /// canonical `on_snapshot_committed` cutover (`C13-2` P0).
     #[allow(dead_code)]
@@ -10196,6 +10303,7 @@ impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
     ) -> Self {
         self.live_head_reconciler = Some(LiveHeadReconciler {
             sink,
+            spend_sync: None,
             owner,
             revm_core,
             clock,
@@ -10215,11 +10323,23 @@ impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
     ) -> Self {
         self.live_head_reconciler = Some(LiveHeadReconciler {
             sink,
+            spend_sync: None,
             owner,
             revm_core,
             clock,
             account_reader: Some(account_reader),
         });
+        self
+    }
+
+    #[cfg(test)]
+    fn with_live_head_reconciler_spend_sync(
+        mut self,
+        spend_sync: Arc<BoundedSessionSpendPersister>,
+    ) -> Self {
+        if let Some(ref mut reconciler) = self.live_head_reconciler {
+            reconciler.spend_sync = Some(spend_sync);
+        }
         self
     }
 
@@ -11156,6 +11276,12 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
                 (cur.block_hash == block_hash && cur.graph_generation == graph_generation)
                     .then_some(cur.block_number)
             });
+        // C13.1: Publish canonical committed head block lock-free for Servo `fallback_head_block`.
+        if let (Some(head_block), Some(shared_head)) =
+            (committed_head_block, self.shared_head_block.as_ref())
+        {
+            shared_head.store(head_block, Ordering::Release);
+        }
         if let (Some(head_block), Some(reconciler)) =
             (committed_head_block, self.live_head_reconciler.as_ref())
         {
@@ -11179,13 +11305,23 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
                         now_ms,
                     ) {
                         Ok(summary) => {
+                            let live_budget = reconciler.sink.spend_budget();
+                            if let Some(ref spend_sync) = reconciler.spend_sync {
+                                spend_sync.sync_spend_state_with_budget(live_budget.as_ref());
+                            }
+                            let committed_wei = live_budget
+                                .as_ref()
+                                .map(|b| b.committed_wei())
+                                .unwrap_or(U256::ZERO);
                             let _ = self.telemetry.emit_live_log_line(&format!(
-                                "[searcher/live-head-reconcile] headBlock={} pendingNonce={} balanceWei={} confirmed={} droppedAged={}",
+                                "[searcher/live-head-reconcile] headBlock={} pendingNonce={} balanceWei={} confirmed={} droppedAged={} committedWei={} refundedWei={}",
                                 head_block,
                                 owner_nonce,
                                 owner_eth_balance,
                                 summary.confirmed_orders.len(),
                                 summary.dropped_aged_orders.len(),
+                                committed_wei,
+                                summary.refunded_spend_wei,
                             ));
                         }
                         Err(err) => {
@@ -12239,6 +12375,7 @@ fn build_production_block_pricer(
         committed_enum_table: None,
         pending_enum_table: None,
         pending_committed_head: None,
+        shared_head_block: Some(Arc::clone(&boot.shared_head_block)),
         live_head_reconciler,
         pending_force_full_enum_rebuild: false,
         p5_incremental_enum_rebuilds_total: 0,
@@ -12780,6 +12917,11 @@ pub fn build_production_runtime_components_with_env(
         &pricing_state_keys,
         leg_session.clone(),
     )?;
+    let seeded_head_block = boot.snapshots.load().block_number;
+    if seeded_head_block > 0 {
+        boot.shared_head_block
+            .store(seeded_head_block, Ordering::Release);
+    }
 
     // 4. R2OverlayCoordinator::with_revm sharing the exact same `Arc<RevmCoreInner>`.
     let r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
@@ -12854,6 +12996,7 @@ pub fn build_production_runtime_components_with_env(
     let live_head_reconciler = built_sink.live_sink.as_ref().map(|live_sink| {
         LiveHeadReconciler {
             sink: Arc::clone(live_sink),
+            spend_sync: built_sink.spend_sync.clone(),
             owner: boot.safety_config.owner_address,
             revm_core: Arc::clone(&shared_revm.revm_core),
             clock: Arc::clone(&boot.clock),
@@ -14286,6 +14429,7 @@ mod tests {
             committed_enum_table: None,
             pending_enum_table: None,
             pending_committed_head: None,
+            shared_head_block: None,
             live_head_reconciler: None,
             pending_force_full_enum_rebuild: false,
             p5_incremental_enum_rebuilds_total: 0,
@@ -14777,6 +14921,7 @@ mod tests {
         let r2 = Arc::new(R2OverlayCoordinator::new(Arc::clone(&boot.snapshots)));
         let env = MapEnv::default()
             .with("SEARCHER_PRIVATE_KEY", anvil0_pk)
+            .with("SEARCHER_BUILDER_STATE_STREAM_URLS", "titan-eu")
             .with("MEV_BLOCKER_API_KEY", "test-blocker-key")
             .with("SERVO_API_KEY", "test-servo-key");
 
@@ -15319,7 +15464,9 @@ mod tests {
         let boot = bootstrap_ready_and_telemetry(&cfg, &ready_provider, &selector_provider)
             .expect("bootstrap");
         let r2 = Arc::new(R2OverlayCoordinator::new(Arc::clone(&boot.snapshots)));
-        let env = MapEnv::default().with("SEARCHER_PRIVATE_KEY", anvil0_pk);
+        let env = MapEnv::default()
+            .with("SEARCHER_PRIVATE_KEY", anvil0_pk)
+            .with("SEARCHER_BUILDER_STATE_STREAM_URLS", "titan-eu");
 
         // Part A: Unswept WETH above 0.01 WETH ceiling MUST fail closed!
         let err_weth = match build_production_wave_sink_with_env(&cfg, &boot, Arc::clone(&r2), &env)
@@ -16882,6 +17029,7 @@ mod tests {
                 folding_policy: None,
             },
             snapshots,
+            shared_head_block: Arc::new(AtomicU64::new(26_708_683)),
             telemetry: Arc::clone(&telemetry),
             clock,
         };
@@ -18285,6 +18433,7 @@ mod tests {
             committed_enum_table: None,
             pending_enum_table: None,
             pending_committed_head: None,
+            shared_head_block: None,
             live_head_reconciler: None,
             pending_force_full_enum_rebuild: false,
             p5_incremental_enum_rebuilds_total: 0,
@@ -19041,6 +19190,7 @@ mod tests {
             committed_enum_table: None,
             pending_enum_table: None,
             pending_committed_head: None,
+            shared_head_block: None,
             live_head_reconciler: None,
             pending_force_full_enum_rebuild: false,
             p5_incremental_enum_rebuilds_total: 0,
@@ -21959,6 +22109,7 @@ mod tests {
             committed_enum_table: None,
             pending_enum_table: None,
             pending_committed_head: None,
+            shared_head_block: None,
             live_head_reconciler: None,
             pending_force_full_enum_rebuild: false,
             p5_incremental_enum_rebuilds_total: 0,
@@ -22418,7 +22569,9 @@ mod tests {
         let boot = bootstrap_ready_and_telemetry(&cfg, &ready_provider, &selector_provider)
             .expect("bootstrap");
         let r2 = Arc::new(R2OverlayCoordinator::new(Arc::clone(&boot.snapshots)));
-        let env_default = MapEnv::default().with("SEARCHER_PRIVATE_KEY", anvil0_pk);
+        let env_default = MapEnv::default()
+            .with("SEARCHER_PRIVATE_KEY", anvil0_pk)
+            .with("SEARCHER_BUILDER_STATE_STREAM_URLS", "titan-eu");
 
         // (a) & (d): Mainnet WETH warm-slot dust (`5_970_000_000_000 wei`) + non-WETH dust/spam/revert
         // tokens PASS default `0.01 WETH` ceiling and emit ONE transparent `[searcher/live-standing-audit]` line!
@@ -22488,6 +22641,7 @@ mod tests {
         // (c) `SEARCHER_MAX_EXECUTOR_WETH_ETH=0` restores strict `0 wei` WETH fail-closed!
         let env_strict_zero = MapEnv::default()
             .with("SEARCHER_PRIVATE_KEY", anvil0_pk)
+            .with("SEARCHER_BUILDER_STATE_STREAM_URLS", "titan-eu")
             .with("SEARCHER_MAX_EXECUTOR_WETH_ETH", "0");
         weth_balance_wei.store(5_970_000_000_000u64, Ordering::Release);
         let err_zero_dust = match build_production_wave_sink_with_env(
@@ -22521,6 +22675,7 @@ mod tests {
         for bad in ["-0.01", "abc", ".", "1.2.3", "0.0000000000000000001"] {
             let env_bad = MapEnv::default()
                 .with("SEARCHER_PRIVATE_KEY", anvil0_pk)
+                .with("SEARCHER_BUILDER_STATE_STREAM_URLS", "titan-eu")
                 .with("SEARCHER_MAX_EXECUTOR_WETH_ETH", bad);
             assert!(
                 build_production_wave_sink_with_env(&cfg, &boot, Arc::clone(&r2), &env_bad)
@@ -22698,7 +22853,9 @@ mod tests {
             "expected preflight signer mismatch before Step 1/cold-start, got: {err_wrong_pk}"
         );
 
-        let env_ok = MapEnv::default().with("SEARCHER_PRIVATE_KEY", anvil0_pk);
+        let env_ok = MapEnv::default()
+            .with("SEARCHER_PRIVATE_KEY", anvil0_pk)
+            .with("SEARCHER_BUILDER_STATE_STREAM_URLS", "titan-eu");
 
         // 1b. Owner ETH below floor aborts in Step 0 BEFORE MDBX / cold-start!
         fault_mode.store(1, Ordering::Release);
@@ -23592,6 +23749,7 @@ mod tests {
             committed_enum_table: None,
             pending_enum_table: None,
             pending_committed_head: None,
+            shared_head_block: None,
             live_head_reconciler: None,
             pending_force_full_enum_rebuild: false,
             p5_incremental_enum_rebuilds_total: 0,
@@ -23915,6 +24073,7 @@ mod tests {
             committed_enum_table: None,
             pending_enum_table: None,
             pending_committed_head: None,
+            shared_head_block: None,
             live_head_reconciler: None,
             pending_force_full_enum_rebuild: false,
             p5_incremental_enum_rebuilds_total: 0,
@@ -24043,6 +24202,861 @@ mod tests {
 
         stop_srv.store(true, Ordering::Relaxed);
         let _ = srv_handle.join();
+        let _ = fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn c13_1_block_scan_hyphen_label_passes_quote_dependency_validator() {
+        let clock: Arc<dyn RuntimeClock> =
+            Arc::new(mev_contracts::VirtualClock::new(1_799_000_000_000));
+        let head_hash = B256::repeat_byte(0xab);
+        let head_hash_hex = format!("{head_hash:#x}");
+        let topo = StaticTopology::build(
+            1,
+            "c13-1-validator",
+            B256::repeat_byte(0x01),
+            Vec::new(),
+        );
+        let snap = Arc::new(BlockSnapshot {
+            execution_epoch: 7,
+            graph_generation: 3,
+            block_number: 26_734_100,
+            block_hash: head_hash,
+            parent_hash: B256::repeat_byte(0xaa),
+            timestamp_sec: 1_799_000_000,
+            base_fee_per_gas_wei: 1_000_000_000,
+            next_base_fee_wei: 1_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: topo,
+            quote_overlay: Arc::new(QuoteOverlay::default()),
+        });
+        let snapshots = Arc::new(BlockSnapshotStore::new(Arc::clone(&snap)));
+        let r2 = Arc::new(R2OverlayCoordinator::new(snapshots));
+        r2.commit_block_snapshot(snap, CommitSnapshotMeta::default())
+            .expect("commit snapshot");
+
+        let validator = build_r2_quote_dependency_validator(r2, Arc::clone(&clock), true);
+
+        let mk_req = |stream_name: &str| QuoteDependencyCheckRequest {
+            stream_name: stream_name.to_string(),
+            connection_epoch: 1,
+            head_hash: head_hash_hex.clone(),
+            graph_generation: 3,
+            target_block: 26_734_101,
+            pinned_venue_versions: Vec::new(),
+            shared_state_versions: Vec::new(),
+            quote_expiry_ms: 1_799_000_010_000,
+            frame_deadline_ms: 1_799_000_010_000,
+            now_ms: Some(1_799_000_000_000),
+        };
+
+        // 1. Both `"block-scan"` (emitted by `SearcherCore`) and legacy `"blockscan"` plus all
+        //    other non-State-Stream labels MUST pass without `"missing_quote_version_tracker"`.
+        for label in [
+            "block-scan",
+            "BLOCK-SCAN",
+            "blockscan",
+            "public-mempool",
+            "mev-blocker",
+            "servo",
+            "mev-share",
+            "claim",
+        ] {
+            let res = validator.validate(&mk_req(label));
+            assert!(
+                res.valid,
+                "C13.1: non-State-Stream label '{label}' must pass quote dependency validator, got reason={:?}",
+                res.reason
+            );
+        }
+
+        // 2. Stale head hash / stale target block on `"block-scan"` MUST still fail closed!
+        let mut stale_head = mk_req("block-scan");
+        stale_head.head_hash = format!("{:#x}", B256::repeat_byte(0xff));
+        let res_stale_head = validator.validate(&stale_head);
+        assert!(!res_stale_head.valid);
+        assert_eq!(res_stale_head.reason.as_deref(), Some("stale_head_hash"));
+
+        let mut stale_block = mk_req("block-scan");
+        stale_block.target_block = 26_734_100;
+        let res_stale_block = validator.validate(&stale_block);
+        assert!(!res_stale_block.valid);
+        assert_eq!(res_stale_block.reason.as_deref(), Some("stale_target_block"));
+
+        // 3. Unknown / State-Stream names without an active tracker MUST still fail closed!
+        for state_stream_name in ["titan-eu", "bombora", "custom-builder", ""] {
+            let res = validator.validate(&mk_req(state_stream_name));
+            assert!(
+                !res.valid,
+                "State-Stream / unknown label '{state_stream_name}' without tracker must fail closed"
+            );
+            assert_eq!(
+                res.reason.as_deref(),
+                Some("missing_quote_version_tracker"),
+                "label='{state_stream_name}' got {:?}",
+                res.reason
+            );
+        }
+
+        // 4. Even `"block-scan"` carrying pinned venue versions without a tracker MUST fail closed!
+        let mut pinned_req = mk_req("block-scan");
+        pinned_req
+            .pinned_venue_versions
+            .push(("venue-1".to_string(), 1));
+        let res_pinned = validator.validate(&pinned_req);
+        assert!(!res_pinned.valid);
+        assert_eq!(
+            res_pinned.reason.as_deref(),
+            Some("missing_quote_version_tracker")
+        );
+    }
+
+    #[test]
+    fn c13_1_mev_blocker_default_url_is_searchers_endpoint() {
+        // 1. Default (unset or whitespace-only) MUST be `https://searchers.mevblocker.io`.
+        let default_url = resolve_mev_blocker_rpc_url(&MapEnv::default());
+        assert_eq!(default_url, "https://searchers.mevblocker.io");
+        assert_eq!(DEFAULT_MEV_BLOCKER_RPC_URL, "https://searchers.mevblocker.io");
+        assert_channel_endpoint_allowed(
+            PrivateChannelEndpointKind::MevBlocker,
+            &default_url,
+            false,
+        )
+        .expect("https://searchers.mevblocker.io must be allowed in MevBlocker allowlist");
+
+        let blank_env = MapEnv::default().with("MEV_BLOCKER_RPC_URL", "   ");
+        assert_eq!(
+            resolve_mev_blocker_rpc_url(&blank_env),
+            "https://searchers.mevblocker.io"
+        );
+
+        // 2. Explicit `MEV_BLOCKER_RPC_URL` override is preserved cleanly (with whitespace trimmed).
+        let override_env =
+            MapEnv::default().with("MEV_BLOCKER_RPC_URL", "  https://rpc.mevblocker.io  ");
+        let resolved_override = resolve_mev_blocker_rpc_url(&override_env);
+        assert_eq!(resolved_override, "https://rpc.mevblocker.io");
+        assert_channel_endpoint_allowed(
+            PrivateChannelEndpointKind::MevBlocker,
+            &resolved_override,
+            false,
+        )
+        .expect("explicit https://rpc.mevblocker.io override must be allowed");
+    }
+
+    #[test]
+    fn c13_1_persisted_session_spend_sync_reflects_reconciled_refund() {
+        let run_dir = make_unique_temp_dir("c13_1_persisted_spend_refund");
+        let state_path = bounded_session_state_path(&run_dir);
+        let prior_spent = U256::from(40_000_000_000_000_000u128); // 0.04 ETH from prior run
+        let initial_bounds = BoundedLiveSessionBounds {
+            first_target_block: 26_734_100,
+            last_target_block: 26_734_199,
+            cumulative_spent_wei: prior_spent,
+        };
+        persist_bounded_session_state(
+            &state_path,
+            &PersistedBoundedSessionState {
+                session_id: "sess-c13-1-refund".to_string(),
+                start_block: initial_bounds.first_target_block,
+                end_block: initial_bounds.last_target_block,
+                cumulative_spent_wei: prior_spent.to_string(),
+            },
+        )
+        .expect("persist initial state");
+
+        let read_persisted = || -> PersistedBoundedSessionState {
+            serde_json::from_str(&fs::read_to_string(&state_path).expect("read state"))
+                .expect("parse state")
+        };
+
+        let budget = SessionSpendBudget::new(U256::from(160_000_000_000_000_000u128));
+        let persister = Arc::new(BoundedSessionSpendPersister::new(
+            Some(budget.clone()),
+            state_path.clone(),
+            "sess-c13-1-refund".to_string(),
+            initial_bounds.clone(),
+        ));
+
+        // 1. In-flight reservation persists upward (fail-closed), then definite rejection refunds
+        //    and persists downward cleanly back to `prior_spent` (0.04 ETH)!
+        let guard_reject = budget
+            .try_reserve(U256::from(15_000_000_000_000_000u128))
+            .expect("reserve 0.015 ETH");
+        persister.sync_spend_state();
+        assert_eq!(
+            read_persisted().cumulative_spent_wei,
+            "55000000000000000",
+            "in-flight reservation must persist fail-closed upward (0.04 + 0.015 = 0.055 ETH)"
+        );
+        guard_reject.refund_definite_rejection();
+        persister.sync_spend_state();
+        let after_reject = read_persisted();
+        assert_eq!(
+            after_reject.cumulative_spent_wei,
+            "40000000000000000",
+            "definite rejection refund must sync bounded-session-state.json downward to 0.04 ETH"
+        );
+        assert_eq!(after_reject.start_block, initial_bounds.first_target_block);
+        assert_eq!(after_reject.end_block, initial_bounds.last_target_block);
+
+        // 2. Committed spend persists upward (0.04 + 0.03 = 0.07 ETH), then reconciled budget with
+        //    missed-block refund (0.02 ETH refunded, 0.01 ETH remaining committed) updates downward
+        //    to 0.05 ETH, and full current-run refund (0 committed) settles at 0.04 ETH — NEVER
+        //    losing `initial_bounds.cumulative_spent_wei`!
+        let g_commit = budget
+            .try_reserve(U256::from(30_000_000_000_000_000u128))
+            .expect("reserve 0.03 ETH");
+        g_commit.commit();
+        persister.sync_spend_state();
+        assert_eq!(read_persisted().cumulative_spent_wei, "70000000000000000");
+
+        let reconciled_partial = SessionSpendBudget::new(U256::from(160_000_000_000_000_000u128));
+        reconciled_partial
+            .try_reserve(U256::from(10_000_000_000_000_000u128))
+            .expect("reserve 0.01 ETH")
+            .commit();
+        persister.sync_spend_state_with_budget(Some(&reconciled_partial));
+        assert_eq!(
+            read_persisted().cumulative_spent_wei,
+            "50000000000000000",
+            "partial missed-block refund must persist downward from 0.07 to 0.05 ETH"
+        );
+
+        let reconciled_zero = SessionSpendBudget::new(U256::from(160_000_000_000_000_000u128));
+        persister.sync_spend_state_with_budget(Some(&reconciled_zero));
+        let final_state = read_persisted();
+        assert_eq!(
+            final_state.cumulative_spent_wei,
+            prior_spent.to_string(),
+            "full current-run refund must stop at initial_bounds.cumulative_spent_wei (never 0)"
+        );
+        assert_eq!(final_state.session_id, "sess-c13-1-refund");
+        assert_eq!(final_state.start_block, initial_bounds.first_target_block);
+        assert_eq!(final_state.end_block, initial_bounds.last_target_block);
+
+        // 3. End-to-end `LiveHeadReconciler` + `ProductionBlockPricer::on_snapshot_committed`
+        //    invokes `spend_sync.sync_spend_state_with_budget` and logs `committedWei=...`!
+        let now_ms = 1_799_010_000_000u64;
+        let clock: Arc<dyn RuntimeClock> = Arc::new(mev_contracts::VirtualClock::new(now_ms));
+        let anvil0_pk = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+        let owner = derive_signer_address(anvil0_pk).expect("owner");
+        let bal = U256::from(150_000_000_000_000_000u128);
+        let safety_cfg = LiveSafetyConfig {
+            chain_id: 1,
+            dry_run: false,
+            broadcast_enabled: true,
+            max_single_tx_eth_wei: U256::from(200_000_000_000_000_000u128),
+            min_owner_eth_balance_wei: U256::from(50_000_000_000_000_000u128),
+            max_gas_price_wei: U256::from(100_000_000_000u128),
+            min_net_profit_wei: U256::from(1_000_000_000_000u128),
+            require_pending_bounded_live_session: true,
+            require_coinbase_tipper_deployed: true,
+            enforce_standing_position_safety: true,
+            require_trusted_metadata_for_wave: false,
+            executor_address: Address::repeat_byte(0x11),
+            owner_address: owner,
+            coinbase_tipper_address: Address::repeat_byte(0x22),
+            authorized_run_dir: run_dir.to_string_lossy().into_owned(),
+            protected_addresses: vec![Address::repeat_byte(0x11)],
+        };
+        let safety_state = LiveSafetyRuntimeState {
+            owner_eth_balance_wei: bal,
+            max_wallet_wei: Some(U256::from(200_000_000_000_000_000u128)),
+            signer_address: Some(owner),
+            onchain_executor_owner: Some(owner),
+            bounded_session: Some(BoundedLiveSessionMarker {
+                session_id: "sess-c13-1-refund".to_string(),
+                max_blocks: 100,
+                max_spend_wei: U256::from(200_000_000_000_000_000u128),
+                expires_at_ms: now_ms + 3_600_000,
+                armed: true,
+            }),
+            bounded_session_bounds: Some(initial_bounds.clone()),
+            coinbase_tipper_bytecode: mev_submitter::COINBASE_TIPPER_RUNTIME_BYTES.to_vec(),
+            expected_tipper_codehash: Some(canonical_coinbase_tipper_codehash()),
+            leaves_standing_position: false,
+            standing_position_residual_wei: U256::ZERO,
+            standing_position_authorized: false,
+            dry_run_state_only: false,
+            session_remaining_spend_wei: Some(U256::from(160_000_000_000_000_000u128)),
+            tipper_bytecode_verified_onchain: true,
+            standing_position_verified_clean: true,
+        };
+        let routes = vec![ChannelRouteConfig::builder_bundle(vec![
+            BuilderEndpointConfig::titan("http://127.0.0.1:1"),
+        ])];
+        let live_sink = Arc::new(
+            LiveMultiChannelWaveSink::new_multi_channel(routes, safety_cfg)
+                .expect("live sink")
+                .with_signer_private_key(anvil0_pk)
+                .with_allow_localhost_for_tests(true)
+                .with_followup(Arc::new(SubmissionFollowup::new(
+                    CircuitBreakerConfig::default(),
+                    Some(bal),
+                )))
+                .with_safety_state(safety_state),
+        );
+        live_sink.sync_onchain_nonce(9).expect("sync nonce 9");
+
+        // Reserve & commit 0.02 ETH on `live_sink`'s real `SessionSpendBudget`, then advance
+        // `ProductionBlockPricer::on_snapshot_committed` -> reconciler syncs state & logs `committedWei`!
+        let live_budget = live_sink.spend_budget().expect("live spend budget");
+        live_budget
+            .try_reserve(U256::from(20_000_000_000_000_000u128))
+            .expect("reserve 0.02 ETH")
+            .commit();
+
+        let mut tcfg = UnifiedTelemetryConfig::full_for_mode(
+            RunDirContract::from_run_dir(&run_dir),
+            Arc::clone(&clock),
+            "c13-1-reconcile-spend".to_string(),
+            1,
+        );
+        tcfg.enable_flight_recorder_bin = false;
+        let telemetry = Arc::new(UnifiedTelemetrySink::open_with_config(tcfg).expect("telemetry"));
+        let topo = StaticTopology::build(
+            1,
+            "c13-1-reconcile-spend",
+            B256::repeat_byte(0x01),
+            Vec::new(),
+        );
+        let h1 = B256::repeat_byte(0x11);
+        let h2 = B256::repeat_byte(0x12);
+        let seed_snap = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: 26_734_100,
+            block_hash: h1,
+            parent_hash: B256::ZERO,
+            timestamp_sec: now_ms / 1_000,
+            base_fee_per_gas_wei: 1_000_000_000,
+            next_base_fee_wei: 1_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: Arc::clone(&topo),
+            quote_overlay: Arc::new(QuoteOverlay::default()),
+        });
+        struct UnusedSpendQuoter;
+        impl L0EdgeQuoter for UnusedSpendQuoter {
+            fn probe_edge(
+                &self,
+                _req: &EdgeProbeRequest,
+                _clock: &dyn RuntimeClock,
+            ) -> Result<EdgeProbeResult, String> {
+                Err("unused".to_string())
+            }
+        }
+        impl HeaderAwareL0EdgeQuoter for UnusedSpendQuoter {}
+        let engine = L0PricingEngine::new(
+            L0PricingConfig {
+                offload_to_bulk_pool: false,
+                ..production_l0_pricing_config()
+            },
+            "c13-1-reconcile-spend".to_string(),
+            B256::repeat_byte(0x02),
+            Arc::clone(&seed_snap),
+            BTreeMap::new(),
+        );
+        let revm_core = Arc::new(RevmCoreInner::new_memory_only_inproc(1).expect("revm core"));
+        let reader: LiveHeadAccountReader = Arc::new(move |_head, _hash, _owner| Ok((9u64, bal)));
+        let mut pricer = ProductionBlockPricer {
+            entry_mode: EntryMode::Replay,
+            inner: L0EngineBlockPricer::new(engine, UnusedSpendQuoter),
+            l0_config: production_l0_pricing_config(),
+            ready_runtime: None,
+            touch_index_override: None,
+            r2_address_index: None,
+            dynamic_readset_state: None,
+            live_loopback_rpc: None,
+            live_mdbx_state_db: None,
+            replay_logs_by_block: BTreeMap::new(),
+            replay_deltas_by_block: BTreeMap::new(),
+            offline_headers_by_hash: HashMap::new(),
+            probe_manager: None,
+            committed_enum_table: None,
+            pending_enum_table: None,
+            pending_committed_head: None,
+            shared_head_block: None,
+            live_head_reconciler: None,
+            pending_force_full_enum_rebuild: false,
+            p5_incremental_enum_rebuilds_total: 0,
+            p5_full_enum_rebuilds_total: 0,
+            telemetry,
+            tape_recorder: None,
+            tape_logs_writer: None,
+            last_cutover_segments: None,
+            first_block_ready_gate: None,
+        }
+        .with_live_head_reconciler_reader(
+            Arc::clone(&live_sink),
+            owner,
+            revm_core,
+            Arc::clone(&clock),
+            reader,
+        )
+        .with_live_head_reconciler_spend_sync(Arc::clone(&persister));
+
+        let hdr2 = BlockHeaderSummary {
+            number: 26_734_101,
+            hash: h2,
+            parent_hash: h1,
+            timestamp_sec: now_ms / 1_000 + 12,
+            base_fee_per_gas_wei: 1_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            slot: None,
+        };
+        let empty_fr = mev_contracts::ForceRefreshSnapshot {
+            edge_ids: Vec::new(),
+            cap: 2_048,
+        };
+        let priced2 = pricer
+            .price_block(
+                &HeadPricingRequest {
+                    prev_snapshot: seed_snap.as_ref(),
+                    header: &hdr2,
+                    execution_epoch: 2,
+                    is_reorg: false,
+                    replaced_hash: None,
+                    force_refresh_keys: &empty_fr,
+                },
+                clock.as_ref(),
+            )
+            .expect("price 26734101");
+        pricer.on_snapshot_committed(
+            priced2.next_snapshot.block_hash,
+            priced2.next_snapshot.graph_generation,
+        );
+
+        assert_eq!(
+            read_persisted().cumulative_spent_wei,
+            "60000000000000000",
+            "LiveHeadReconciler must call spend_sync right after reconcile_onchain_head (0.04 + 0.02 = 0.06 ETH)"
+        );
+        let live_log = fs::read_to_string(run_dir.join("live.log")).expect("read live.log");
+        assert!(
+            live_log.contains(
+                "[searcher/live-head-reconcile] headBlock=26734101 pendingNonce=9"
+            ) && live_log.contains("committedWei=20000000000000000"),
+            "missing committedWei in [searcher/live-head-reconcile] log:\n{live_log}"
+        );
+
+        let _ = fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn c13_1_servo_fallback_head_block_updates_on_canonical_head_commit() {
+        let run_dir = make_unique_temp_dir("c13_1_servo_fallback_head");
+        let pinned_sha = "f455f6fd8ae18fac99ca4966c14bc75ece73e6ac0275ad1bda9408ad5e0af291";
+        let cli = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            run_dir.to_str().expect("utf8"),
+            "--dry-run",
+            "--no-fresh-prices",
+            "--expected-release-sha256",
+            pinned_sha,
+        ])
+        .expect("parse live args");
+        let cfg = match cli.command {
+            Command::Live(args) => resolve_live_config(&args, &MapEnv::default()).expect("cfg"),
+            _ => unreachable!(),
+        };
+        let venues_dir = selector_native_venues_dir();
+        let ready_provider = SyntheticReadyProvider {
+            runtime: build_synthetic_ready_runtime_with_propamm_and_claims(&venues_dir),
+        };
+        let selector_provider = SyntheticSelectorProvider { venues_dir };
+        let boot = bootstrap_ready_and_telemetry(&cfg, &ready_provider, &selector_provider)
+            .expect("bootstrap");
+
+        let anchor_block = boot.snapshots.load().block_number;
+        assert!(anchor_block > 0, "anchor_block must be non-zero");
+        assert_eq!(
+            boot.shared_head_block.load(Ordering::Acquire),
+            anchor_block,
+            "shared_head_block must initialize to anchor_block"
+        );
+
+        // 1. `build_live_servo_feed_config` wires `fallback_head_block` to `boot.shared_head_block`.
+        let servo_env = MapEnv::default().with("SERVO_API_KEY", "test-servo-api-key");
+        let servo_cfg =
+            build_live_servo_feed_config(&boot, &servo_env).expect("servo feed config present");
+        let fallback = servo_cfg
+            .fallback_head_block
+            .as_ref()
+            .expect("ServoFeedConfig.fallback_head_block MUST be Some");
+        assert!(
+            Arc::ptr_eq(fallback, &boot.shared_head_block),
+            "ServoFeedConfig.fallback_head_block MUST share boot.shared_head_block Arc"
+        );
+        assert_eq!(fallback.load(Ordering::Acquire), anchor_block);
+
+        // 2. Wire `ProductionBlockPricer` with `boot.shared_head_block` and verify uncommitted /
+        //    mismatched commits NEVER advance it while canonical `on_snapshot_committed` DOES!
+        let now_ms = boot.clock.now_unix_ms();
+        let seed_snap = boot.snapshots.load();
+        struct UnusedServoQuoter;
+        impl L0EdgeQuoter for UnusedServoQuoter {
+            fn probe_edge(
+                &self,
+                _req: &EdgeProbeRequest,
+                _clock: &dyn RuntimeClock,
+            ) -> Result<EdgeProbeResult, String> {
+                Err("unused".to_string())
+            }
+        }
+        impl HeaderAwareL0EdgeQuoter for UnusedServoQuoter {}
+        let engine = L0PricingEngine::new(
+            L0PricingConfig {
+                offload_to_bulk_pool: false,
+                ..production_l0_pricing_config()
+            },
+            "c13-1-servo-head".to_string(),
+            B256::repeat_byte(0x02),
+            Arc::clone(&seed_snap),
+            BTreeMap::new(),
+        );
+        let mut pricer = ProductionBlockPricer {
+            entry_mode: EntryMode::Replay,
+            inner: L0EngineBlockPricer::new(engine, UnusedServoQuoter),
+            l0_config: production_l0_pricing_config(),
+            ready_runtime: None,
+            touch_index_override: None,
+            r2_address_index: None,
+            dynamic_readset_state: None,
+            live_loopback_rpc: None,
+            live_mdbx_state_db: None,
+            replay_logs_by_block: BTreeMap::new(),
+            replay_deltas_by_block: BTreeMap::new(),
+            offline_headers_by_hash: HashMap::new(),
+            probe_manager: None,
+            committed_enum_table: None,
+            pending_enum_table: None,
+            pending_committed_head: None,
+            shared_head_block: None,
+            live_head_reconciler: None,
+            pending_force_full_enum_rebuild: false,
+            p5_incremental_enum_rebuilds_total: 0,
+            p5_full_enum_rebuilds_total: 0,
+            telemetry: Arc::clone(&boot.telemetry),
+            tape_recorder: None,
+            tape_logs_writer: None,
+            last_cutover_segments: None,
+            first_block_ready_gate: None,
+        }
+        .with_shared_head_block(Arc::clone(&boot.shared_head_block));
+
+        let empty_fr = mev_contracts::ForceRefreshSnapshot {
+            edge_ids: Vec::new(),
+            cap: 2_048,
+        };
+        let hdr1 = BlockHeaderSummary {
+            number: anchor_block + 1,
+            hash: B256::repeat_byte(0x31),
+            parent_hash: seed_snap.block_hash,
+            timestamp_sec: now_ms / 1_000 + 12,
+            base_fee_per_gas_wei: 1_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            slot: None,
+        };
+        let priced1 = pricer
+            .price_block(
+                &HeadPricingRequest {
+                    prev_snapshot: seed_snap.as_ref(),
+                    header: &hdr1,
+                    execution_epoch: 1,
+                    is_reorg: false,
+                    replaced_hash: None,
+                    force_refresh_keys: &empty_fr,
+                },
+                boot.clock.as_ref(),
+            )
+            .expect("price anchor+1");
+
+        // Uncommitted cutover MUST NOT advance fallback_head_block yet.
+        assert_eq!(fallback.load(Ordering::Acquire), anchor_block);
+        // Mismatched hash/generation commit MUST NOT advance fallback_head_block.
+        pricer.on_snapshot_committed(B256::repeat_byte(0xff), 999);
+        assert_eq!(fallback.load(Ordering::Acquire), anchor_block);
+
+        // Re-price and confirm canonical commit -> Servo fallback_head_block updates immediately!
+        let priced1_commit = pricer
+            .price_block(
+                &HeadPricingRequest {
+                    prev_snapshot: seed_snap.as_ref(),
+                    header: &hdr1,
+                    execution_epoch: 2,
+                    is_reorg: false,
+                    replaced_hash: None,
+                    force_refresh_keys: &empty_fr,
+                },
+                boot.clock.as_ref(),
+            )
+            .expect("re-price anchor+1");
+        pricer.on_snapshot_committed(
+            priced1_commit.next_snapshot.block_hash,
+            priced1_commit.next_snapshot.graph_generation,
+        );
+        assert_eq!(fallback.load(Ordering::Acquire), anchor_block + 1);
+
+        let hdr2 = BlockHeaderSummary {
+            number: anchor_block + 2,
+            hash: B256::repeat_byte(0x32),
+            parent_hash: hdr1.hash,
+            timestamp_sec: now_ms / 1_000 + 24,
+            base_fee_per_gas_wei: 1_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            slot: None,
+        };
+        let priced2 = pricer
+            .price_block(
+                &HeadPricingRequest {
+                    prev_snapshot: priced1_commit.next_snapshot.as_ref(),
+                    header: &hdr2,
+                    execution_epoch: 3,
+                    is_reorg: false,
+                    replaced_hash: None,
+                    force_refresh_keys: &empty_fr,
+                },
+                boot.clock.as_ref(),
+            )
+            .expect("price anchor+2");
+        pricer.on_snapshot_committed(
+            priced2.next_snapshot.block_hash,
+            priced2.next_snapshot.graph_generation,
+        );
+        assert_eq!(fallback.load(Ordering::Acquire), anchor_block + 2);
+        let _ = priced1;
+
+        let _ = fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn c13_1_live_preflight_rejects_bombora_stream_without_relay_url() {
+        let anvil0_pk = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+        let anvil0_addr = derive_signer_address(anvil0_pk).expect("anvil0 addr");
+        let tipper_addr: Address = "0x1111111111111111111111111111111111111111"
+            .parse()
+            .expect("tipper");
+        let tipper_hex = format!("0x{}", hex::encode(mev_submitter::COINBASE_TIPPER_RUNTIME_BYTES));
+        let owner_word = format!("0x000000000000000000000000{}", hex::encode(anvil0_addr.as_slice()));
+        let zero_word = format!("0x{}", "00".repeat(32));
+        let rpc_calls = Arc::new(AtomicU64::new(0));
+        let rpc_calls_bg = Arc::clone(&rpc_calls);
+        let mock_rpc = MockLoopbackRpcServer::start(move |req| {
+            rpc_calls_bg.fetch_add(1, Ordering::Relaxed);
+            match req["method"].as_str().unwrap_or("") {
+                "eth_getBalance" => serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "result": "0x214e8348c4f0000"
+                }),
+                "eth_call" => {
+                    let data = req["params"][0]["data"].as_str().unwrap_or("");
+                    if data.starts_with("0x8da5cb5b") {
+                        serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": owner_word})
+                    } else {
+                        serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": zero_word})
+                    }
+                }
+                "eth_getCode" => serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "result": tipper_hex
+                }),
+                "eth_blockNumber" => serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "result": "0x197848b"
+                }),
+                "eth_getTransactionCount" => serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "result": "0x2a"
+                }),
+                _ => serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": null}),
+            }
+        });
+
+        let run_dir = make_unique_temp_dir("c13_1_bombora_preflight");
+        let rel_dir = run_dir.join("rel");
+        fs::create_dir_all(&rel_dir).expect("mkdir rel");
+        let sess_path = run_dir.join("session-armed.json");
+        fs::write(
+            &sess_path,
+            r#"{"sessionId":"sess-c13-1-bombora","maxBlocks":10,"maxSpendWei":"100000000000000000","expiresAtMs":4102444800000,"armed":true}"#,
+        )
+        .expect("write session");
+        let pinned_sha = "f455f6fd8ae18fac99ca4966c14bc75ece73e6ac0275ad1bda9408ad5e0af291";
+        let owner_hex = format!("{anvil0_addr:#x}");
+        let tipper_str = format!("{tipper_addr:#x}");
+
+        let parse_bc_cfg = |sub_dir: &Path, channels: &str, fresh: bool| {
+            fs::create_dir_all(sub_dir).expect("mkdir sub_dir");
+            let mut argv = vec![
+                "mev-searcher",
+                "live",
+                "--run-dir",
+                sub_dir.to_str().expect("utf8"),
+                "--broadcast",
+                "--confirm-stage65-broadcast",
+                "--release-dir",
+                rel_dir.to_str().expect("utf8"),
+                "--expected-release-sha256",
+                pinned_sha,
+                "--botvm-owner",
+                owner_hex.as_str(),
+                "--coinbase-tipper",
+                tipper_str.as_str(),
+                "--rpc-url",
+                mock_rpc.url.as_str(),
+                "--channels",
+                channels,
+                "--bounded-live-session",
+                sess_path.to_str().expect("utf8"),
+            ];
+            if fresh {
+                argv.push("--fresh-prices");
+            } else {
+                argv.push("--no-fresh-prices");
+            }
+            let cli = Cli::try_parse_from(argv).expect("parse cli");
+            match cli.command {
+                Command::Live(args) => resolve_live_config(&args, &MapEnv::default()).expect("cfg"),
+                _ => unreachable!(),
+            }
+        };
+
+        let venues_dir = selector_native_venues_dir();
+        let ready_provider = SyntheticReadyProvider {
+            runtime: build_synthetic_ready_runtime_with_propamm_and_claims(&venues_dir),
+        };
+        let selector_provider = SyntheticSelectorProvider { venues_dir };
+
+        // 1. Default dual-stream (includes `bombora`!) WITHOUT `BOMBORA_RELAY_URL` MUST fail fast
+        //    in Step 0 BEFORE MDBX / cold-start and with ZERO RPC calls!
+        let cfg_fresh = parse_bc_cfg(&run_dir.join("fresh"), "builder-bundle", true);
+        let boot_fresh =
+            bootstrap_ready_and_telemetry(&cfg_fresh, &ready_provider, &selector_provider)
+                .expect("boot fresh");
+        let env_default_missing = MapEnv::default().with("SEARCHER_PRIVATE_KEY", anvil0_pk);
+        let err_default = match build_production_runtime_components_with_env(
+            &cfg_fresh,
+            &boot_fresh,
+            &env_default_missing,
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("default Bombora stream without BOMBORA_RELAY_URL must fail fast"),
+        };
+        assert!(
+            err_default.contains("BOMBORA_RELAY_URL") && !err_default.contains("P0-01"),
+            "expected preflight BOMBORA_RELAY_URL error before Step 1/cold-start, got: {err_default}"
+        );
+        assert_eq!(
+            rpc_calls.load(Ordering::Relaxed),
+            0,
+            "Bombora preflight rejection must fail before making RPC calls"
+        );
+
+        // 2. Explicit `SEARCHER_BUILDER_STATE_STREAM_URLS=bombora,titan-eu` with blank
+        //    `BOMBORA_RELAY_URL` MUST fail in BOTH preflight AND `build_production_wave_sink_with_env`.
+        let env_explicit_missing = MapEnv::default()
+            .with("SEARCHER_PRIVATE_KEY", anvil0_pk)
+            .with("SEARCHER_BUILDER_STATE_STREAM_URLS", "bombora,titan-eu")
+            .with("BOMBORA_RELAY_URL", "   ");
+        let err_explicit = match build_production_runtime_components_with_env(
+            &cfg_fresh,
+            &boot_fresh,
+            &env_explicit_missing,
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("explicit bombora without BOMBORA_RELAY_URL must fail fast"),
+        };
+        assert!(
+            err_explicit.contains("BOMBORA_RELAY_URL"),
+            "err={err_explicit}"
+        );
+
+        let r2_fresh = Arc::new(R2OverlayCoordinator::new(Arc::clone(&boot_fresh.snapshots)));
+        let err_sink = match build_production_wave_sink_with_env(
+            &cfg_fresh,
+            &boot_fresh,
+            Arc::clone(&r2_fresh),
+            &env_explicit_missing,
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("build_production_wave_sink_with_env must reject missing BOMBORA_RELAY_URL"),
+        };
+        assert!(err_sink.contains("BOMBORA_RELAY_URL"), "err={err_sink}");
+
+        // 3. Even with `BOMBORA_RELAY_URL` set, `--channels mev-share` (missing `builder-bundle`)
+        //    MUST fail closed because no Bombora builder endpoint will be constructed!
+        let cfg_no_builder = parse_bc_cfg(&run_dir.join("no_builder"), "mev-share", true);
+        let boot_no_builder =
+            bootstrap_ready_and_telemetry(&cfg_no_builder, &ready_provider, &selector_provider)
+                .expect("boot no_builder");
+        let env_with_url = MapEnv::default()
+            .with("SEARCHER_PRIVATE_KEY", anvil0_pk)
+            .with("SEARCHER_BUILDER_STATE_STREAM_URLS", "bombora,titan-eu")
+            .with("BOMBORA_RELAY_URL", "https://rpc.bombora.example");
+        let err_no_builder = match build_production_runtime_components_with_env(
+            &cfg_no_builder,
+            &boot_no_builder,
+            &env_with_url,
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("bombora enabled without builder-bundle channel must fail fast"),
+        };
+        assert!(
+            err_no_builder.contains("BOMBORA_RELAY_URL")
+                && err_no_builder.contains("builder-bundle"),
+            "err={err_no_builder}"
+        );
+
+        // 4. Positive cases: (a) `SEARCHER_BUILDER_STATE_STREAM_URLS=titan-eu` without
+        //    `BOMBORA_RELAY_URL`, (b) `SEARCHER_BUILDER_STATE_STREAM_URLS=off`, and
+        //    (c) `bombora,titan-eu` WITH `BOMBORA_RELAY_URL` all pass Step 0 preflight cleanly
+        //    and advance to Step 1 (`P0-01`) / construct `BuiltWaveSink`!
+        let env_titan_only = MapEnv::default()
+            .with("SEARCHER_PRIVATE_KEY", anvil0_pk)
+            .with("SEARCHER_BUILDER_STATE_STREAM_URLS", "titan-eu");
+        let err_reaches_step1_titan = match build_production_runtime_components_with_env(
+            &cfg_fresh,
+            &boot_fresh,
+            &env_titan_only,
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("without MDBX, Step 1 should return P0-01 after passing Step 0"),
+        };
+        assert!(
+            err_reaches_step1_titan.contains("P0-01"),
+            "titan-eu only must pass Step 0 preflight, got: {err_reaches_step1_titan}"
+        );
+
+        let err_reaches_step1_bombora_ok = match build_production_runtime_components_with_env(
+            &cfg_fresh,
+            &boot_fresh,
+            &env_with_url,
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("without MDBX, Step 1 should return P0-01 after passing Step 0"),
+        };
+        assert!(
+            err_reaches_step1_bombora_ok.contains("P0-01"),
+            "bombora + BOMBORA_RELAY_URL must pass Step 0 preflight, got: {err_reaches_step1_bombora_ok}"
+        );
+
+        let cfg_nofresh = parse_bc_cfg(&run_dir.join("nofresh"), "builder-bundle", false);
+        let boot_nofresh =
+            bootstrap_ready_and_telemetry(&cfg_nofresh, &ready_provider, &selector_provider)
+                .expect("boot nofresh");
+        let r2_nofresh = Arc::new(R2OverlayCoordinator::new(Arc::clone(&boot_nofresh.snapshots)));
+        let built_ok = build_production_wave_sink_with_env(
+            &cfg_nofresh,
+            &boot_nofresh,
+            Arc::clone(&r2_nofresh),
+            &env_with_url,
+        )
+        .expect("bombora + BOMBORA_RELAY_URL must construct live wave sink cleanly");
+        assert_eq!(built_ok.wired_channels, vec![WaveChannelKind::BuilderBundle]);
+
         let _ = fs::remove_dir_all(&run_dir);
     }
 }

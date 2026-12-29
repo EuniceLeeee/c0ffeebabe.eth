@@ -688,7 +688,8 @@ fn fact_gate_2_live_builder_bundle_multi_endpoint_auth_revoke_and_wave2_e2e() {
     sink.sync_onchain_nonce(12).expect("sync nonce");
 
     // Wave 1 submission -> fans out to Flashbots (with X-Flashbots-Signature) & Titan (no auth header)
-    let cand = make_candidate(target_block, now_ms);
+    let mut cand = make_candidate(target_block, now_ms);
+    cand.stream_name = "block-scan".to_string();
     let disp1 = sink.submit_wave(&cand, &clock);
     assert_eq!(disp1.kind, WaveDispositionKind::Submitted);
     assert_eq!(disp1.first_wave_ready_at_ms, Some(now_ms));
@@ -1019,6 +1020,7 @@ fn fact_gate_4_r15_remote_order_unknown_timeout_preservation_and_definite_reject
     w2.wave_index = 2;
     w2.revision = 2;
     w2.coinbase_bid_wei = U256::from(5_500_000_000_000_000u128);
+    w2.calldata = Bytes::from_static(&[0x09, 0xc5, 0xea, 0xbe, 0x00, 0x02]);
     w2.pinned_venue_versions = vec![("venue-a".to_string(), 1), ("venue-b".to_string(), 2)];
     let d2 = sink.submit_wave(&w2, &clock);
     assert_eq!(
@@ -1697,6 +1699,7 @@ fn astra_p0_13_single_authority_nonce_manager_sync_auto_assign_replacement_and_r
     let mut c_w2 = c_zero.clone();
     c_w2.wave_index = 2;
     c_w2.revision = 2;
+    c_w2.calldata = Bytes::from_static(&[0x09, 0xc5, 0xea, 0xbe, 0x00, 0x02]);
     let d2 = sink.submit_wave(&c_w2, &clock);
     assert_eq!(d2.kind, WaveDispositionKind::Submitted);
     assert_eq!(

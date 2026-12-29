@@ -3009,9 +3009,10 @@ impl ClaimOpportunityProvider for ReadyClaimOpportunityProvider {
 pub const DEFAULT_UNIFIED_EVAL_BUDGET_MS: u64 = 280;
 /// Legacy default `UnifiedEvaluatorConfig::enum_budget_ms` sentinel (`150 ms`).
 pub const DEFAULT_UNIFIED_ENUM_BUDGET_MS: u64 = 150;
-/// Modest reference profit (`0.005 WETH` = `5e15 wei`) converted into flash-token units when
-/// ranking non-WETH profit-tail legs by exact net-output-minus-gas (`C13-2`).
-const REF_PROFIT_TAIL_WETH_WEI: u128 = 5_000_000_000_000_000;
+/// Modest reference profit (`0.002 WETH` = `2e15 wei`, matching observed mainnet realized
+/// profit scale `0.0002–0.002 WETH`) converted into flash-token units when ranking non-WETH
+/// profit-tail legs by exact net-output-minus-gas (`C13-2`, calibrated in `C13.1`).
+const REF_PROFIT_TAIL_WETH_WEI: u128 = 2_000_000_000_000_000;
 
 /// Configuration for [`UnifiedOpportunityEvaluator`].
 #[derive(Debug, Clone)]
@@ -6423,7 +6424,10 @@ impl UnifiedOpportunityEvaluator {
         if matches!(
             disp.kind,
             WaveDispositionKind::Submitted | WaveDispositionKind::DryRunSignedReady
-        ) {
+        ) && winner.kind == WaveSettlementWinnerKind::SingleCycle
+        {
+            // `C13.1`: NEVER store flattened multi-cycle `PackedMultiCycle0x16` `edge_ids` in
+            // `incumbent_routes`, which feeds Seat #1 (`cyc=0`) single-cycle warm-start.
             self.record_incumbent_route(
                 parent_block,
                 parent_block_hash,
@@ -6477,13 +6481,17 @@ impl UnifiedOpportunityEvaluator {
             disp.kind,
             WaveDispositionKind::Submitted | WaveDispositionKind::DryRunSignedReady
         ) {
-            self.record_incumbent_route(
-                parent_block,
-                parent_block_hash,
-                stream_name,
-                seq,
-                winner.wave_candidate.edge_ids.clone(),
-            );
+            // `C13.1`: NEVER store flattened multi-cycle `PackedMultiCycle0x16` `edge_ids` in
+            // `incumbent_routes`, which feeds Seat #1 (`cyc=0`) single-cycle warm-start.
+            if winner.kind == WaveSettlementWinnerKind::SingleCycle {
+                self.record_incumbent_route(
+                    parent_block,
+                    parent_block_hash,
+                    stream_name,
+                    seq,
+                    winner.wave_candidate.edge_ids.clone(),
+                );
+            }
             self.metrics.waves_submitted.fetch_add(1, Ordering::Relaxed);
             if winner.kind == WaveSettlementWinnerKind::PackedMultiCycle0x16 {
                 self.metrics.packed_waves.fetch_add(1, Ordering::Relaxed);
@@ -24974,6 +24982,365 @@ mod tests {
             Some(vec!["e_b101_s1".into()])
         );
         assert_eq!(evaluator.incumbent_route_for(bh100, "titan-eu"), None);
+        Ok(())
+    }
+
+    #[test]
+    fn c13_1_packed_0x16_winner_never_flattens_into_incumbent_route() -> Result<(), String> {
+        let base_ms: u64 = 1_799_030_000_000;
+        let clock = VirtualClock::new(base_ms);
+        let bh = B256::repeat_byte(0xd6);
+        let parent_block: u64 = 26_728_300;
+        let revm = Arc::new(RevmCoreInner::new_memory_only_inproc(hot_pool_threads())?);
+        let topo = StaticTopology::build(1, "c13-1-0x16-incumbent", bh, Vec::new());
+        let snap = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: parent_block,
+            block_hash: bh,
+            parent_hash: B256::repeat_byte(0xd5),
+            timestamp_sec: 1_799_030_000,
+            base_fee_per_gas_wei: 1_000_000_000,
+            next_base_fee_wei: 1_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: topo,
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: parent_block,
+                block_hash: bh,
+                quotes: mev_contracts::ShardedQuoteMap::new(),
+                changed_edge_ids: BTreeSet::new(),
+                removed_edge_ids: BTreeSet::new(),
+                disabled_edge_ids: BTreeSet::new(),
+                token_to_weth_ratios: BTreeMap::new(),
+                force_refresh_edge_ids: BTreeSet::new(),
+            }),
+        });
+        let snapshots = Arc::new(BlockSnapshotStore::new(snap));
+        let r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
+            snapshots,
+            Arc::clone(&revm),
+        ));
+        let evaluator = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                chain_id: 1,
+                executor_address: BOTVM_EXECUTOR,
+                owner_address: BOTVM_OWNER,
+                weth_address: WETH_ADDRESS,
+                require_trusted_metadata_for_wave: false,
+                ..UnifiedEvaluatorConfig::default()
+            },
+            revm,
+            None,
+            None,
+            None,
+        );
+        let wave_sink = RecordingWaveSink::new();
+        let telemetry = NoopTestTelemetry::new("c13_1_packed_0x16_incumbent");
+        let ctx = OpportunityEvalContext {
+            entry_mode: EntryMode::Replay,
+            clock: &clock,
+            r2_overlay: &r2_overlay,
+            wave_sink: &wave_sink,
+            telemetry: &telemetry,
+            admission_pre_verified: false,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+
+        let mk_winner = |kind: WaveSettlementWinnerKind,
+                         stream: &str,
+                         seq: u64,
+                         edge_ids: Vec<String>,
+                         packed_count: usize|
+         -> SettledWaveResult {
+            SettledWaveResult {
+                kind,
+                optimal_amount_in_raw: U256::from(1_000_000_000_000_000_000u128),
+                economics: crate::settlement::SettledWaveEconomics {
+                    gross_profit_wei: U256::from(2_000_000_000_000_000u64),
+                    base_gas_cost_wei: U256::from(100_000_000_000_000u64),
+                    coinbase_bid_wei: U256::from(1_800_000_000_000_000u64),
+                    expected_net_profit_wei: U256::from(100_000_000_000_000u64),
+                },
+                wave_candidate: WaveCandidate {
+                    stream_name: stream.to_string(),
+                    connection_epoch: 1,
+                    seq,
+                    target_block: parent_block + 1,
+                    parent_block,
+                    head_hash: bh,
+                    graph_generation: 1,
+                    execution_epoch: 1,
+                    logical_replacement_uuid: format!("state-stream:{stream}:{}", parent_block + 1),
+                    cancel_gen: 1,
+                    revision: seq,
+                    wave_index: 1,
+                    edge_ids,
+                    executor_address: BOTVM_EXECUTOR,
+                    profit_token: WETH_ADDRESS,
+                    gross_profit_wei: U256::from(2_000_000_000_000_000u64),
+                    net_profit_wei: U256::from(100_000_000_000_000u64),
+                    coinbase_bid_wei: U256::from(1_800_000_000_000_000u64),
+                    gas_limit: 400_000,
+                    max_fee_per_gas_wei: 1_000_000_000,
+                    max_priority_fee_per_gas_wei: 0,
+                    nonce: seq,
+                    calldata: if kind == WaveSettlementWinnerKind::PackedMultiCycle0x16 {
+                        Bytes::from_static(&[0x16, 0x00])
+                    } else {
+                        Bytes::from_static(&[0x17, 0x00])
+                    },
+                    pinned_venue_versions: vec![("quote:0x11".to_string(), 1)],
+                    shared_state_versions: Vec::new(),
+                    quote_expiry_ms: base_ms + 30_000,
+                    frame_deadline_ms: base_ms + 30_000,
+                    received_at_ms: base_ms,
+                    eval_started_at_ms: base_ms,
+                },
+                bribe_mode: crate::settlement::BribePaymentMode::CoinbaseTransfer,
+                sweep_mode: None,
+                selected_cycle_indices: if packed_count > 1 {
+                    vec![0, 1]
+                } else {
+                    vec![0]
+                },
+                packed_cycle_count: packed_count,
+                packed_verification: None,
+                final_sweep_verification: None,
+                on_chain_floor_payout_wei: None,
+                packed_safe_raw_swap_gas: None,
+                secondary_evaporable_refund: None,
+            }
+        };
+
+        let flattened_0x16_edges = vec![
+            "a1".to_string(),
+            "a2".to_string(),
+            "b1".to_string(),
+            "b2".to_string(),
+        ];
+
+        // 1. Settling a `PackedMultiCycle0x16` winner on an empty slot via `submit_settled_wave_wire`
+        //    MUST NEVER store the flattened 4-edge multi-cycle route in `incumbent_routes`!
+        let packed_wire = mk_winner(
+            WaveSettlementWinnerKind::PackedMultiCycle0x16,
+            "bombora",
+            1,
+            flattened_0x16_edges.clone(),
+            2,
+        );
+        let disp_wire = evaluator.submit_settled_wave_wire(
+            &ctx,
+            &packed_wire,
+            &SubmissionContext::default(),
+            4001,
+            parent_block,
+            bh,
+            "bombora",
+            1,
+            true,
+            false,
+        )?;
+        assert_eq!(disp_wire.kind, WaveDispositionKind::DryRunSignedReady);
+        assert_eq!(
+            evaluator.incumbent_route_for(bh, "bombora"),
+            None,
+            "C13.1: submit_settled_wave_wire MUST NEVER store flattened 0x16 edge_ids in incumbent_routes"
+        );
+        assert_eq!(evaluator.metrics.waves_submitted.load(Ordering::Relaxed), 1);
+        assert_eq!(evaluator.metrics.packed_waves.load(Ordering::Relaxed), 1);
+
+        // 2. Settling a `PackedMultiCycle0x16` winner via `submit_and_record_settled_wave`
+        //    MUST ALSO NEVER store flattened 4-edge multi-cycle routes in `incumbent_routes`!
+        let packed_full = mk_winner(
+            WaveSettlementWinnerKind::PackedMultiCycle0x16,
+            "titan-eu",
+            1,
+            flattened_0x16_edges.clone(),
+            2,
+        );
+        let disp_full = evaluator.submit_and_record_settled_wave(
+            &ctx,
+            &packed_full,
+            &SubmissionContext::default(),
+            4002,
+            4002,
+            parent_block,
+            bh,
+            "titan-eu",
+            1,
+            1,
+            1,
+            1,
+            base_ms,
+            base_ms,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1,
+            0,
+            0,
+            0,
+            2,
+            2,
+            empty_recording_facts(),
+            true,
+            false,
+        )?;
+        assert_eq!(disp_full.kind, WaveDispositionKind::DryRunSignedReady);
+        assert_eq!(
+            evaluator.incumbent_route_for(bh, "titan-eu"),
+            None,
+            "C13.1: submit_and_record_settled_wave MUST NEVER store flattened 0x16 edge_ids in incumbent_routes"
+        );
+        assert_eq!(evaluator.metrics.waves_submitted.load(Ordering::Relaxed), 2);
+        assert_eq!(evaluator.metrics.packed_waves.load(Ordering::Relaxed), 2);
+
+        // 3. Normal `SingleCycle` winner records its valid single-cycle route normally!
+        let single_a = mk_winner(
+            WaveSettlementWinnerKind::SingleCycle,
+            "bombora",
+            2,
+            vec!["a1".to_string(), "a2".to_string()],
+            1,
+        );
+        let disp_single_a = evaluator.submit_and_record_settled_wave(
+            &ctx,
+            &single_a,
+            &SubmissionContext::default(),
+            4003,
+            4003,
+            parent_block,
+            bh,
+            "bombora",
+            1,
+            2,
+            1,
+            1,
+            base_ms,
+            base_ms,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1,
+            0,
+            0,
+            0,
+            1,
+            1,
+            empty_recording_facts(),
+            true,
+            false,
+        )?;
+        assert_eq!(disp_single_a.kind, WaveDispositionKind::DryRunSignedReady);
+        assert_eq!(
+            evaluator.incumbent_route_for(bh, "bombora"),
+            Some(vec!["a1".to_string(), "a2".to_string()]),
+            "C13.1: SingleCycle winner MUST record normally into incumbent_routes"
+        );
+
+        // 4. Subsequent `PackedMultiCycle0x16` winners at higher seq on BOTH paths MUST NOT
+        //    overwrite the valid prior single-cycle incumbent `["a1", "a2"]`!
+        let packed_wire_seq3 = mk_winner(
+            WaveSettlementWinnerKind::PackedMultiCycle0x16,
+            "bombora",
+            3,
+            flattened_0x16_edges.clone(),
+            2,
+        );
+        let disp_pw3 = evaluator.submit_settled_wave_wire(
+            &ctx,
+            &packed_wire_seq3,
+            &SubmissionContext::default(),
+            4004,
+            parent_block,
+            bh,
+            "bombora",
+            3,
+            true,
+            false,
+        )?;
+        assert_eq!(disp_pw3.kind, WaveDispositionKind::DryRunSignedReady);
+        assert_eq!(
+            evaluator.incumbent_route_for(bh, "bombora"),
+            Some(vec!["a1".to_string(), "a2".to_string()]),
+            "C13.1: submit_settled_wave_wire PackedMultiCycle0x16 MUST NOT overwrite prior single-cycle incumbent"
+        );
+
+        let packed_full_seq4 = mk_winner(
+            WaveSettlementWinnerKind::PackedMultiCycle0x16,
+            "bombora",
+            4,
+            flattened_0x16_edges,
+            2,
+        );
+        let disp_pf4 = evaluator.submit_and_record_settled_wave(
+            &ctx,
+            &packed_full_seq4,
+            &SubmissionContext::default(),
+            4005,
+            4005,
+            parent_block,
+            bh,
+            "bombora",
+            1,
+            4,
+            1,
+            1,
+            base_ms,
+            base_ms,
+            1.0,
+            1.0,
+            1.0,
+            1.0,
+            1,
+            0,
+            0,
+            0,
+            2,
+            2,
+            empty_recording_facts(),
+            true,
+            false,
+        )?;
+        assert_eq!(disp_pf4.kind, WaveDispositionKind::DryRunSignedReady);
+        assert_eq!(
+            evaluator.incumbent_route_for(bh, "bombora"),
+            Some(vec!["a1".to_string(), "a2".to_string()]),
+            "C13.1: submit_and_record_settled_wave PackedMultiCycle0x16 MUST NOT overwrite prior single-cycle incumbent"
+        );
+
+        // 5. A newer `SingleCycle` winner via `submit_settled_wave_wire` STILL updates normally!
+        let single_c = mk_winner(
+            WaveSettlementWinnerKind::SingleCycle,
+            "bombora",
+            5,
+            vec!["c1".to_string(), "c2".to_string()],
+            1,
+        );
+        let disp_single_c = evaluator.submit_settled_wave_wire(
+            &ctx,
+            &single_c,
+            &SubmissionContext::default(),
+            4006,
+            parent_block,
+            bh,
+            "bombora",
+            5,
+            true,
+            false,
+        )?;
+        assert_eq!(disp_single_c.kind, WaveDispositionKind::DryRunSignedReady);
+        assert_eq!(
+            evaluator.incumbent_route_for(bh, "bombora"),
+            Some(vec!["c1".to_string(), "c2".to_string()]),
+            "C13.1: SingleCycle winner via submit_settled_wave_wire MUST update incumbent_routes normally"
+        );
+        assert_eq!(evaluator.metrics.waves_submitted.load(Ordering::Relaxed), 6);
+        assert_eq!(evaluator.metrics.packed_waves.load(Ordering::Relaxed), 4);
         Ok(())
     }
 }

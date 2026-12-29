@@ -483,6 +483,30 @@ fn d1_b_d1_h_source_level_single_engine_and_zero_duplication_guards() {
             && boot_joined.contains("load_or_init_bounded_session_state("),
         "P0-12 lock-out: bounded live session state MUST persist and reload across restarts"
     );
+    // C13.1 permanent live-wiring & P0-2 preflight lock-out guards in `bootstrap.rs`:
+    assert!(
+        boot_joined.contains("\"block-scan\"") && boot_joined.contains("\"blockscan\""),
+        "C13.1 Fix 1 lock-out: is_known_non_state_stream_label must match BOTH \"block-scan\" and \"blockscan\""
+    );
+    assert!(
+        boot_joined.contains("fallback_head_block: Some(Arc::clone(&boot.shared_head_block))")
+            && boot_joined.contains("shared_head.store(head_block, Ordering::Release)"),
+        "C13.1 Fix 2 lock-out: ServoFeedConfig must wire live fallback_head_block updated on canonical on_snapshot_committed"
+    );
+    assert!(
+        boot_joined.contains("https://searchers.mevblocker.io")
+            && !boot_joined.contains("https://rpc.mevblocker.io"),
+        "C13.1 Fix 3 lock-out: MEV_BLOCKER_RPC_URL default must be https://searchers.mevblocker.io (never user RPC https://rpc.mevblocker.io)"
+    );
+    assert!(
+        boot_joined.contains("if total_spent != *last")
+            && boot_joined.contains("spend_sync.sync_spend_state_with_budget("),
+        "C13.1 Fix 4 lock-out: BoundedSessionSpendPersister must sync reconciled spend refunds (!= *last) and LiveHeadReconciler must invoke spend_sync after reconcile_onchain_head"
+    );
+    assert!(
+        boot_joined.contains("assert_live_broadcast_state_stream_builder_routes_ready("),
+        "C13.1 P0-2 lock-out: live broadcast preflight and wave sink builder must fail fast when Bombora State-Stream lacks BOMBORA_RELAY_URL"
+    );
     assert!(
         !boot_joined.contains("unverified-local-frame:"),
         "G-02 lock-out: synthetic unverified-local-frame placeholders MUST NOT be emitted into wide-cap-2000-recall"
@@ -1794,6 +1818,14 @@ fn g05_production_assembly_l0_002weth_r2_revm_multihop_coldstart_and_fail_closed
         .commit_block_snapshot(priced.next_snapshot, priced.commit_meta)
         .expect("commit");
     assert!(commit.static_topology_ptr_reused);
+    components
+        .block_pricer
+        .on_snapshot_committed(commit.block_hash, commit.graph_generation);
+    assert_eq!(
+        boot.shared_head_block.load(Ordering::Acquire),
+        next_hdr.number,
+        "C13.1 Fix 2: ProductionBlockPricer::on_snapshot_committed must advance boot.shared_head_block for Servo fallback_head_block"
+    );
 
     // 2. Non-empty cold-start multi-hop FORWARD propagation (`WETH -> USDT -> X -> WETH`)
     //    with shared partial-fill rejection and exact reverse WETH marks (`P0-01` / `G-05`)!
@@ -1896,8 +1928,28 @@ fn g05_production_assembly_l0_002weth_r2_revm_multihop_coldstart_and_fail_closed
     let r2_bc = Arc::new(R2OverlayCoordinator::new(Arc::clone(&boot_bc.snapshots)));
     let env_bc = env_config::MapEnv::default()
         .with("SEARCHER_PRIVATE_KEY", anvil0_pk)
+        .with("SEARCHER_BUILDER_STATE_STREAM_URLS", "titan-eu")
         .with("MEV_BLOCKER_API_KEY", "g05-blocker")
         .with("SERVO_API_KEY", "g05-servo");
+
+    // C13.1 P0-2: Missing `BOMBORA_RELAY_URL` when Bombora State-Stream is enabled MUST fail closed!
+    let env_bc_bombora_missing = env_config::MapEnv::default()
+        .with("SEARCHER_PRIVATE_KEY", anvil0_pk)
+        .with("MEV_BLOCKER_API_KEY", "g05-blocker")
+        .with("SERVO_API_KEY", "g05-servo");
+    let err_bombora = match bootstrap::build_production_wave_sink_with_env(
+        &cfg_bc,
+        &boot_bc,
+        Arc::clone(&r2_bc),
+        &env_bc_bombora_missing,
+    ) {
+        Err(e) => e,
+        Ok(_) => panic!("C13.1 P0-2: default Bombora State-Stream without BOMBORA_RELAY_URL MUST fail closed"),
+    };
+    assert!(
+        err_bombora.contains("BOMBORA_RELAY_URL"),
+        "C13.1 P0-2: expected BOMBORA_RELAY_URL error, got '{err_bombora}'"
+    );
 
     // 3a. Fail-closed rejections across ALL safety proofs:
     for (mode_num, expected_substr) in [

@@ -1054,6 +1054,7 @@ pub struct OnchainReconciliationSummary {
     pub dropped_aged_orders: Vec<ActiveSubmittedOrder>,
     pub remaining_active_orders: usize,
     pub owner_eth_balance_wei: U256,
+    pub refunded_spend_wei: U256,
     pub circuit_breaker_tripped: bool,
 }
 
@@ -1500,6 +1501,44 @@ impl LiveMultiChannelWaveSink {
             onchain_pending_nonce,
         );
 
+        // C13.1: Refund committed spend for:
+        // 1) Dropped/missed-block orders (`target_block <= head_block` with unconsumed
+        //    `nonce >= onchain_pending_nonce`).
+        // 2) Excess sibling-stream spend when multiple mutually-exclusive streams competed on the
+        //    EXACT SAME confirmed `nonce` (at most ONE tx per nonce can execute on-chain, so keep
+        //    the max single order's spend permanently committed and refund unlanded siblings!).
+        let total_dropped_spend_wei = nonce_outcome
+            .dropped_aged_orders
+            .iter()
+            .fold(U256::ZERO, |acc, order| {
+                acc.saturating_add(order.committed_spend_wei)
+            });
+        let mut confirmed_spend_by_nonce: BTreeMap<u64, (U256, U256)> = BTreeMap::new();
+        for order in &nonce_outcome.confirmed_orders {
+            let entry = confirmed_spend_by_nonce
+                .entry(order.nonce)
+                .or_insert((U256::ZERO, U256::ZERO));
+            entry.0 = entry.0.saturating_add(order.committed_spend_wei);
+            if order.committed_spend_wei > entry.1 {
+                entry.1 = order.committed_spend_wei;
+            }
+        }
+        let excess_confirmed_sibling_spend_wei = confirmed_spend_by_nonce
+            .values()
+            .fold(U256::ZERO, |acc, &(sum_wei, max_wei)| {
+                acc.saturating_add(sum_wei.saturating_sub(max_wei))
+            });
+        let total_refund_wei = total_dropped_spend_wei
+            .saturating_add(excess_confirmed_sibling_spend_wei);
+        let refunded_spend_wei = if !total_refund_wei.is_zero() {
+            let budget_opt = lock_unpoisoned(&self.spend_budget).clone();
+            budget_opt
+                .map(|budget| budget.refund_committed_spend(total_refund_wei))
+                .unwrap_or(U256::ZERO)
+        } else {
+            U256::ZERO
+        };
+
         {
             let mut ctxs = lock_unpoisoned(&self.submission_contexts);
             for order in &nonce_outcome.confirmed_orders {
@@ -1546,6 +1585,7 @@ impl LiveMultiChannelWaveSink {
             dropped_aged_orders: nonce_outcome.dropped_aged_orders,
             remaining_active_orders: nonce_outcome.remaining_active_orders,
             owner_eth_balance_wei,
+            refunded_spend_wei,
             circuit_breaker_tripped,
         })
     }
@@ -1874,6 +1914,54 @@ impl LiveMultiChannelWaveSink {
                     false,
                 )));
             }
+            if route.channel == WaveChannelKind::BuilderBundle {
+                let has_victim_raw = !ctx.victim_raw_txs.is_empty()
+                    || lock_unpoisoned(&self.victim_raw_tx).is_some();
+                let is_victim_backrun = ctx.requires_victim_context || has_victim_raw;
+                if !is_victim_backrun && !is_non_state_stream_name(&candidate.stream_name) {
+                    let matched = select_builder_endpoints_for_stream(
+                        self.effective_builder_endpoints_for_route(route),
+                        &candidate.stream_name,
+                        false,
+                    );
+                    if matched.is_empty() {
+                        emit_builder_receipt_logs(
+                            self.receipt_logger.as_deref(),
+                            candidate.target_block,
+                            &candidate.stream_name,
+                            candidate.nonce,
+                            &[EndpointDispatchOutcome {
+                                channel: WaveChannelKind::BuilderBundle,
+                                endpoint_name: "none".to_string(),
+                                http_status: None,
+                                accepted: false,
+                                timed_out: false,
+                                post_send_unknown: false,
+                                bundle_hash: None,
+                                replacement_seq_number: None,
+                                elapsed_ms: 0,
+                                error: Some("missing_origin_builder_endpoint".to_string()),
+                            }],
+                            None,
+                        );
+                        return Err(Box::new(self.make_disposition(
+                            candidate,
+                            route.channel,
+                            candidate.cancel_gen,
+                            candidate.revision,
+                            WaveDispositionKind::RejectedSafetyGuard,
+                            None,
+                            None,
+                            None,
+                            Some(format!(
+                                "missing_origin_builder_endpoint: no configured builder endpoint matches private state-stream '{}'",
+                                candidate.stream_name
+                            )),
+                            false,
+                        )));
+                    }
+                }
+            }
         }
 
         // 4. Require signer key & authoritative synced NonceManager allocation (`P0-13` fail-closed!)
@@ -1930,7 +2018,7 @@ impl LiveMultiChannelWaveSink {
         };
         let signer_addr = exec_signer.address();
 
-        let (nonce, cancel_gen, revision) = {
+        let (nonce, cancel_gen) = {
             let mut st = lock_unpoisoned(&self.order_state);
             let nonce = match st.try_allocate_nonce(signer_addr, candidate, true) {
                 Ok(n) => n,
@@ -1952,21 +2040,84 @@ impl LiveMultiChannelWaveSink {
             let gen = st
                 .current_cancel_gen(&candidate.logical_replacement_uuid)
                 .max(candidate.cancel_gen);
-            let rev = st.next_revision(candidate.revision);
-            (nonce, gen, rev)
+            (nonce, gen)
         };
 
-        // 5. Atomic session spend budget reservation BEFORE signing/broadcast (`P0-12`)!
+        // 5. Real deterministic EIP-1559 fast_sign stamping `first_wave_ready_at_ms` strictly POST-SIGN
+        let signed = match sign_candidate_with_cached_signer(
+            self.safety_config.chain_id,
+            &exec_signer,
+            candidate,
+            nonce,
+            clock,
+        ) {
+            Ok(s) => s,
+            Err(err) => {
+                lock_unpoisoned(&self.order_state).on_order_tx_dropped(
+                    signer_addr,
+                    candidate.target_block,
+                    &candidate.logical_replacement_uuid,
+                    nonce,
+                );
+                return Err(Box::new(self.make_disposition(
+                    candidate,
+                    primary_channel,
+                    cancel_gen,
+                    candidate.revision,
+                    WaveDispositionKind::ChannelError,
+                    None,
+                    None,
+                    None,
+                    Some(scrub_secret(&err, Some(&pk))),
+                    false,
+                )));
+            }
+        };
+
+        // 6. C13.1 Same-Block Byte-Identical `arbTxHash` Idempotent Skip:
+        //    Right AFTER deterministic signing and BEFORE reserving spend, mutating revision /
+        //    `replacementSeqNumber`, or spawning HTTP dispatch, skip byte-exact identical signed
+        //    transactions already active/in-flight for `(signer, target_block, logical_replacement_uuid)`.
+        let idempotent_match = lock_unpoisoned(&self.order_state)
+            .matching_active_or_in_flight_tx_hash(
+                signer_addr,
+                candidate.target_block,
+                &candidate.logical_replacement_uuid,
+                signed.tx_hash,
+            );
+        if let Some((active_channel, active_cancel_gen, active_revision, active_remote_unknown)) =
+            idempotent_match
+        {
+            return Err(Box::new(self.make_disposition(
+                candidate,
+                active_channel,
+                active_cancel_gen,
+                active_revision,
+                WaveDispositionKind::Submitted,
+                Some(signed.first_wave_ready_at_ms),
+                Some(signed.tx_hash),
+                None,
+                Some("idempotent_same_tx_hash_skipped".to_string()),
+                active_remote_unknown,
+            )));
+        }
+
+        // 7. Atomic session spend budget reservation BEFORE broadcast (`P0-12`)!
         let worst_gas_cost = U256::from(candidate.gas_limit)
             .saturating_mul(U256::from(candidate.max_fee_per_gas_wei));
         let budget_opt = lock_unpoisoned(&self.spend_budget).clone();
         let Some(budget) = budget_opt else {
-            lock_unpoisoned(&self.order_state).on_tx_dropped(signer_addr, nonce);
+            lock_unpoisoned(&self.order_state).on_order_tx_dropped(
+                signer_addr,
+                candidate.target_block,
+                &candidate.logical_replacement_uuid,
+                nonce,
+            );
             return Err(Box::new(self.make_disposition(
                 candidate,
                 primary_channel,
                 cancel_gen,
-                revision,
+                candidate.revision,
                 WaveDispositionKind::RejectedSafetyGuard,
                 None,
                 None,
@@ -1981,12 +2132,17 @@ impl LiveMultiChannelWaveSink {
         let spend_reservation = match budget.try_reserve(worst_gas_cost) {
             Ok(guard) => guard,
             Err(err) => {
-                lock_unpoisoned(&self.order_state).on_tx_dropped(signer_addr, nonce);
+                lock_unpoisoned(&self.order_state).on_order_tx_dropped(
+                    signer_addr,
+                    candidate.target_block,
+                    &candidate.logical_replacement_uuid,
+                    nonce,
+                );
                 return Err(Box::new(self.make_disposition(
                     candidate,
                     primary_channel,
                     cancel_gen,
-                    revision,
+                    candidate.revision,
                     WaveDispositionKind::RejectedSafetyGuard,
                     None,
                     None,
@@ -1997,41 +2153,21 @@ impl LiveMultiChannelWaveSink {
             }
         };
 
-        // 6. Real EIP-1559 fast_sign stamping `first_wave_ready_at_ms` strictly POST-SIGN
-        let signed = match sign_candidate_with_cached_signer(
-            self.safety_config.chain_id,
-            &exec_signer,
-            candidate,
-            nonce,
-            clock,
-        ) {
-            Ok(s) => s,
-            Err(err) => {
-                spend_reservation.refund_definite_rejection();
-                lock_unpoisoned(&self.order_state).on_tx_dropped(signer_addr, nonce);
-                return Err(Box::new(self.make_disposition(
-                    candidate,
-                    primary_channel,
-                    cancel_gen,
-                    revision,
-                    WaveDispositionKind::ChannelError,
-                    None,
-                    None,
-                    None,
-                    Some(scrub_secret(&err, Some(&pk))),
-                    false,
-                )));
-            }
-        };
+        let revision = lock_unpoisoned(&self.order_state).next_revision(candidate.revision);
 
-        // 7. Post-sign `< 1 µs` quote dependency freshness re-check (R-07/R-08/R-09)
+        // 8. Post-sign `< 1 µs` quote dependency freshness re-check (R-07/R-08/R-09)
         let post_check = self.validate_quote_dependencies(&build_dep_check_request(
             candidate,
             signed.first_wave_ready_at_ms,
         ));
         if !post_check.valid {
             spend_reservation.refund_definite_rejection();
-            lock_unpoisoned(&self.order_state).on_tx_dropped(signer_addr, nonce);
+            lock_unpoisoned(&self.order_state).on_order_tx_dropped(
+                signer_addr,
+                candidate.target_block,
+                &candidate.logical_replacement_uuid,
+                nonce,
+            );
             return Err(Box::new(self.make_disposition(
                 candidate,
                 primary_channel,
@@ -2046,13 +2182,18 @@ impl LiveMultiChannelWaveSink {
             )));
         }
 
-        // 8. Pre-send freshness & cancellation floor check immediately before HTTP wire dispatch!
+        // 9. Pre-send freshness & cancellation floor check immediately before HTTP wire dispatch!
         let pre_send_ms = clock.now_unix_ms();
         let pre_send_check =
             self.validate_quote_dependencies(&build_dep_check_request(candidate, pre_send_ms));
         if !pre_send_check.valid {
             spend_reservation.refund_definite_rejection();
-            lock_unpoisoned(&self.order_state).on_tx_dropped(signer_addr, nonce);
+            lock_unpoisoned(&self.order_state).on_order_tx_dropped(
+                signer_addr,
+                candidate.target_block,
+                &candidate.logical_replacement_uuid,
+                nonce,
+            );
             return Err(Box::new(self.make_disposition(
                 candidate,
                 primary_channel,
@@ -2066,23 +2207,41 @@ impl LiveMultiChannelWaveSink {
                 false,
             )));
         }
-        if lock_unpoisoned(&self.order_state)
-            .is_revision_cancelled(&candidate.logical_replacement_uuid, revision)
         {
-            spend_reservation.refund_definite_rejection();
-            lock_unpoisoned(&self.order_state).on_tx_dropped(signer_addr, nonce);
-            return Err(Box::new(self.make_disposition(
-                candidate,
+            let mut st = lock_unpoisoned(&self.order_state);
+            if st.is_revision_cancelled(&candidate.logical_replacement_uuid, revision)
+                || st.current_cancel_gen(&candidate.logical_replacement_uuid) > cancel_gen
+            {
+                spend_reservation.refund_definite_rejection();
+                st.on_order_tx_dropped(
+                    signer_addr,
+                    candidate.target_block,
+                    &candidate.logical_replacement_uuid,
+                    nonce,
+                );
+                return Err(Box::new(self.make_disposition(
+                    candidate,
+                    primary_channel,
+                    cancel_gen,
+                    revision,
+                    WaveDispositionKind::RejectedStaleQuote,
+                    Some(signed.first_wave_ready_at_ms),
+                    Some(signed.tx_hash),
+                    None,
+                    Some("cancelled_before_wire_send".to_string()),
+                    false,
+                )));
+            }
+            st.record_in_flight_dispatch(
+                signer_addr,
+                candidate.target_block,
+                &candidate.logical_replacement_uuid,
+                signed.tx_hash,
+                signed.nonce,
+                revision,
                 primary_channel,
                 cancel_gen,
-                revision,
-                WaveDispositionKind::RejectedStaleQuote,
-                Some(signed.first_wave_ready_at_ms),
-                Some(signed.tx_hash),
-                None,
-                Some("cancelled_before_wire_send".to_string()),
-                false,
-            )));
+            );
         }
 
         let wire_uuid = self.derive_wire_uuid_for_channel(
@@ -2156,6 +2315,14 @@ impl LiveMultiChannelWaveSink {
                         stream_name,
                         is_victim_backrun,
                     );
+                    if endpoints.is_empty()
+                        && !is_victim_backrun
+                        && !is_non_state_stream_name(stream_name)
+                    {
+                        return Err(format!(
+                            "missing_origin_builder_endpoint: no configured builder endpoint matches private state-stream '{stream_name}'"
+                        ));
+                    }
                     for ep in endpoints {
                         let rep_seq = ep.supports_replacement_uuid.then_some(replacement_seq_number);
                         let body = if route.state_stream_atomic_mode && victim_raws.is_empty() {
@@ -2428,8 +2595,21 @@ impl LiveMultiChannelWaveSink {
                 if let Some(res) = prep.spend_reservation.take() {
                     res.refund_definite_rejection();
                 }
-                lock_unpoisoned(&self.order_state)
-                    .on_tx_dropped(prep.signer_addr, prep.signed.nonce);
+                {
+                    let mut st = lock_unpoisoned(&self.order_state);
+                    st.clear_in_flight_dispatch(
+                        prep.signer_addr,
+                        candidate.target_block,
+                        &candidate.logical_replacement_uuid,
+                        prep.revision,
+                    );
+                    st.on_order_tx_dropped(
+                        prep.signer_addr,
+                        candidate.target_block,
+                        &candidate.logical_replacement_uuid,
+                        prep.signed.nonce,
+                    );
+                }
                 return self.make_disposition(
                     candidate,
                     prep.primary_channel,
@@ -2906,8 +3086,21 @@ impl LiveMultiChannelWaveSink {
                 if let Some(res) = prep.spend_reservation.take() {
                     res.refund_definite_rejection();
                 }
-                lock_unpoisoned(&self.order_state)
-                    .on_tx_dropped(prep.signer_addr, prep.signed.nonce);
+                {
+                    let mut st = lock_unpoisoned(&self.order_state);
+                    st.clear_in_flight_dispatch(
+                        prep.signer_addr,
+                        candidate.target_block,
+                        &candidate.logical_replacement_uuid,
+                        prep.revision,
+                    );
+                    st.on_order_tx_dropped(
+                        prep.signer_addr,
+                        candidate.target_block,
+                        &candidate.logical_replacement_uuid,
+                        prep.signed.nonce,
+                    );
+                }
                 drop(permit);
                 return self.make_disposition(
                     candidate,
@@ -3016,8 +3209,21 @@ impl LiveMultiChannelWaveSink {
                 if let Some(res) = prep.spend_reservation.take() {
                     res.refund_definite_rejection();
                 }
-                lock_unpoisoned(&self.order_state)
-                    .on_tx_dropped(prep.signer_addr, prep.signed.nonce);
+                {
+                    let mut st = lock_unpoisoned(&self.order_state);
+                    st.clear_in_flight_dispatch(
+                        prep.signer_addr,
+                        candidate.target_block,
+                        &candidate.logical_replacement_uuid,
+                        prep.revision,
+                    );
+                    st.on_order_tx_dropped(
+                        prep.signer_addr,
+                        candidate.target_block,
+                        &candidate.logical_replacement_uuid,
+                        prep.signed.nonce,
+                    );
+                }
                 return self.make_disposition(
                     candidate,
                     prep.primary_channel,
@@ -3042,22 +3248,56 @@ impl LiveMultiChannelWaveSink {
             Ok(o) => o,
             Err(err) => {
                 // Worker channel dropped AFTER we spawned HTTP dispatch -> treat conservatively as RemoteOrderUnknown!
-                if let Some(res) = prep.spend_reservation.take() {
-                    res.commit();
+                let target_expired = {
+                    let mut st = lock_unpoisoned(&self.order_state);
+                    st.clear_in_flight_dispatch(
+                        prep.signer_addr,
+                        candidate.target_block,
+                        &candidate.logical_replacement_uuid,
+                        prep.revision,
+                    );
+                    let expired = st.is_target_block_expired(candidate.target_block);
+                    let nonce_confirmed = st.is_nonce_confirmed(prep.signer_addr, prep.signed.nonce);
+                    if expired && !nonce_confirmed {
+                        if let Some(res) = prep.spend_reservation.take() {
+                            res.refund_definite_rejection();
+                        }
+                    } else {
+                        let committed_wei = prep
+                            .spend_reservation
+                            .take()
+                            .map(|res| {
+                                let amt = res.amount_wei();
+                                res.commit();
+                                amt
+                            })
+                            .unwrap_or(U256::ZERO);
+                        st.record_remote_order_unknown(
+                            candidate,
+                            prep.wire_uuid.clone(),
+                            prep.cancel_gen,
+                            prep.revision,
+                            prep.signed.nonce,
+                            prep.signed.tx_hash,
+                            prep.primary_channel,
+                        );
+                        if !expired {
+                            st.record_order_committed_spend(
+                                prep.signer_addr,
+                                candidate.target_block,
+                                &candidate.logical_replacement_uuid,
+                                committed_wei,
+                            );
+                        }
+                    }
+                    expired
+                };
+                if !target_expired {
+                    lock_unpoisoned(&self.submission_contexts).insert(
+                        candidate.logical_replacement_uuid.clone(),
+                        prep.submission_context.clone(),
+                    );
                 }
-                lock_unpoisoned(&self.order_state).record_remote_order_unknown(
-                    candidate,
-                    prep.wire_uuid.clone(),
-                    prep.cancel_gen,
-                    prep.revision,
-                    prep.signed.nonce,
-                    prep.signed.tx_hash,
-                    prep.primary_channel,
-                );
-                lock_unpoisoned(&self.submission_contexts).insert(
-                    candidate.logical_replacement_uuid.clone(),
-                    prep.submission_context.clone(),
-                );
                 return self.make_disposition(
                     candidate,
                     prep.primary_channel,
@@ -3279,15 +3519,20 @@ fn normalized_builder_token(raw: &str) -> String {
 }
 
 /// Routes `StateStream` private orderflow waves exclusively to the originating builder endpoint(s)
-/// when one or more configured endpoints match `stream_name` (e.g. `"titan-eu"` -> `titan`,
-/// `"bombora"` -> `bombora`), while preserving full multi-builder fan-out for all non-`StateStream`
-/// sources (`BlockScan`, `PublicMempool`, `Claim`, victim backruns) or unmatched stream names.
+/// matching `stream_name` (e.g. `"titan-eu"` -> `titan`, `"bombora"` -> `bombora`), while
+/// preserving full multi-builder fan-out for all non-`StateStream` sources (`BlockScan`,
+/// `PublicMempool`, `Claim`, victim backruns).
+///
+/// C13.1 P0-2 Fail-Closed Invariant: for private `StateStream` waves (`!is_victim_backrun &&
+/// !is_non_state_stream_name(stream_name)`), if NO configured builder endpoint matches
+/// `stream_name`, returns `Vec::new()` (NEVER leaks private orderflow to unrelated builders,
+/// even when `endpoints.len() == 1`!).
 fn select_builder_endpoints_for_stream(
     endpoints: Vec<BuilderEndpointConfig>,
     stream_name: &str,
     is_victim_backrun: bool,
 ) -> Vec<BuilderEndpointConfig> {
-    if is_victim_backrun || endpoints.len() <= 1 || is_non_state_stream_name(stream_name) {
+    if is_victim_backrun || is_non_state_stream_name(stream_name) {
         return endpoints;
     }
     let stream_norm = stream_name.trim().to_ascii_lowercase();
@@ -3305,8 +3550,8 @@ fn select_builder_endpoints_for_stream(
         return exact;
     }
 
-    let matched: Vec<BuilderEndpointConfig> = endpoints
-        .iter()
+    endpoints
+        .into_iter()
         .filter(|ep| {
             let ep_norm = ep.name.trim().to_ascii_lowercase();
             let ep_prefix = normalized_builder_token(&ep_norm);
@@ -3318,13 +3563,7 @@ fn select_builder_endpoints_for_stream(
                         .get(stream_prefix.len())
                         .is_some_and(|b| !b.is_ascii_alphanumeric()))
         })
-        .cloned()
-        .collect();
-    if !matched.is_empty() {
-        matched
-    } else {
-        endpoints
-    }
+        .collect()
 }
 
 fn sanitize_log_token(raw: &str) -> String {
@@ -3465,25 +3704,35 @@ fn finalize_dispatch_outcomes_shared(
         .saturating_mul(U256::from(candidate.max_fee_per_gas_wei));
 
     if any_accepted {
-        // Permanently commit atomic spend budget reservation on acceptance (`P0-12`)!
-        if let Some(res) = prep.spend_reservation.take() {
-            res.commit();
-        }
         let target_expired = {
             let mut st = lock_unpoisoned(order_state);
-            let expired = st.is_target_block_expired(candidate.target_block);
-            st.record_confirmed_submission(
-                candidate,
-                prep.wire_uuid.clone(),
-                prep.cancel_gen,
+            st.clear_in_flight_dispatch(
+                prep.signer_addr,
+                candidate.target_block,
+                &candidate.logical_replacement_uuid,
                 prep.revision,
-                prep.signed.nonce,
-                prep.signed.tx_hash,
-                reported_channel,
             );
-            if any_unknown {
-                // R-15 / P1-05: Preserve remote_order_unknown when another lane is post-send unknown!
-                st.record_remote_order_unknown(
+            let expired = st.is_target_block_expired(candidate.target_block);
+            let nonce_confirmed = st.is_nonce_confirmed(prep.signer_addr, prep.signed.nonce);
+            if expired && !nonce_confirmed {
+                // Target block already passed on-chain without consuming our nonce; do NOT leak
+                // spend into `committed_wei` since the expired order will not enter `active_submitted`.
+                if let Some(res) = prep.spend_reservation.take() {
+                    res.refund_definite_rejection();
+                }
+            } else {
+                // Commit atomic spend budget reservation on acceptance (`P0-12`) and attach the
+                // exact committed wei onto the active pending order for missed-block refund tracking!
+                let committed_wei = prep
+                    .spend_reservation
+                    .take()
+                    .map(|res| {
+                        let amt = res.amount_wei();
+                        res.commit();
+                        amt
+                    })
+                    .unwrap_or(U256::ZERO);
+                st.record_confirmed_submission(
                     candidate,
                     prep.wire_uuid.clone(),
                     prep.cancel_gen,
@@ -3492,6 +3741,26 @@ fn finalize_dispatch_outcomes_shared(
                     prep.signed.tx_hash,
                     reported_channel,
                 );
+                if any_unknown {
+                    // R-15 / P1-05: Preserve remote_order_unknown when another lane is post-send unknown!
+                    st.record_remote_order_unknown(
+                        candidate,
+                        prep.wire_uuid.clone(),
+                        prep.cancel_gen,
+                        prep.revision,
+                        prep.signed.nonce,
+                        prep.signed.tx_hash,
+                        reported_channel,
+                    );
+                }
+                if !expired {
+                    st.record_order_committed_spend(
+                        prep.signer_addr,
+                        candidate.target_block,
+                        &candidate.logical_replacement_uuid,
+                        committed_wei,
+                    );
+                }
             }
             expired
         };
@@ -3539,24 +3808,52 @@ fn finalize_dispatch_outcomes_shared(
         // ANY post-send ambiguous error (timeout, body read error, post-send connection reset,
         // partial read, HTTP 5xx, HTTP 408, unconfirmed 2xx) MUST:
         // - return `WaveDispositionKind::RemoteOrderUnknown` with `remote_order_unknown = true`;
-        // - NEVER refund the atomic spend budget reservation (`commit()`);
+        // - NEVER refund the atomic spend budget reservation (`commit()`) unless canonical head
+        //   reconciliation has already proven the target block missed without consuming our nonce;
         // - NEVER roll back `active_submitted` or release the allocated nonce;
         // - STILL register submission in `SubmissionFollowup`!
-        if let Some(res) = prep.spend_reservation.take() {
-            res.commit();
-        }
         let target_expired = {
             let mut st = lock_unpoisoned(order_state);
-            let expired = st.is_target_block_expired(candidate.target_block);
-            st.record_remote_order_unknown(
-                candidate,
-                prep.wire_uuid.clone(),
-                prep.cancel_gen,
+            st.clear_in_flight_dispatch(
+                prep.signer_addr,
+                candidate.target_block,
+                &candidate.logical_replacement_uuid,
                 prep.revision,
-                prep.signed.nonce,
-                prep.signed.tx_hash,
-                reported_channel,
             );
+            let expired = st.is_target_block_expired(candidate.target_block);
+            let nonce_confirmed = st.is_nonce_confirmed(prep.signer_addr, prep.signed.nonce);
+            if expired && !nonce_confirmed {
+                if let Some(res) = prep.spend_reservation.take() {
+                    res.refund_definite_rejection();
+                }
+            } else {
+                let committed_wei = prep
+                    .spend_reservation
+                    .take()
+                    .map(|res| {
+                        let amt = res.amount_wei();
+                        res.commit();
+                        amt
+                    })
+                    .unwrap_or(U256::ZERO);
+                st.record_remote_order_unknown(
+                    candidate,
+                    prep.wire_uuid.clone(),
+                    prep.cancel_gen,
+                    prep.revision,
+                    prep.signed.nonce,
+                    prep.signed.tx_hash,
+                    reported_channel,
+                );
+                if !expired {
+                    st.record_order_committed_spend(
+                        prep.signer_addr,
+                        candidate.target_block,
+                        &candidate.logical_replacement_uuid,
+                        committed_wei,
+                    );
+                }
+            }
             expired
         };
         if !target_expired {
@@ -3601,8 +3898,19 @@ fn finalize_dispatch_outcomes_shared(
     }
     let still_active = {
         let mut st = lock_unpoisoned(order_state);
+        st.clear_in_flight_dispatch(
+            prep.signer_addr,
+            candidate.target_block,
+            &candidate.logical_replacement_uuid,
+            prep.revision,
+        );
         if !st.is_target_block_expired(candidate.target_block) {
-            st.on_tx_dropped(prep.signer_addr, prep.signed.nonce);
+            st.on_order_tx_dropped(
+                prep.signer_addr,
+                candidate.target_block,
+                &candidate.logical_replacement_uuid,
+                prep.signed.nonce,
+            );
         }
         st.active_order(&candidate.logical_replacement_uuid).is_some()
     };
@@ -4636,8 +4944,10 @@ mod tests {
         let mut titan_w2 = titan_w1.clone();
         titan_w2.seq = 5002;
         titan_w2.wave_index = 2;
-        // Latest-frame-wins: lower coinbase_bid_wei still submits cleanly with higher repSeq!
+        // Latest-frame-wins: lower coinbase_bid_wei (reflected in updated calldata) still submits
+        // cleanly with higher repSeq!
         titan_w2.coinbase_bid_wei = U256::from(10_000_000_000_000_000u128);
+        titan_w2.calldata = Bytes::from_static(&[0xde, 0xad, 0xbe, 0xee]);
         let d_t2 = sink.submit_wave_with_context(&titan_w2, &SubmissionContext::default(), &clock);
         assert_eq!(d_t2.kind, WaveDispositionKind::Submitted);
         assert!(sink.drain_in_flight_submissions(Duration::from_secs(5)));
@@ -4805,6 +5115,413 @@ mod tests {
                 && rej_logged[0].contains("error=definite_bundle_rejection"),
             "unexpected rejected receipt line: {}",
             rej_logged[0]
+        );
+    }
+
+    #[test]
+    fn c13_1_reconcile_refunds_dropped_missed_block_spend() {
+        let now_ms = 1_798_006_000_000u64;
+        let clock = VirtualClock::new(now_ms);
+        let b1 = 26_733_500u64;
+        let b2 = b1 + 1;
+        let b3 = b1 + 2;
+        let initial_remaining = U256::from(200_000_000_000_000_000u128); // 0.2 ETH
+        let owner_balance = U256::from(150_000_000_000_000_000u128);
+
+        let relay = DelayedMockRelay::start(Duration::ZERO, DelayedRelayResponse::Accept200);
+        let (sink, _followup) = build_live_nonblocking_test_sink(
+            relay.url.clone(),
+            now_ms,
+            b1,
+            226,
+            initial_remaining,
+            5_000,
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let sink = sink
+            .with_nonblocking_http_dispatch(false)
+            .with_builder_endpoints(vec![BuilderEndpointConfig::titan(relay.url.clone())]);
+        let budget = sink.spend_budget().expect("spend budget");
+
+        // Block 1 (missed): submit Wave 1 + distinct Wave 2 replacement (committing 2x worst_gas!)
+        let mut c1_w1 = sample_candidate(&format!("state-stream:titan-eu:{b1}"), 6001, now_ms);
+        c1_w1.stream_name = "titan-eu".to_string();
+        c1_w1.target_block = b1;
+        c1_w1.parent_block = b1 - 1;
+        let worst_gas = U256::from(c1_w1.gas_limit)
+            .saturating_mul(U256::from(c1_w1.max_fee_per_gas_wei));
+        let d1_w1 = sink.submit_wave(&c1_w1, &clock);
+        assert_eq!(d1_w1.kind, WaveDispositionKind::Submitted);
+        assert_eq!(budget.committed_wei(), worst_gas);
+
+        let mut c1_w2 = c1_w1.clone();
+        c1_w2.seq = 6002;
+        c1_w2.wave_index = 2;
+        c1_w2.calldata = Bytes::from_static(&[0xde, 0xad, 0xbe, 0x02]);
+        let d1_w2 = sink.submit_wave(&c1_w2, &clock);
+        assert_eq!(d1_w2.kind, WaveDispositionKind::Submitted);
+        assert_eq!(budget.committed_wei(), worst_gas * U256::from(2u64));
+        assert_eq!(
+            sink.active_order(&c1_w1.logical_replacement_uuid)
+                .expect("b1 active")
+                .committed_spend_wei,
+            worst_gas * U256::from(2u64)
+        );
+
+        // Reconcile head = b1 with unchanged pending_nonce = 226 -> FULL 2x refund + nonce reset to 226!
+        let sum1 = sink
+            .reconcile_onchain_head(b1, 226, owner_balance, now_ms + 1_000)
+            .expect("reconcile b1");
+        assert_eq!(sum1.dropped_aged_orders.len(), 1);
+        assert_eq!(sum1.refunded_spend_wei, worst_gas * U256::from(2u64));
+        assert_eq!(sum1.next_local_nonce, 226);
+        assert_eq!(budget.committed_wei(), U256::ZERO);
+        assert_eq!(budget.remaining_wei(), initial_remaining);
+
+        // Block 2 (missed): allocates exact nonce 226, commits 1x worst_gas, then misses on-chain!
+        let mut c2 = sample_candidate(&format!("state-stream:titan-eu:{b2}"), 6003, now_ms);
+        c2.stream_name = "titan-eu".to_string();
+        c2.target_block = b2;
+        c2.parent_block = b1;
+        let d2 = sink.submit_wave(&c2, &clock);
+        assert_eq!(d2.kind, WaveDispositionKind::Submitted);
+        assert_eq!(
+            sink.active_order(&c2.logical_replacement_uuid)
+                .expect("b2 active")
+                .nonce,
+            226
+        );
+        assert_eq!(budget.committed_wei(), worst_gas);
+
+        let sum2 = sink
+            .reconcile_onchain_head(b2, 226, owner_balance, now_ms + 2_000)
+            .expect("reconcile b2");
+        assert_eq!(sum2.dropped_aged_orders.len(), 1);
+        assert_eq!(sum2.refunded_spend_wei, worst_gas);
+        assert_eq!(sum2.next_local_nonce, 226);
+        assert_eq!(budget.committed_wei(), U256::ZERO);
+        assert_eq!(budget.remaining_wei(), initial_remaining);
+
+        // Block 3 (LANDS on-chain!): allocates exact nonce 226, then pending_nonce advances to 227 ->
+        // committed_wei() MUST stay permanently committed (NOT refunded)!
+        let mut c3 = sample_candidate(&format!("state-stream:titan-eu:{b3}"), 6004, now_ms);
+        c3.stream_name = "titan-eu".to_string();
+        c3.target_block = b3;
+        c3.parent_block = b2;
+        let d3 = sink.submit_wave(&c3, &clock);
+        assert_eq!(d3.kind, WaveDispositionKind::Submitted);
+        assert_eq!(
+            sink.active_order(&c3.logical_replacement_uuid)
+                .expect("b3 active")
+                .nonce,
+            226
+        );
+        assert_eq!(budget.committed_wei(), worst_gas);
+
+        let sum3 = sink
+            .reconcile_onchain_head(b3, 227, owner_balance, now_ms + 3_000)
+            .expect("reconcile b3 landed");
+        assert_eq!(sum3.confirmed_orders.len(), 1);
+        assert!(sum3.dropped_aged_orders.is_empty());
+        assert_eq!(sum3.refunded_spend_wei, U256::ZERO);
+        assert_eq!(sum3.next_local_nonce, 227);
+        assert_eq!(
+            budget.committed_wei(),
+            worst_gas,
+            "confirmed on-chain order MUST remain permanently committed (never refunded)"
+        );
+        assert_eq!(budget.remaining_wei(), initial_remaining - worst_gas);
+    }
+
+    #[test]
+    fn c13_1_idempotent_same_block_arb_tx_hash_skipped_without_http_or_spend() {
+        let now_ms = 1_798_007_000_000u64;
+        let clock = VirtualClock::new(now_ms);
+        let target_block = 26_733_520u64;
+        let initial_remaining = U256::from(200_000_000_000_000_000u128);
+
+        let relay = DelayedMockRelay::start(Duration::ZERO, DelayedRelayResponse::Accept200);
+        let (sink, _followup) = build_live_nonblocking_test_sink(
+            relay.url.clone(),
+            now_ms,
+            target_block,
+            226,
+            initial_remaining,
+            5_000,
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let sink = sink
+            .with_nonblocking_http_dispatch(false)
+            .with_builder_endpoints(vec![BuilderEndpointConfig::titan(relay.url.clone())]);
+        let budget = sink.spend_budget().expect("spend budget");
+
+        let mut w1 =
+            sample_candidate(&format!("state-stream:titan-eu:{target_block}"), 7001, now_ms);
+        w1.stream_name = "titan-eu".to_string();
+        w1.target_block = target_block;
+        w1.parent_block = target_block - 1;
+        let worst_gas = U256::from(w1.gas_limit)
+            .saturating_mul(U256::from(w1.max_fee_per_gas_wei));
+
+        // 1. First wave dispatches normally (1 HTTP request, 1x committed spend).
+        let d1 = sink.submit_wave(&w1, &clock);
+        assert_eq!(d1.kind, WaveDispositionKind::Submitted);
+        assert!(d1.signed_tx_hash.is_some());
+        assert_eq!(relay.request_count(), 1);
+        assert_eq!(budget.committed_wei(), worst_gas);
+
+        // 2. Byte-identical second wave (same target_block, UUID, calldata, gas, fees -> exact
+        //    same signed_tx_hash) MUST be skipped with 0 extra HTTP requests, 0 extra spend, and
+        //    0 replacementSeqNumber increment!
+        let mut w2_dup = w1.clone();
+        w2_dup.seq = 7002;
+        w2_dup.revision = 2;
+        let d2 = sink.submit_wave(&w2_dup, &clock);
+        assert_eq!(d2.kind, WaveDispositionKind::Submitted);
+        assert_eq!(d2.signed_tx_hash, d1.signed_tx_hash);
+        assert_eq!(
+            d2.reason.as_deref(),
+            Some("idempotent_same_tx_hash_skipped")
+        );
+        assert_eq!(
+            relay.request_count(),
+            1,
+            "byte-identical duplicate wave MUST NOT send a 2nd HTTP request"
+        );
+        assert_eq!(
+            budget.committed_wei(),
+            worst_gas,
+            "byte-identical duplicate wave MUST charge ONLY 1x SessionSpendBudget"
+        );
+        assert_eq!(budget.remaining_wei(), initial_remaining - worst_gas);
+
+        // 3. Third wave with changed calldata/bid produces a DIFFERENT signed_tx_hash and
+        //    dispatches normally (2 total HTTP requests, replacementSeqNumber = 2)!
+        let mut w3_changed = w1.clone();
+        w3_changed.seq = 7003;
+        w3_changed.revision = 3;
+        w3_changed.coinbase_bid_wei = U256::from(12_000_000_000_000_000u128);
+        w3_changed.calldata = Bytes::from_static(&[0xde, 0xad, 0xbe, 0x03]);
+        let d3 = sink.submit_wave(&w3_changed, &clock);
+        assert_eq!(d3.kind, WaveDispositionKind::Submitted);
+        assert_ne!(d3.signed_tx_hash, d1.signed_tx_hash);
+        assert_eq!(d3.reason, None);
+        assert_eq!(relay.request_count(), 2);
+        assert_eq!(budget.committed_wei(), worst_gas * U256::from(2u64));
+
+        let bodies = lock_unpoisoned(&relay.requests).clone();
+        let req1: serde_json::Value = serde_json::from_str(&bodies[0]).expect("parse req1");
+        let req2: serde_json::Value = serde_json::from_str(&bodies[1]).expect("parse req2");
+        assert_eq!(req1["params"][0]["replacementSeqNumber"].as_u64(), Some(1));
+        assert_eq!(
+            req2["params"][0]["replacementSeqNumber"].as_u64(),
+            Some(2),
+            "skipped duplicate wave must not increment replacementSeqNumber"
+        );
+    }
+
+    #[test]
+    fn c13_1_dual_stream_same_block_shares_executable_nonce_zero_gap() {
+        let now_ms = 1_798_008_000_000u64;
+        let clock = VirtualClock::new(now_ms);
+        let b1 = 26_733_540u64;
+        let b2 = b1 + 1;
+        let initial_remaining = U256::from(200_000_000_000_000_000u128);
+        let owner_balance = U256::from(150_000_000_000_000_000u128);
+
+        let titan_relay = DelayedMockRelay::start(Duration::ZERO, DelayedRelayResponse::Accept200);
+        let bombora_relay = DelayedMockRelay::start(Duration::ZERO, DelayedRelayResponse::Accept200);
+        let (sink, _followup) = build_live_nonblocking_test_sink(
+            titan_relay.url.clone(),
+            now_ms,
+            b1,
+            226,
+            initial_remaining,
+            5_000,
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let sink = sink
+            .with_nonblocking_http_dispatch(false)
+            .with_builder_endpoints(vec![
+                BuilderEndpointConfig::titan(titan_relay.url.clone()),
+                BuilderEndpointConfig::bombora(bombora_relay.url.clone()),
+            ]);
+        let budget = sink.spend_budget().expect("spend budget");
+
+        // Block 1: Bombora AND Titan BOTH submit on the SAME target_block b1 ->
+        // BOTH MUST share executable nonce 226 (ZERO nonce gap on Titan!).
+        let mut bombora_b1 =
+            sample_candidate(&format!("state-stream:bombora:{b1}"), 8001, now_ms);
+        bombora_b1.stream_name = "bombora".to_string();
+        bombora_b1.target_block = b1;
+        bombora_b1.parent_block = b1 - 1;
+        let worst_gas = U256::from(bombora_b1.gas_limit)
+            .saturating_mul(U256::from(bombora_b1.max_fee_per_gas_wei));
+
+        let mut titan_b1 =
+            sample_candidate(&format!("state-stream:titan-eu:{b1}"), 8002, now_ms);
+        titan_b1.stream_name = "titan-eu".to_string();
+        titan_b1.target_block = b1;
+        titan_b1.parent_block = b1 - 1;
+        titan_b1.calldata = Bytes::from_static(&[0xca, 0xfe, 0xba, 0xbe]);
+
+        let d_b1 = sink.submit_wave(&bombora_b1, &clock);
+        let d_t1 = sink.submit_wave(&titan_b1, &clock);
+        assert_eq!(d_b1.kind, WaveDispositionKind::Submitted);
+        assert_eq!(d_t1.kind, WaveDispositionKind::Submitted);
+        assert_eq!(bombora_relay.request_count(), 1);
+        assert_eq!(titan_relay.request_count(), 1);
+        assert_eq!(
+            sink.active_order(&bombora_b1.logical_replacement_uuid)
+                .expect("bombora b1 active")
+                .nonce,
+            226
+        );
+        assert_eq!(
+            sink.active_order(&titan_b1.logical_replacement_uuid)
+                .expect("titan b1 active")
+                .nonce,
+            226,
+            "sibling stream on the same target_block MUST share executable nonce 226 (no gap!)"
+        );
+        assert_eq!(budget.committed_wei(), worst_gas * U256::from(2u64));
+
+        // Block 1 misses on-chain (pending_nonce still 226) -> BOTH orders drop, ALL spend refunds,
+        // next_local_nonce cleanly returns to 226 (no double-decrement!).
+        let sum_miss = sink
+            .reconcile_onchain_head(b1, 226, owner_balance, now_ms + 1_000)
+            .expect("reconcile b1 miss");
+        assert_eq!(sum_miss.dropped_aged_orders.len(), 2);
+        assert_eq!(sum_miss.refunded_spend_wei, worst_gas * U256::from(2u64));
+        assert_eq!(sum_miss.next_local_nonce, 226);
+        assert_eq!(budget.committed_wei(), U256::ZERO);
+        assert_eq!(budget.remaining_wei(), initial_remaining);
+
+        // Block 2: BOTH streams again share nonce 226, and ONE lands (pending_nonce -> 227) ->
+        // keeps 1x spend committed and refunds the unlanded sibling stream's excess 1x spend!
+        let mut bombora_b2 =
+            sample_candidate(&format!("state-stream:bombora:{b2}"), 8003, now_ms);
+        bombora_b2.stream_name = "bombora".to_string();
+        bombora_b2.target_block = b2;
+        bombora_b2.parent_block = b1;
+
+        let mut titan_b2 =
+            sample_candidate(&format!("state-stream:titan-eu:{b2}"), 8004, now_ms);
+        titan_b2.stream_name = "titan-eu".to_string();
+        titan_b2.target_block = b2;
+        titan_b2.parent_block = b1;
+        titan_b2.calldata = Bytes::from_static(&[0xca, 0xfe, 0xba, 0x02]);
+
+        assert_eq!(sink.submit_wave(&bombora_b2, &clock).kind, WaveDispositionKind::Submitted);
+        assert_eq!(sink.submit_wave(&titan_b2, &clock).kind, WaveDispositionKind::Submitted);
+        assert_eq!(
+            sink.active_order(&bombora_b2.logical_replacement_uuid)
+                .expect("bombora b2")
+                .nonce,
+            226
+        );
+        assert_eq!(
+            sink.active_order(&titan_b2.logical_replacement_uuid)
+                .expect("titan b2")
+                .nonce,
+            226
+        );
+
+        let sum_land = sink
+            .reconcile_onchain_head(b2, 227, owner_balance, now_ms + 2_000)
+            .expect("reconcile b2 landed");
+        assert_eq!(sum_land.confirmed_orders.len(), 2);
+        assert!(sum_land.dropped_aged_orders.is_empty());
+        assert_eq!(sum_land.refunded_spend_wei, worst_gas);
+        assert_eq!(sum_land.next_local_nonce, 227);
+        assert_eq!(
+            budget.committed_wei(),
+            worst_gas,
+            "at most 1 tx can land on nonce 226; sibling excess spend must be refunded"
+        );
+        assert_eq!(budget.remaining_wei(), initial_remaining - worst_gas);
+    }
+
+    #[test]
+    fn c13_1_unmatched_private_state_stream_fails_closed_no_leak() {
+        let now_ms = 1_798_009_000_000u64;
+        let clock = VirtualClock::new(now_ms);
+        let target_block = 26_733_560u64;
+        let initial_remaining = U256::from(200_000_000_000_000_000u128);
+
+        // Configure ONLY Titan (single endpoint!) — NO Bombora endpoint configured!
+        let titan_relay = DelayedMockRelay::start(Duration::ZERO, DelayedRelayResponse::Accept200);
+        let receipt_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let receipt_lines_cb = Arc::clone(&receipt_lines);
+        let (sink, _followup) = build_live_nonblocking_test_sink(
+            titan_relay.url.clone(),
+            now_ms,
+            target_block,
+            226,
+            initial_remaining,
+            5_000,
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let sink = sink
+            .with_nonblocking_http_dispatch(false)
+            .with_builder_endpoints(vec![BuilderEndpointConfig::titan(titan_relay.url.clone())])
+            .with_receipt_logger(Arc::new(move |line: &str| {
+                lock_unpoisoned(&receipt_lines_cb).push(line.to_string());
+            }));
+        let budget = sink.spend_budget().expect("spend budget");
+
+        // Bombora private StateStream wave MUST fail closed (ZERO leak to Titan, ZERO spend,
+        // ZERO nonce consumption, clean receipt log with `missing_origin_builder_endpoint`)!
+        let mut bombora_w =
+            sample_candidate(&format!("state-stream:bombora:{target_block}"), 9001, now_ms);
+        bombora_w.stream_name = "bombora".to_string();
+        bombora_w.target_block = target_block;
+        bombora_w.parent_block = target_block - 1;
+
+        let disp = sink.submit_wave(&bombora_w, &clock);
+        assert_eq!(disp.kind, WaveDispositionKind::RejectedSafetyGuard);
+        assert!(
+            disp.reason
+                .as_deref()
+                .is_some_and(|r| r.contains("missing_origin_builder_endpoint")),
+            "expected missing_origin_builder_endpoint reason, got {:?}",
+            disp.reason
+        );
+        assert_eq!(
+            titan_relay.request_count(),
+            0,
+            "unmatched Bombora private StateStream MUST NOT leak to Titan!"
+        );
+        assert_eq!(budget.committed_wei(), U256::ZERO);
+        assert_eq!(budget.reserved_wei(), U256::ZERO);
+        assert_eq!(budget.remaining_wei(), initial_remaining);
+        assert!(sink.active_orders().is_empty());
+
+        let logged = lock_unpoisoned(&receipt_lines).clone();
+        assert_eq!(logged.len(), 1);
+        assert!(
+            logged[0].starts_with("[searcher/builder-receipt] ")
+                && logged[0].contains("stream=bombora ")
+                && logged[0].contains("accepted=false ")
+                && logged[0].contains("error=missing_origin_builder_endpoint"),
+            "unexpected fail-closed receipt log: {}",
+            logged[0]
+        );
+
+        // Next Titan wave MUST still allocate exact nonce 226 and dispatch cleanly!
+        let mut titan_w =
+            sample_candidate(&format!("state-stream:titan-eu:{target_block}"), 9002, now_ms);
+        titan_w.stream_name = "titan-eu".to_string();
+        titan_w.target_block = target_block;
+        titan_w.parent_block = target_block - 1;
+        let disp_t = sink.submit_wave(&titan_w, &clock);
+        assert_eq!(disp_t.kind, WaveDispositionKind::Submitted);
+        assert_eq!(titan_relay.request_count(), 1);
+        assert_eq!(
+            sink.active_order(&titan_w.logical_replacement_uuid)
+                .expect("titan active")
+                .nonce,
+            226
         );
     }
 }

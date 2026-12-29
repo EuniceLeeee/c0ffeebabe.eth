@@ -23,6 +23,9 @@ pub struct ActiveSubmittedOrder {
     pub signed_tx_hash: B256,
     pub coinbase_bid_wei: U256,
     pub channel: WaveChannelKind,
+    /// Cumulative `SessionSpendBudget` wei committed across the initial submission and any
+    /// replacements for this pending `(signer, target_block, logical_replacement_uuid)` order.
+    pub committed_spend_wei: U256,
     /// R-15 invariant: set `true` when HTTP/transport timed out after dispatch;
     /// MUST NOT roll back `active_submitted` state!
     pub remote_order_unknown: bool,
@@ -35,6 +38,24 @@ pub struct ActiveSubmittedOrder {
 
 /// Single authoritative per-signer nonce allocator & order state machine (`P0-13`).
 pub type NonceManager = SubmitterOrderState;
+
+/// Tracks a currently in-flight live HTTP dispatch for `(signer, target_block, logical_replacement_uuid)`
+/// so non-blocking back-to-back frames with byte-identical `signed_tx_hash` deduplicate cleanly
+/// before the first HTTP response settles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct InFlightDispatchRecord {
+    signed_tx_hash: B256,
+    nonce: u64,
+    revision: u64,
+    channel: WaveChannelKind,
+    cancel_gen: u32,
+}
+
+/// Normalizes a stream name for same-block shared-nonce slot tracking.
+#[inline]
+fn normalized_stream_nonce_key(stream_name: &str) -> String {
+    stream_name.trim().to_ascii_lowercase()
+}
 
 /// Deterministic nonce & replacement-slot coordinator (`#![forbid(unsafe_code)]`, `P0-13`).
 #[derive(Debug, Default)]
@@ -52,6 +73,17 @@ pub struct SubmitterOrderState {
     /// Pinned nonce per `(signer, target_block, logical_replacement_uuid)` so Wave 2 replacement
     /// reuses the EXACT same nonce and can NEVER double-execute on-chain.
     pinned_nonces: BTreeMap<(Address, u64, String), u64>,
+    /// Shared executable base nonce per `(signer, target_block)` so mutually-exclusive competing
+    /// streams/sources targeting the SAME `target_block` (`titan-eu`, `bombora`, `block-scan`, etc.)
+    /// all share the same executable nonce (ZERO nonce gap!) rather than advancing `next_nonce`
+    /// across sibling streams.
+    block_shared_nonce: BTreeMap<(Address, u64), u64>,
+    /// Primary logical UUID per `(signer, target_block, normalized_stream_name)` that claimed the
+    /// block's shared executable nonce. A second distinct logical UUID within the SAME stream on
+    /// the same block still receives sequential nonces.
+    block_stream_primary_uuid: BTreeMap<(Address, u64, String), String>,
+    /// Currently in-flight live HTTP dispatches keyed by `(signer, target_block, logical_replacement_uuid)`.
+    in_flight_dispatches: BTreeMap<(Address, u64, String), InFlightDispatchRecord>,
     /// Monotonic `cancel_gen` per `logical_replacement_uuid`.
     cancel_gen_by_logical: BTreeMap<String, u32>,
     /// Highest cancelled revision per `logical_replacement_uuid` so late pre-cancel waves fail closed.
@@ -95,6 +127,14 @@ impl SubmitterOrderState {
         self.last_reconciled_head_block > 0 && target_block <= self.last_reconciled_head_block
     }
 
+    /// Returns `true` iff `nonce` is strictly below the reconciled confirmed nonce floor for `signer`.
+    pub fn is_nonce_confirmed(&self, signer: Address, nonce: u64) -> bool {
+        self.confirmed_floor_by_signer
+            .get(&signer)
+            .copied()
+            .is_some_and(|floor| nonce < floor)
+    }
+
     /// Synchronizes the known on-chain pending nonce for `signer` (`P0-13`).
     ///
     /// Marks `signer` synced, prunes in-flight/reusable/pinned nonces strictly below
@@ -114,6 +154,10 @@ impl SubmitterOrderState {
         }
         self.pinned_nonces
             .retain(|(s, _, _), n| *s != signer || *n >= onchain_pending_nonce);
+        self.block_shared_nonce
+            .retain(|(s, _), n| *s != signer || *n >= onchain_pending_nonce);
+        self.block_stream_primary_uuid
+            .retain(|(s, tb, _), _| *s != signer || self.block_shared_nonce.contains_key(&(*s, *tb)));
 
         let has_higher_in_flight = self
             .in_flight_nonces_by_signer
@@ -140,6 +184,10 @@ impl SubmitterOrderState {
         self.in_flight_nonces_by_signer.remove(&signer);
         self.dropped_reusable_nonces_by_signer.remove(&signer);
         self.pinned_nonces.retain(|(s, _, _), _| *s != signer);
+        self.block_shared_nonce.retain(|(s, _), _| *s != signer);
+        self.block_stream_primary_uuid
+            .retain(|(s, _, _), _| *s != signer);
+        self.in_flight_dispatches.retain(|(s, _, _), _| *s != signer);
     }
 
     /// Authoritative nonce allocation supporting `candidate.nonce == 0` auto-assignment,
@@ -176,6 +224,41 @@ impl SubmitterOrderState {
             .get(&signer)
             .copied()
             .unwrap_or(0);
+        let stream_key = normalized_stream_nonce_key(&candidate.stream_name);
+
+        // C13.1 P0-1: Mutually-exclusive competing streams/sources targeting the SAME
+        // `(signer, target_block)` (`candidate.nonce == 0`) MUST share the same block-pinned
+        // executable nonce rather than incrementing `next_nonce` across sibling streams (which
+        // causes 100% nonce-gap rejections on private builders that never see sibling stream txs!).
+        if candidate.nonce == 0 && !stream_key.is_empty() {
+            if let Some(&shared_nonce) = self
+                .block_shared_nonce
+                .get(&(signer, candidate.target_block))
+            {
+                let stream_slot = (signer, candidate.target_block, stream_key.clone());
+                let stream_already_claimed = self
+                    .block_stream_primary_uuid
+                    .get(&stream_slot)
+                    .is_some_and(|primary_uuid| {
+                        self.pinned_nonces.contains_key(&(
+                            signer,
+                            candidate.target_block,
+                            primary_uuid.clone(),
+                        ))
+                    });
+                if shared_nonce >= floor && !stream_already_claimed {
+                    self.in_flight_nonces_by_signer
+                        .entry(signer)
+                        .or_default()
+                        .insert(shared_nonce);
+                    self.pinned_nonces.insert(key, shared_nonce);
+                    self.block_stream_primary_uuid
+                        .insert(stream_slot, candidate.logical_replacement_uuid.clone());
+                    return Ok(shared_nonce);
+                }
+            }
+        }
+
         let current_next = self
             .next_nonce_by_signer
             .get(&signer)
@@ -192,6 +275,14 @@ impl SubmitterOrderState {
                         .or_default()
                         .insert(hole);
                     self.pinned_nonces.insert(key, hole);
+                    if candidate.nonce == 0 && !stream_key.is_empty() {
+                        self.block_shared_nonce
+                            .entry((signer, candidate.target_block))
+                            .or_insert(hole);
+                        self.block_stream_primary_uuid
+                            .entry((signer, candidate.target_block, stream_key))
+                            .or_insert_with(|| candidate.logical_replacement_uuid.clone());
+                    }
                     return Ok(hole);
                 }
             }
@@ -212,6 +303,14 @@ impl SubmitterOrderState {
             .or_default()
             .insert(chosen);
         self.pinned_nonces.insert(key, chosen);
+        if candidate.nonce == 0 && !stream_key.is_empty() {
+            self.block_shared_nonce
+                .entry((signer, candidate.target_block))
+                .or_insert(chosen);
+            self.block_stream_primary_uuid
+                .entry((signer, candidate.target_block, stream_key))
+                .or_insert_with(|| candidate.logical_replacement_uuid.clone());
+        }
         Ok(chosen)
     }
 
@@ -243,6 +342,36 @@ impl SubmitterOrderState {
         }
         self.pinned_nonces
             .retain(|(s, _, _), n| *s != signer || *n >= next_floor);
+        self.block_shared_nonce
+            .retain(|(s, _), n| *s != signer || *n >= next_floor);
+        self.block_stream_primary_uuid
+            .retain(|(s, tb, _), _| *s != signer || self.block_shared_nonce.contains_key(&(*s, *tb)));
+    }
+
+    /// Releases a specific order's pinned/stream slot on definite pre-send abort or channel
+    /// rejection before delegating to [`Self::on_tx_dropped`], so a rejected sibling stream
+    /// cleans up its own slot without disturbing another active stream sharing the same nonce.
+    pub fn on_order_tx_dropped(
+        &mut self,
+        signer: Address,
+        target_block: u64,
+        logical_replacement_uuid: &str,
+        nonce: u64,
+    ) {
+        let uuid_still_active = self.active_submitted.contains_key(logical_replacement_uuid)
+            || self.in_flight_dispatches.contains_key(&(
+                signer,
+                target_block,
+                logical_replacement_uuid.to_string(),
+            ));
+        if !uuid_still_active {
+            self.pinned_nonces
+                .remove(&(signer, target_block, logical_replacement_uuid.to_string()));
+            self.block_stream_primary_uuid.retain(|(s, tb, _), u| {
+                !(*s == signer && *tb == target_block && u == logical_replacement_uuid)
+            });
+        }
+        self.on_tx_dropped(signer, nonce);
     }
 
     /// Records definite pre-send abort or confirmed rejection of `nonce` for `signer` (`P0-13`).
@@ -251,11 +380,15 @@ impl SubmitterOrderState {
     /// the nonce is NOT recycled! Otherwise cleanly rolls back the top nonce or queues it for
     /// gap-filling reuse so rejected candidates never permanently leak nonces.
     pub fn on_tx_dropped(&mut self, signer: Address, nonce: u64) {
-        // R-15: NEVER release a nonce held by an active confirmed or uncertain remote order!
+        // R-15: NEVER release a nonce held by an active confirmed, uncertain, or in-flight order!
         let still_held_active = self
             .active_submitted
             .values()
-            .any(|o| o.nonce == nonce);
+            .any(|o| o.nonce == nonce)
+            || self
+                .in_flight_dispatches
+                .iter()
+                .any(|((s, _, _), rec)| *s == signer && rec.nonce == nonce);
         if still_held_active {
             return;
         }
@@ -265,6 +398,10 @@ impl SubmitterOrderState {
         }
         self.pinned_nonces
             .retain(|(s, _, _), n| !(*s == signer && *n == nonce));
+        self.block_shared_nonce
+            .retain(|(s, _), n| !(*s == signer && *n == nonce));
+        self.block_stream_primary_uuid
+            .retain(|(s, tb, _), _| *s != signer || self.block_shared_nonce.contains_key(&(*s, *tb)));
 
         let floor = self
             .confirmed_floor_by_signer
@@ -360,6 +497,12 @@ impl SubmitterOrderState {
         for (addr, ver) in &candidate.shared_state_versions {
             shared_versions.insert(addr.clone(), *ver);
         }
+        let prior_committed_spend_wei = self
+            .active_submitted
+            .get(&candidate.logical_replacement_uuid)
+            .filter(|existing| existing.target_block == candidate.target_block)
+            .map(|existing| existing.committed_spend_wei)
+            .unwrap_or(U256::ZERO);
         self.active_submitted.insert(
             candidate.logical_replacement_uuid.clone(),
             ActiveSubmittedOrder {
@@ -374,6 +517,7 @@ impl SubmitterOrderState {
                 signed_tx_hash,
                 coinbase_bid_wei: candidate.coinbase_bid_wei,
                 channel,
+                committed_spend_wei: prior_committed_spend_wei,
                 remote_order_unknown: false,
                 pinned_venue_versions: pinned_venues,
                 shared_state_versions: shared_versions,
@@ -447,12 +591,118 @@ impl SubmitterOrderState {
                     signed_tx_hash,
                     coinbase_bid_wei: candidate.coinbase_bid_wei,
                     channel,
+                    committed_spend_wei: U256::ZERO,
                     remote_order_unknown: true,
                     pinned_venue_versions: pinned_venues,
                     shared_state_versions: shared_versions,
                 },
             );
         }
+    }
+
+    /// Accumulates committed `SessionSpendBudget` wei onto the active pending order for
+    /// `(signer, target_block, logical_replacement_uuid)` so missed-block reconciliation can
+    /// refund the exact unpaid amount while confirmed on-chain orders remain permanently charged.
+    pub fn record_order_committed_spend(
+        &mut self,
+        _signer: Address,
+        target_block: u64,
+        logical_replacement_uuid: &str,
+        amount_wei: U256,
+    ) -> bool {
+        if amount_wei.is_zero() {
+            return false;
+        }
+        if let Some(order) = self.active_submitted.get_mut(logical_replacement_uuid) {
+            if order.target_block == target_block {
+                order.committed_spend_wei = order.committed_spend_wei.saturating_add(amount_wei);
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Records an in-flight live HTTP dispatch for `(signer, target_block, logical_replacement_uuid)`
+    /// so back-to-back byte-identical waves deduplicate even before HTTP settles.
+    #[expect(clippy::too_many_arguments, reason = "explicit typed in-flight dispatch fields")]
+    pub fn record_in_flight_dispatch(
+        &mut self,
+        signer: Address,
+        target_block: u64,
+        logical_replacement_uuid: &str,
+        signed_tx_hash: B256,
+        nonce: u64,
+        revision: u64,
+        channel: WaveChannelKind,
+        cancel_gen: u32,
+    ) {
+        if self.is_target_block_expired(target_block) {
+            return;
+        }
+        self.in_flight_dispatches.insert(
+            (signer, target_block, logical_replacement_uuid.to_string()),
+            InFlightDispatchRecord {
+                signed_tx_hash,
+                nonce,
+                revision,
+                channel,
+                cancel_gen,
+            },
+        );
+    }
+
+    /// Clears an in-flight live HTTP dispatch record when its corresponding `revision` settles.
+    pub fn clear_in_flight_dispatch(
+        &mut self,
+        signer: Address,
+        target_block: u64,
+        logical_replacement_uuid: &str,
+        revision: u64,
+    ) {
+        let key = (signer, target_block, logical_replacement_uuid.to_string());
+        if self
+            .in_flight_dispatches
+            .get(&key)
+            .is_some_and(|rec| rec.revision == revision)
+        {
+            self.in_flight_dispatches.remove(&key);
+        }
+    }
+
+    /// Checks whether an active submitted (or currently in-flight) order already exists for the
+    /// exact `(signer, target_block, logical_replacement_uuid)` with byte-identical `signed_tx_hash`.
+    ///
+    /// Returns `Some((channel, cancel_gen, revision, remote_order_unknown))` on an exact match.
+    pub fn matching_active_or_in_flight_tx_hash(
+        &self,
+        signer: Address,
+        target_block: u64,
+        logical_replacement_uuid: &str,
+        signed_tx_hash: B256,
+    ) -> Option<(WaveChannelKind, u32, u64, bool)> {
+        let key = (signer, target_block, logical_replacement_uuid.to_string());
+        if let Some(order) = self.active_submitted.get(logical_replacement_uuid) {
+            if order.target_block == target_block && order.signed_tx_hash == signed_tx_hash {
+                let signer_matches = self
+                    .pinned_nonces
+                    .get(&key)
+                    .is_none_or(|&pinned| pinned == order.nonce);
+                if signer_matches {
+                    return Some((
+                        order.channel,
+                        order.cancel_gen,
+                        order.revision,
+                        order.remote_order_unknown,
+                    ));
+                }
+            }
+        }
+        if let Some(rec) = self.in_flight_dispatches.get(&key) {
+            if rec.signed_tx_hash == signed_tx_hash {
+                return Some((rec.channel, rec.cancel_gen, rec.revision, false));
+            }
+        }
+        None
     }
 
     /// Marks an active order revoked (advancing `cancel_gen` & `cancelled_floor_revision`).
@@ -473,6 +723,8 @@ impl SubmitterOrderState {
             .entry(logical_replacement_uuid.to_string())
             .and_modify(|f| *f = (*f).max(floor))
             .or_insert(floor);
+        self.in_flight_dispatches
+            .retain(|(_, _, uuid), _| uuid != logical_replacement_uuid);
 
         if remote_unknown {
             if let Some(order) = self.active_submitted.get_mut(logical_replacement_uuid) {
@@ -484,6 +736,8 @@ impl SubmitterOrderState {
         }
 
         let removed = self.active_submitted.remove(logical_replacement_uuid);
+        self.block_stream_primary_uuid
+            .retain(|_, u| u != logical_replacement_uuid);
         (next_gen, removed)
     }
 
@@ -513,6 +767,7 @@ impl SubmitterOrderState {
                     signed_tx_hash: input.tx_hash,
                     coinbase_bid_wei: U256::ZERO,
                     channel: input.channel,
+                    committed_spend_wei: U256::ZERO,
                     remote_order_unknown: input.remote_unknown,
                     pinned_venue_versions: BTreeMap::new(),
                     shared_state_versions: BTreeMap::new(),
@@ -609,6 +864,15 @@ impl SubmitterOrderState {
         // Reclaim expired pinned slots (`target_block <= head_block`) as well so non-blocking
         // in-flight allocations whose HTTP responses haven't returned before head cutover do NOT
         // leak permanently in `in_flight_nonces_by_signer` and drift `next_nonce`!
+        self.in_flight_dispatches
+            .retain(|(s, tb, _), rec| {
+                !(*s == signer && (*tb <= head_block || rec.nonce < onchain_pending_nonce))
+            });
+        self.block_shared_nonce
+            .retain(|(s, tb), n| !(*s == signer && (*tb <= head_block || *n < onchain_pending_nonce)));
+        self.block_stream_primary_uuid.retain(|(s, tb, _), _| {
+            !(*s == signer && (*tb <= head_block || !self.block_shared_nonce.contains_key(&(*s, *tb))))
+        });
         let mut expired_pinned_nonces = Vec::new();
         self.pinned_nonces.retain(|(s, tb, _), n| {
             if *s == signer && *tb <= head_block {
@@ -664,6 +928,12 @@ impl SubmitterOrderState {
         self.active_submitted
             .retain(|_, o| o.target_block > canonical_head_block);
         self.pinned_nonces
+            .retain(|(_, tb, _), _| *tb > canonical_head_block);
+        self.block_shared_nonce
+            .retain(|(_, tb), _| *tb > canonical_head_block);
+        self.block_stream_primary_uuid
+            .retain(|(_, tb, _), _| *tb > canonical_head_block);
+        self.in_flight_dispatches
             .retain(|(_, tb, _), _| *tb > canonical_head_block);
         before.saturating_sub(self.active_submitted.len())
     }

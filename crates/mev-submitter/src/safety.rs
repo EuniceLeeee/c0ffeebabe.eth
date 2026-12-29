@@ -501,6 +501,20 @@ impl SessionSpendBudget {
         g.reserved_wei = g.reserved_wei.saturating_sub(amount_wei);
         g.remaining_wei = g.remaining_wei.saturating_add(amount_wei);
     }
+
+    /// Refunds committed spend for dropped/missed-block orders that were never included on-chain.
+    ///
+    /// Saturating-subtracts up to `committed_wei`, restores that exact refunded amount back into
+    /// `remaining_wei`, and returns the actual refunded wei.
+    pub fn refund_committed_spend(&self, amount_wei: U256) -> U256 {
+        let mut g = lock_budget(&self.inner);
+        let refunded = amount_wei.min(g.committed_wei);
+        if !refunded.is_zero() {
+            g.committed_wei = g.committed_wei.saturating_sub(refunded);
+            g.remaining_wei = g.remaining_wei.saturating_add(refunded);
+        }
+        refunded
+    }
 }
 
 /// RAII token for an atomically reserved session spend slice (`P0-12`).
@@ -877,4 +891,39 @@ pub fn validate_live_submission_guards(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn c13_1_session_spend_budget_refund_committed_spend_saturates_and_conserves_total() {
+        let initial = U256::from(200_000_000_000_000_000u128); // 0.2 ETH
+        let slice = U256::from(6_000_000_000_000_000u128); // 0.006 ETH
+        let budget = SessionSpendBudget::new(initial);
+
+        let g1 = budget.try_reserve(slice).expect("reserve 1");
+        g1.commit();
+        let g2 = budget.try_reserve(slice).expect("reserve 2");
+        g2.commit();
+        assert_eq!(budget.committed_wei(), slice * U256::from(2u64));
+        assert_eq!(budget.remaining_wei(), initial - slice * U256::from(2u64));
+
+        // Partial refund restores exact slice to remaining_wei.
+        let r1 = budget.refund_committed_spend(slice);
+        assert_eq!(r1, slice);
+        assert_eq!(budget.committed_wei(), slice);
+        assert_eq!(budget.remaining_wei(), initial - slice);
+
+        // Over-refund saturates at committed_wei and never inflates remaining_wei above initial.
+        let r2 = budget.refund_committed_spend(slice * U256::from(10u64));
+        assert_eq!(r2, slice);
+        assert_eq!(budget.committed_wei(), U256::ZERO);
+        assert_eq!(budget.remaining_wei(), initial);
+
+        // Subsequent refund on zero committed_wei returns zero cleanly.
+        assert_eq!(budget.refund_committed_spend(slice), U256::ZERO);
+        assert_eq!(budget.remaining_wei(), initial);
+    }
 }
