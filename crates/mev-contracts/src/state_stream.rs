@@ -44,6 +44,41 @@ pub fn format_logical_replacement_uuid(
     }
 }
 
+/// Builds the deterministic logical `replacementUuid` for an independent PropAMM maker slot
+/// (`C14.1 ②b`):
+/// - `maker_slot == 0`: returns the EXACT same string as [`format_logical_replacement_uuid`]
+///   (100% backward compatible).
+/// - `maker_slot >= 1`: returns deterministic
+///   `state-stream:{norm}:slot{maker_slot}:{target_block}` (with `#c{cancel_gen}` when
+///   `cancel_gen > 0`), where `norm = stream_name.trim().to_ascii_lowercase()`.
+pub fn format_logical_replacement_uuid_for_maker_slot(
+    stream_name: &str,
+    target_block: u64,
+    cancel_gen: u64,
+    maker_slot: usize,
+) -> String {
+    if maker_slot == 0 {
+        if cancel_gen == 0 {
+            format!("{STATE_STREAM_REPLACEMENT_UUID_PREFIX}:{stream_name}:{target_block}")
+        } else {
+            format!(
+                "{STATE_STREAM_REPLACEMENT_UUID_PREFIX}:{stream_name}:{target_block}#c{cancel_gen}"
+            )
+        }
+    } else {
+        let norm = stream_name.trim().to_ascii_lowercase();
+        if cancel_gen == 0 {
+            format!(
+                "{STATE_STREAM_REPLACEMENT_UUID_PREFIX}:{norm}:slot{maker_slot}:{target_block}"
+            )
+        } else {
+            format!(
+                "{STATE_STREAM_REPLACEMENT_UUID_PREFIX}:{norm}:slot{maker_slot}:{target_block}#c{cancel_gen}"
+            )
+        }
+    }
+}
+
 /// Physical ownership partition for `FlightRecorderCore` writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

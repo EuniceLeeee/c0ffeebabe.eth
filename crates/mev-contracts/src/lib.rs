@@ -51,7 +51,8 @@ pub use snapshot::{
     ShardedQuoteMap, StaticEdgeRecord, StaticTopology, TokenMarkRate, QUOTE_SHARD_COUNT,
 };
 pub use state_stream::{
-    format_logical_replacement_uuid, ColdCompileEvent, CommitBlockStateRequest,
+    format_logical_replacement_uuid, format_logical_replacement_uuid_for_maker_slot,
+    ColdCompileEvent, CommitBlockStateRequest,
     CommitBlockStateResult, FlightRecorderWriteOwner, ForceRefreshSnapshot, FrameR2QuoteEntry,
     FrameStageTimingsMs, HotInternalAccountOverrideWire, HotPipelineFlightStageKind,
     InvalidateExecutionContextRequest, InvalidateExecutionContextResult, JournalRunIdentity,
@@ -933,5 +934,49 @@ mod tests {
         assert!(snap.tripped);
         brk.reset();
         assert!(!brk.is_tripped());
+    }
+
+    #[test]
+    fn c14_1_format_logical_replacement_uuid_for_maker_slot_contract() {
+        let tb = 26_736_284u64;
+        // maker_slot == 0 MUST match legacy `format_logical_replacement_uuid` byte-for-byte.
+        assert_eq!(
+            format_logical_replacement_uuid_for_maker_slot("titan-eu", tb, 0, 0),
+            format_logical_replacement_uuid("titan-eu", tb, 0)
+        );
+        assert_eq!(
+            format_logical_replacement_uuid_for_maker_slot("titan-eu", tb, 0, 0),
+            "state-stream:titan-eu:26736284"
+        );
+        assert_eq!(
+            format_logical_replacement_uuid_for_maker_slot("titan-eu", tb, 2, 0),
+            format_logical_replacement_uuid("titan-eu", tb, 2)
+        );
+        assert_eq!(
+            format_logical_replacement_uuid_for_maker_slot("Titan-EU", tb, 1, 0),
+            format_logical_replacement_uuid("Titan-EU", tb, 1)
+        );
+
+        // maker_slot >= 1 produces deterministic normalized `slot{n}` UUIDs with optional `#c{gen}`.
+        assert_eq!(
+            format_logical_replacement_uuid_for_maker_slot("titan-eu", tb, 0, 1),
+            "state-stream:titan-eu:slot1:26736284"
+        );
+        assert_eq!(
+            format_logical_replacement_uuid_for_maker_slot("  Titan-EU  ", tb, 0, 1),
+            "state-stream:titan-eu:slot1:26736284"
+        );
+        assert_eq!(
+            format_logical_replacement_uuid_for_maker_slot("titan-eu", tb, 3, 1),
+            "state-stream:titan-eu:slot1:26736284#c3"
+        );
+        assert_eq!(
+            format_logical_replacement_uuid_for_maker_slot("Bombora", tb, 1, 2),
+            "state-stream:bombora:slot2:26736284#c1"
+        );
+        assert_ne!(
+            format_logical_replacement_uuid_for_maker_slot("titan-eu", tb, 0, 0),
+            format_logical_replacement_uuid_for_maker_slot("titan-eu", tb, 0, 1)
+        );
     }
 }

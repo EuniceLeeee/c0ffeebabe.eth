@@ -14,6 +14,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use alloy_primitives::keccak256;
 use indexmap::IndexMap;
 use mev_contracts::{CutoverSegmentTelemetry, ProfitabilityFourDimSummary, RunDirContract};
 use serde::{Deserialize, Serialize};
@@ -270,6 +271,39 @@ impl Drop for RoutesJsonlWriter {
 // ---------------------------------------------------------------------------
 // 3. `*-shadow.jsonl` (`state-stream-shadow.jsonl`, `backrun-*-shadow.jsonl`)
 // ---------------------------------------------------------------------------
+
+/// Canonical `bundleMode` string for primary (`slot0`) State-Stream atomic waves.
+pub const STATE_STREAM_ATOMIC_BUNDLE_MODE: &str = "state-stream-atomic";
+
+/// Formats `StateStreamShadowRecord::bundle_mode` for a maker slot (`C14.1 ②b`):
+/// - `maker_slot == 0`: exact legacy `"state-stream-atomic"`.
+/// - `maker_slot >= 1`: `"state-stream-atomic-slot{maker_slot}"`.
+pub fn format_state_stream_bundle_mode_for_maker_slot(maker_slot: usize) -> String {
+    if maker_slot == 0 {
+        STATE_STREAM_ATOMIC_BUNDLE_MODE.to_string()
+    } else {
+        format!("{STATE_STREAM_ATOMIC_BUNDLE_MODE}-slot{maker_slot}")
+    }
+}
+
+/// Computes a deterministic `StateStreamShadowRecord::signal_id` per maker slot (`C14.1 ②b`):
+/// - `maker_slot == 0`: exact legacy `keccak256("{stream_name}:{seq}:{target_block}")`.
+/// - `maker_slot >= 1`: `keccak256("{stream_name}:slot{maker_slot}:{seq}:{target_block}")`.
+pub fn format_state_stream_shadow_signal_id(
+    stream_name: &str,
+    seq: u64,
+    target_block: u64,
+    maker_slot: usize,
+) -> String {
+    if maker_slot == 0 {
+        format!("{:#x}", keccak256(format!("{stream_name}:{seq}:{target_block}")))
+    } else {
+        format!(
+            "{:#x}",
+            keccak256(format!("{stream_name}:slot{maker_slot}:{seq}:{target_block}"))
+        )
+    }
+}
 
 /// Exact schema matching `package-b-dryrun/state-stream-shadow.jsonl`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

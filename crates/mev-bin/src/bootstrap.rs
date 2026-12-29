@@ -12664,6 +12664,7 @@ fn build_production_opportunity_evaluator_with_shared_and_env(
         overlay_dispatch_policy: resolve_overlay_dispatch_policy_from_env(env),
         mev_blocker_ab_breaker: Some(Arc::new(MevBlockerAbCircuitBreaker::default())),
         pass_b_max_hops_cap: resolve_pass_b_max_hops_from_env(env, cfg.max_hops as usize),
+        state_stream_max_maker_slots: cfg.state_stream_max_maker_slots.clamp(1, 2),
         ..UnifiedEvaluatorConfig::default()
     };
 

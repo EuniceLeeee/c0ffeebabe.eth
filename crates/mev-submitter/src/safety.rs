@@ -517,6 +517,16 @@ impl SessionSpendBudget {
             .unwrap_or(U256::ZERO)
     }
 
+    /// Returns the total (committed + reserved) marginal peak spend tracked for a
+    /// mutually-exclusive `(signer, target_block, nonce)` slot (`C14.1 ②b`).
+    pub fn slot_total_wei(&self, slot_key: NonceSpendSlotKey) -> U256 {
+        lock_budget(&self.inner)
+            .nonce_slots
+            .get(&slot_key)
+            .map(NonceSpendSlotState::total_wei)
+            .unwrap_or(U256::ZERO)
+    }
+
     /// Atomically reserves `amount_wei` prior to live broadcast, failing closed if insufficient.
     pub fn try_reserve(
         &self,
@@ -1255,5 +1265,53 @@ mod tests {
         assert_eq!(conf_refund, U256::ZERO);
         assert_eq!(budget.committed_wei(), c03);
         assert_eq!(budget.remaining_wei(), cap - c03);
+    }
+
+    #[test]
+    fn c14_1_dual_uuid_safety_slot_peak_and_partial_rejection_conservation() {
+        let signer = Address::repeat_byte(0xbb);
+        let slot = NonceSpendSlotKey {
+            signer,
+            target_block: 26_736_284,
+            nonce: 100,
+        };
+        let cap = U256::from(60_000_000_000_000_000u128); // 0.06 ETH (< 0.04 + 0.05 = 0.09 ETH)
+        let spend0 = U256::from(40_000_000_000_000_000u128); // 0.04 ETH (slot0)
+        let spend1 = U256::from(50_000_000_000_000_000u128); // 0.05 ETH (slot1)
+        let budget = SessionSpendBudget::new(cap);
+
+        // Concurrent in-flight slot0 (0.04) + slot1 (0.05) on same (signer, target_block, nonce).
+        let g0 = budget
+            .try_reserve_for_nonce_slot(slot, spend0)
+            .expect("reserve slot0");
+        let g1 = budget
+            .try_reserve_for_nonce_slot(slot, spend1)
+            .expect("reserve slot1");
+        assert_eq!(budget.reserved_wei(), spend1);
+        assert_eq!(budget.slot_total_wei(slot), spend1);
+        assert_eq!(budget.remaining_wei(), cap - spend1);
+
+        // slot0 commits (0.04), slot1 gets definite rejection -> restores +0.01 ETH, keeping 0.04 ETH.
+        assert_eq!(g0.commit_returning_delta(), spend0);
+        g1.refund_definite_rejection();
+        assert_eq!(budget.committed_wei(), spend0);
+        assert_eq!(budget.reserved_wei(), U256::ZERO);
+        assert_eq!(budget.remaining_wei(), cap - spend0);
+
+        // Re-submit slot1 (0.05) and commit -> total committed is strictly max(0.04, 0.05) = 0.05 ETH.
+        let g1_retry = budget
+            .try_reserve_for_nonce_slot(slot, spend1)
+            .expect("reserve slot1 retry");
+        assert_eq!(g1_retry.commit_returning_delta(), spend1 - spend0);
+        assert_eq!(budget.committed_wei(), spend1);
+        assert_eq!(budget.slot_committed_peak_wei(slot), spend1);
+        assert_eq!(budget.remaining_wei(), cap - spend1);
+
+        // Missed block reconciliation refunds exact peak 0.05 ETH cleanly!
+        let refunded = budget.reconcile_nonce_slots(signer, slot.target_block, slot.nonce);
+        assert_eq!(refunded, spend1);
+        assert_eq!(budget.committed_wei(), U256::ZERO);
+        assert_eq!(budget.reserved_wei(), U256::ZERO);
+        assert_eq!(budget.remaining_wei(), cap);
     }
 }

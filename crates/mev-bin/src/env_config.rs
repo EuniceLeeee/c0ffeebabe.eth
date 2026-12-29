@@ -253,6 +253,7 @@ pub struct ResolvedRuntimeConfig {
     pub state_stream_slot_cutoff_grace_ms: u64,
     pub state_stream_max_probe_edges: u32,
     pub state_stream_max_replacements_per_block: u32,
+    pub state_stream_max_maker_slots: usize,
     pub state_stream_min_bid_step_bps: u32,
     pub state_stream_min_bid_step_wei: U256,
     pub backrun_gas_used: u64,
@@ -267,7 +268,7 @@ pub struct ResolvedRuntimeConfig {
 impl ResolvedRuntimeConfig {
     /// Emits a desensitized JSON audit bag capturing all resolved economic, Ready, and replay switches.
     pub fn audit_summary_json(&self) -> serde_json::Value {
-        serde_json::json!({
+        let mut val = serde_json::json!({
             "mode": format!("{:?}", self.entry_mode),
             "dryRun": self.dry_run,
             "broadcastEnabled": self.broadcast_enabled,
@@ -309,7 +310,14 @@ impl ResolvedRuntimeConfig {
             "stateStreamMinBidStepBps": self.state_stream_min_bid_step_bps,
             "stateStreamMinBidStepWei": self.state_stream_min_bid_step_wei.to_string(),
             "backrunGasUsed": self.backrun_gas_used,
-        })
+        });
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert(
+                "stateStreamMaxMakerSlots".to_string(),
+                serde_json::json!(self.state_stream_max_maker_slots),
+            );
+        }
+        val
     }
 }
 
@@ -328,6 +336,7 @@ struct SharedResolvedFields {
     slot_cutoff_grace_ms: u64,
     max_probe_edges: u32,
     max_replacements_per_block: u32,
+    state_stream_max_maker_slots: usize,
     min_bid_step_bps: u32,
     min_bid_step_wei: U256,
     backrun_gas_used: u64,
@@ -788,6 +797,20 @@ fn resolve_shared_fields(
             None => 16,
         };
 
+    let state_stream_max_maker_slots =
+        match non_empty(env.get("SEARCHER_STATE_STREAM_MAX_MAKER_SLOTS")) {
+            Some(v) => {
+                let parsed = parse_u32_strict("SEARCHER_STATE_STREAM_MAX_MAKER_SLOTS", &v)?;
+                if !(1..=2).contains(&parsed) {
+                    return Err(format!(
+                        "SEARCHER_STATE_STREAM_MAX_MAKER_SLOTS={parsed} out of valid range 1..=2 (default 2)"
+                    ));
+                }
+                parsed as usize
+            }
+            None => 2usize,
+        };
+
     let min_bid_step_bps = match non_empty(env.get("SEARCHER_STATE_STREAM_MIN_BID_STEP_BPS")) {
         Some(v) => parse_u32_strict("SEARCHER_STATE_STREAM_MIN_BID_STEP_BPS", &v)?,
         None => 500,
@@ -930,6 +953,7 @@ fn resolve_shared_fields(
         slot_cutoff_grace_ms,
         max_probe_edges,
         max_replacements_per_block,
+        state_stream_max_maker_slots,
         min_bid_step_bps,
         min_bid_step_wei,
         backrun_gas_used,
@@ -1234,6 +1258,7 @@ pub fn resolve_live_config(args: &LiveArgs, env: &dyn EnvSource) -> Result<Resol
         state_stream_slot_cutoff_grace_ms: shared.slot_cutoff_grace_ms,
         state_stream_max_probe_edges: shared.max_probe_edges,
         state_stream_max_replacements_per_block: shared.max_replacements_per_block,
+        state_stream_max_maker_slots: shared.state_stream_max_maker_slots,
         state_stream_min_bid_step_bps: shared.min_bid_step_bps,
         state_stream_min_bid_step_wei: shared.min_bid_step_wei,
         backrun_gas_used: shared.backrun_gas_used,
@@ -1603,6 +1628,7 @@ pub fn resolve_replay_config(
         state_stream_slot_cutoff_grace_ms: shared.slot_cutoff_grace_ms,
         state_stream_max_probe_edges: shared.max_probe_edges,
         state_stream_max_replacements_per_block: shared.max_replacements_per_block,
+        state_stream_max_maker_slots: shared.state_stream_max_maker_slots,
         state_stream_min_bid_step_bps: shared.min_bid_step_bps,
         state_stream_min_bid_step_wei: shared.min_bid_step_wei,
         backrun_gas_used: shared.backrun_gas_used,
@@ -1828,6 +1854,7 @@ pub fn resolve_accept_config(
         state_stream_slot_cutoff_grace_ms: shared.slot_cutoff_grace_ms,
         state_stream_max_probe_edges: shared.max_probe_edges,
         state_stream_max_replacements_per_block: shared.max_replacements_per_block,
+        state_stream_max_maker_slots: shared.state_stream_max_maker_slots,
         state_stream_min_bid_step_bps: shared.min_bid_step_bps,
         state_stream_min_bid_step_wei: shared.min_bid_step_wei,
         backrun_gas_used: shared.backrun_gas_used,
@@ -2060,5 +2087,56 @@ mod c61_defaults_tests {
         let r_sqlite = resolve_replay_config(&replay_sqlite_args, &mdbx_env)
             .expect("replay with sqlite fixture ignores RETH_MDBX_PATH");
         assert!(r_sqlite.mdbx_path.is_none());
+    }
+
+    #[test]
+    fn c14_1_env_max_maker_slots_one_falls_back_cleanly() {
+        let cli = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            "/tmp/c14-1-maker-slots-test",
+            "--release-dir",
+            "/tmp/c14-1-release",
+            "--expected-release-sha256",
+            "f455f6fd8ae18fac99ca4966c14bc75ece73e6ac0275ad1bda9408ad5e0af291",
+            "--dry-run",
+        ])
+        .expect("parse live args");
+        let Command::Live(live_args) = cli.command else {
+            panic!("expected live command");
+        };
+
+        // 1. Default is 2 (dual-UUID disjoint maker slots enabled).
+        let default_cfg =
+            resolve_live_config(&live_args, &MapEnv::default()).expect("resolve default");
+        assert_eq!(default_cfg.state_stream_max_maker_slots, 2);
+        assert_eq!(
+            default_cfg.audit_summary_json()["stateStreamMaxMakerSlots"],
+            2
+        );
+
+        // 2. Explicit SEARCHER_STATE_STREAM_MAX_MAKER_SLOTS=1 falls back to single-slot mode.
+        let one_env = MapEnv::default().with("SEARCHER_STATE_STREAM_MAX_MAKER_SLOTS", "1");
+        let one_cfg = resolve_live_config(&live_args, &one_env).expect("resolve =1");
+        assert_eq!(one_cfg.state_stream_max_maker_slots, 1);
+        assert_eq!(one_cfg.audit_summary_json()["stateStreamMaxMakerSlots"], 1);
+
+        // 3. Explicit SEARCHER_STATE_STREAM_MAX_MAKER_SLOTS=2 succeeds.
+        let two_env = MapEnv::default().with("SEARCHER_STATE_STREAM_MAX_MAKER_SLOTS", "2");
+        let two_cfg = resolve_live_config(&live_args, &two_env).expect("resolve =2");
+        assert_eq!(two_cfg.state_stream_max_maker_slots, 2);
+
+        // 4. Out-of-range or non-numeric values fail closed!
+        for bad in ["0", "3", "abc"] {
+            let bad_env = MapEnv::default().with("SEARCHER_STATE_STREAM_MAX_MAKER_SLOTS", bad);
+            let err = resolve_live_config(&live_args, &bad_env)
+                .err()
+                .unwrap_or_else(|| panic!("expected error for '{bad}'"));
+            assert!(
+                err.contains("SEARCHER_STATE_STREAM_MAX_MAKER_SLOTS"),
+                "unexpected error for '{bad}': {err}"
+            );
+        }
     }
 }

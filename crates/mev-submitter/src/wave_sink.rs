@@ -506,6 +506,12 @@ impl DryRunWaveSink {
         lock_unpoisoned(&self.order_state).active_orders()
     }
 
+    pub fn active_order(&self, logical_replacement_uuid: &str) -> Option<ActiveSubmittedOrder> {
+        lock_unpoisoned(&self.order_state)
+            .active_order(logical_replacement_uuid)
+            .cloned()
+    }
+
     /// Returns the most recent [`SubmissionContext`] passed to [`Self::submit_wave_with_context`] (`P0-6`).
     pub fn last_submission_context(&self) -> Option<SubmissionContext> {
         lock_unpoisoned(&self.last_submission_context).clone()
@@ -662,7 +668,12 @@ impl DryRunWaveSink {
         let signed = match self.sign_dry_run_candidate(candidate, nonce, clock) {
             Ok(s) => s,
             Err(err) => {
-                lock_unpoisoned(&self.order_state).on_tx_dropped(signer, nonce);
+                lock_unpoisoned(&self.order_state).on_order_tx_dropped(
+                    signer,
+                    candidate.target_block,
+                    &candidate.logical_replacement_uuid,
+                    nonce,
+                );
                 return WaveDisposition {
                     stream_name: candidate.stream_name.clone(),
                     connection_epoch: candidate.connection_epoch,
@@ -690,7 +701,12 @@ impl DryRunWaveSink {
             signed.first_wave_ready_at_ms,
         ));
         if !post_check.valid {
-            lock_unpoisoned(&self.order_state).on_tx_dropped(signer, nonce);
+            lock_unpoisoned(&self.order_state).on_order_tx_dropped(
+                signer,
+                candidate.target_block,
+                &candidate.logical_replacement_uuid,
+                nonce,
+            );
             return WaveDisposition {
                 stream_name: candidate.stream_name.clone(),
                 connection_epoch: candidate.connection_epoch,
@@ -6366,5 +6382,212 @@ mod tests {
         let d_servo = sink.submit_wave_with_context(&cand_servo, &ctx_servo, &clock);
         assert_eq!(d_servo.kind, WaveDispositionKind::RejectedSafetyGuard);
         assert_eq!(servo_relay.request_count(), 0);
+    }
+
+    #[test]
+    fn c14_1_dual_uuid_marginal_budget_never_double_charges() {
+        let now_ms = 1_798_012_000_000u64;
+        let clock = VirtualClock::new(now_ms);
+        let tb1 = 26_736_284u64;
+        let tb2 = tb1 + 1;
+        // Budget cap is 0.06 ETH: strictly LESS than spend0 + spend1 (0.04 + 0.05 = 0.09 ETH),
+        // proving double-charging would fail closed while marginal-max (0.05 ETH) succeeds!
+        let cap = U256::from(60_000_000_000_000_000u128);
+        let owner_balance = U256::from(150_000_000_000_000_000u128);
+        let spend0 = U256::from(40_000_000_000_000_000u128); // 400_000 * 100 gwei = 0.04 ETH
+        let spend1 = U256::from(50_000_000_000_000_000u128); // 500_000 * 100 gwei = 0.05 ETH
+        let spend1_smaller = U256::from(30_000_000_000_000_000u128); // 0.03 ETH
+
+        let titan_relay = DelayedMockRelay::start(Duration::ZERO, DelayedRelayResponse::Accept200);
+        let fb_relay = DelayedMockRelay::start(Duration::ZERO, DelayedRelayResponse::Accept200);
+        let bombora_relay = DelayedMockRelay::start(Duration::ZERO, DelayedRelayResponse::Accept200);
+        let (sink, followup) = build_live_nonblocking_test_sink(
+            titan_relay.url.clone(),
+            now_ms,
+            tb1,
+            226,
+            cap,
+            5_000,
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let sink = sink
+            .with_nonblocking_http_dispatch(false)
+            .with_builder_endpoints(vec![
+                BuilderEndpointConfig::titan(titan_relay.url.clone()),
+                BuilderEndpointConfig::flashbots(fb_relay.url.clone()),
+                BuilderEndpointConfig::bombora(bombora_relay.url.clone()),
+            ]);
+        let budget = sink.spend_budget().expect("spend budget");
+
+        let slot0_uuid_tb1 =
+            mev_contracts::format_logical_replacement_uuid_for_maker_slot("titan-eu", tb1, 0, 0);
+        let slot1_uuid_tb1 =
+            mev_contracts::format_logical_replacement_uuid_for_maker_slot("titan-eu", tb1, 0, 1);
+        assert_eq!(slot0_uuid_tb1, format!("state-stream:titan-eu:{tb1}"));
+        assert_eq!(slot1_uuid_tb1, format!("state-stream:titan-eu:slot1:{tb1}"));
+
+        // 1. Submit slot0 (Maker A, 0.04 ETH) and slot1 (Maker B, 0.05 ETH) on Titan for tb1.
+        let mut w_slot0 = sample_candidate(&slot0_uuid_tb1, 14_101, now_ms);
+        w_slot0.stream_name = "titan-eu".to_string();
+        w_slot0.target_block = tb1;
+        w_slot0.parent_block = tb1 - 1;
+        w_slot0.nonce = 0;
+        w_slot0.gas_limit = 400_000;
+        w_slot0.max_fee_per_gas_wei = 100_000_000_000;
+        w_slot0.calldata = Bytes::from_static(&[0xaa, 0x00, 0x01]);
+
+        let mut w_slot1 = sample_candidate(&slot1_uuid_tb1, 14_102, now_ms);
+        w_slot1.stream_name = "titan-eu".to_string();
+        w_slot1.target_block = tb1;
+        w_slot1.parent_block = tb1 - 1;
+        w_slot1.nonce = 0;
+        w_slot1.gas_limit = 500_000;
+        w_slot1.max_fee_per_gas_wei = 100_000_000_000;
+        w_slot1.calldata = Bytes::from_static(&[0xbb, 0x01, 0x01]);
+
+        let d0 = sink.submit_wave(&w_slot0, &clock);
+        assert_eq!(d0.kind, WaveDispositionKind::Submitted);
+        assert_eq!(budget.committed_wei(), spend0);
+        assert_eq!(budget.remaining_wei(), cap - spend0);
+
+        let d1 = sink.submit_wave(&w_slot1, &clock);
+        assert_eq!(d1.kind, WaveDispositionKind::Submitted);
+        // Strictly routed ONLY to origin builder `titan`, ZERO leak to flashbots/bombora!
+        assert_eq!(titan_relay.request_count(), 2);
+        assert_eq!(fb_relay.request_count(), 0);
+        assert_eq!(bombora_relay.request_count(), 0);
+
+        // Both slot0 and slot1 remain active simultaneously (slot1 NEVER cancels/overwrites slot0!),
+        // share the EXACT same EOA nonce (226), and carry distinct deterministic wire UUIDs.
+        let ord0 = sink.active_order(&slot0_uuid_tb1).expect("slot0 stays active");
+        let ord1 = sink.active_order(&slot1_uuid_tb1).expect("slot1 active");
+        assert_eq!(ord0.nonce, 226);
+        assert_eq!(ord1.nonce, 226);
+        assert_ne!(ord0.wire_replacement_uuid, ord1.wire_replacement_uuid);
+        assert_eq!(
+            ord0.wire_replacement_uuid,
+            encode_builder_wire_replacement_uuid(&slot0_uuid_tb1, "state-stream")
+        );
+        assert_eq!(
+            ord1.wire_replacement_uuid,
+            encode_builder_wire_replacement_uuid(&slot1_uuid_tb1, "state-stream")
+        );
+
+        // Marginal max spend = max(0.04, 0.05) = 0.05 ETH (NOT 0.09 ETH)!
+        assert_eq!(budget.committed_wei(), spend1);
+        assert_eq!(budget.remaining_wei(), cap - spend1);
+        assert_eq!(followup.cumulative_committed_spend_wei(), spend1);
+
+        // 2. Independent per-UUID idempotency + monotonic replacementSeqNumber:
+        //    - Byte-identical slot0 skips with 0 HTTP & 0 spend;
+        //    - Updated slot1 dispatches with slot1's wire UUID & strictly higher repSeq;
+        //    - Byte-identical slot1 skips while slot0 stays intact!
+        let d0_dup = sink.submit_wave(&w_slot0, &clock);
+        assert_eq!(d0_dup.kind, WaveDispositionKind::Submitted);
+        assert_eq!(
+            d0_dup.reason.as_deref(),
+            Some("idempotent_same_tx_hash_skipped")
+        );
+        assert_eq!(titan_relay.request_count(), 2);
+
+        let mut w_slot1_v2 = w_slot1.clone();
+        w_slot1_v2.seq = 14_103;
+        w_slot1_v2.calldata = Bytes::from_static(&[0xbb, 0x01, 0x02]);
+        let d1_v2 = sink.submit_wave(&w_slot1_v2, &clock);
+        assert_eq!(d1_v2.kind, WaveDispositionKind::Submitted);
+        assert_eq!(d1_v2.reason, None);
+        assert_eq!(titan_relay.request_count(), 3);
+        assert_eq!(budget.committed_wei(), spend1);
+        // slot0 still intact with original tx hash!
+        assert_eq!(
+            sink.active_order(&slot0_uuid_tb1)
+                .expect("slot0 still active")
+                .signed_tx_hash,
+            ord0.signed_tx_hash
+        );
+
+        let d1_v2_dup = sink.submit_wave(&w_slot1_v2, &clock);
+        assert_eq!(
+            d1_v2_dup.reason.as_deref(),
+            Some("idempotent_same_tx_hash_skipped")
+        );
+        assert_eq!(titan_relay.request_count(), 3);
+
+        let bodies = lock_unpoisoned(&titan_relay.requests).clone();
+        let req0: serde_json::Value = serde_json::from_str(&bodies[0]).expect("req0");
+        let req1: serde_json::Value = serde_json::from_str(&bodies[1]).expect("req1");
+        let req2: serde_json::Value = serde_json::from_str(&bodies[2]).expect("req2");
+        assert_eq!(
+            req0["params"][0]["replacementUuid"].as_str(),
+            Some(ord0.wire_replacement_uuid.as_str())
+        );
+        assert_eq!(
+            req1["params"][0]["replacementUuid"].as_str(),
+            Some(ord1.wire_replacement_uuid.as_str())
+        );
+        assert_eq!(
+            req2["params"][0]["replacementUuid"].as_str(),
+            Some(ord1.wire_replacement_uuid.as_str())
+        );
+        let seq0 = req0["params"][0]["replacementSeqNumber"].as_u64().expect("seq0");
+        let seq1 = req1["params"][0]["replacementSeqNumber"].as_u64().expect("seq1");
+        let seq2 = req2["params"][0]["replacementSeqNumber"].as_u64().expect("seq2");
+        assert!(seq0 < seq1 && seq1 < seq2, "expected monotonic repSeq: {seq0} < {seq1} < {seq2}");
+
+        // 3. Missed block reconciliation refunds the exact 0.05 ETH peak cleanly & resets nonce to 226!
+        let sum_miss = sink
+            .reconcile_onchain_head(tb1, 226, owner_balance, now_ms + 1_000)
+            .expect("reconcile tb1 missed");
+        assert_eq!(sum_miss.dropped_aged_orders.len(), 2);
+        assert_eq!(sum_miss.refunded_spend_wei, spend1);
+        assert_eq!(sum_miss.next_local_nonce, 226);
+        assert_eq!(budget.committed_wei(), U256::ZERO);
+        assert_eq!(budget.reserved_wei(), U256::ZERO);
+        assert_eq!(budget.remaining_wei(), cap);
+
+        // 4. Next block tb2: slot0 (0.05 ETH) + smaller slot1 (0.03 ETH) -> marginal peak = 0.05 ETH;
+        //    when block lands (pending_nonce -> 227), 0.05 ETH stays committed (never 0.08 ETH)!
+        let slot0_uuid_tb2 =
+            mev_contracts::format_logical_replacement_uuid_for_maker_slot("titan-eu", tb2, 0, 0);
+        let slot1_uuid_tb2 =
+            mev_contracts::format_logical_replacement_uuid_for_maker_slot("titan-eu", tb2, 0, 1);
+        let mut w2_slot0 = w_slot1.clone();
+        w2_slot0.logical_replacement_uuid = slot0_uuid_tb2.clone();
+        w2_slot0.target_block = tb2;
+        w2_slot0.parent_block = tb1;
+        w2_slot0.seq = 14_201;
+        w2_slot0.calldata = Bytes::from_static(&[0xaa, 0x02, 0x01]);
+
+        let mut w2_slot1 = w_slot0.clone();
+        w2_slot1.logical_replacement_uuid = slot1_uuid_tb2.clone();
+        w2_slot1.target_block = tb2;
+        w2_slot1.parent_block = tb1;
+        w2_slot1.seq = 14_202;
+        w2_slot1.gas_limit = 300_000; // 0.03 ETH < 0.05 ETH
+        w2_slot1.calldata = Bytes::from_static(&[0xbb, 0x02, 0x01]);
+
+        assert_eq!(sink.submit_wave(&w2_slot0, &clock).kind, WaveDispositionKind::Submitted);
+        assert_eq!(sink.submit_wave(&w2_slot1, &clock).kind, WaveDispositionKind::Submitted);
+        assert_eq!(
+            sink.active_order(&slot0_uuid_tb2).expect("tb2 slot0").nonce,
+            226
+        );
+        assert_eq!(
+            sink.active_order(&slot1_uuid_tb2).expect("tb2 slot1").nonce,
+            226
+        );
+        assert_eq!(budget.committed_wei(), spend1);
+        assert_eq!(budget.remaining_wei(), cap - spend1);
+        assert!(spend1_smaller < spend1);
+
+        let sum_land = sink
+            .reconcile_onchain_head(tb2, 227, owner_balance, now_ms + 2_000)
+            .expect("reconcile tb2 landed");
+        assert_eq!(sum_land.confirmed_orders.len(), 2);
+        assert!(sum_land.dropped_aged_orders.is_empty());
+        assert_eq!(sum_land.refunded_spend_wei, U256::ZERO);
+        assert_eq!(sum_land.next_local_nonce, 227);
+        assert_eq!(budget.committed_wei(), spend1);
+        assert_eq!(budget.remaining_wei(), cap - spend1);
     }
 }

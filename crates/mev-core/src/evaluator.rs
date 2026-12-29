@@ -45,7 +45,8 @@ use mev_botvm::template_cache::{
 use mev_botvm::types::BribePaymentMode as BotVmBribeMode;
 use mev_botvm::{BackrunRouteCompiler, CompileCycleTemplateInput, FundingChoice, RouteEdgeDescriptor};
 use mev_contracts::{
-    format_logical_replacement_uuid, plan_overlay_dispatch, BlockSnapshot, CausalStageTelemetry,
+    format_logical_replacement_uuid, format_logical_replacement_uuid_for_maker_slot,
+    plan_overlay_dispatch, BlockSnapshot, CausalStageTelemetry,
     ComputePoolKind, ComputePriorityTier, ComputeStage, EntryMode, FeeRecipientSpec,
     FrameEdgeOwnership, HotPoolTier, MevBlockerAbCircuitBreaker, OpportunitySource,
     OpportunityTask, OrderflowPayload, OverlayDispatchPolicy, RecordedAmountExecutionStatus,
@@ -136,6 +137,12 @@ use crate::sizing::{
     ClaimOpportunityInput, ClaimProofVerificationInput, SizedCycleReport, SizingCycleInput,
     SizingCycleSource, SizingEngine, SizingEngineConfig, SizingRequest, SizingTrialPhase,
     VerifiedThreeWayClaimProof, COARSE_WETH_AMOUNTS_WEI,
+};
+use crate::telemetry::artifacts::{
+    format_state_stream_bundle_mode_for_maker_slot, format_state_stream_shadow_signal_id,
+};
+use crate::telemetry::live_log::{
+    format_state_stream_maker_slot_line, StateStreamMakerSlotLogRecord,
 };
 use crate::telemetry::{
     format_utc_iso8601_ms, new_run_uuid, FrameCompletionRecord, PendingProfitableFrame,
@@ -3163,6 +3170,9 @@ pub struct UnifiedEvaluatorConfig {
     pub pass_b_overlay_max_age_ms: u64,
     /// Configurable hop-depth ceiling for Pass B overlay enumeration (`Wave 2` Module C; default `6`).
     pub pass_b_max_hops_cap: usize,
+    /// Maximum independent PropAMM maker slots submitted per `StateStream` frame sharing the
+    /// same EOA nonce (`C14.1 ②b`; default `2`, clamped to `1..=2`; `1` = legacy single-slot).
+    pub state_stream_max_maker_slots: usize,
 }
 
 impl Default for UnifiedEvaluatorConfig {
@@ -3209,6 +3219,7 @@ impl Default for UnifiedEvaluatorConfig {
             mev_blocker_ab_breaker: None,
             pass_b_overlay_max_age_ms: 1_500,
             pass_b_max_hops_cap: DEFAULT_UNIFIED_MAX_HOPS,
+            state_stream_max_maker_slots: 2,
         }
     }
 }
@@ -4363,6 +4374,158 @@ fn winner_shadow_extras(winner: &SettledWaveResult) -> StateStreamShadowExtras {
         winner_kind,
         gas_limit: Some(winner.wave_candidate.gas_limit.to_string()),
     }
+}
+
+/// Maker-identity fingerprint collected from `slot0`'s winning route(s) (`C14.1 ②b`):
+/// - All venue keys from `r2_bundle.ownership.venue_keys_by_edge` (plus `slot0.pinned_venue_versions`);
+/// - All pool addresses and instance keys of overlay-active (`r2_bundle.active_quotes` /
+///   `priced_edge_ids`) edges used by `slot0` (catches shared aggregator hooks like `0x9e1aeed3`
+///   even if `venue_keys` or `instance_key` differ).
+struct Slot0MakerFingerprint {
+    venue_keys: HashSet<String>,
+    overlay_pool_addresses: HashSet<Address>,
+    overlay_instance_keys: HashSet<String>,
+}
+
+fn collect_slot0_maker_fingerprint(
+    slot0_winner: &SettledWaveResult,
+    overlay_active_edges: &HashSet<&str>,
+    r2_bundle: &FrameR2QuoteBundle,
+    static_topology: &mev_contracts::StaticTopology,
+) -> Slot0MakerFingerprint {
+    let mut venue_keys = HashSet::new();
+    let mut overlay_pool_addresses = HashSet::new();
+    let mut overlay_instance_keys = HashSet::new();
+
+    for (vk, _) in &slot0_winner.wave_candidate.pinned_venue_versions {
+        if !vk.is_empty() {
+            venue_keys.insert(vk.clone());
+        }
+    }
+
+    for eid in &slot0_winner.wave_candidate.edge_ids {
+        if let Some(vks) = r2_bundle.ownership.venue_keys_by_edge.get(eid) {
+            for vk in vks {
+                if !vk.is_empty() {
+                    venue_keys.insert(vk.clone());
+                }
+            }
+        }
+        let is_overlay_edge = overlay_active_edges.contains(eid.as_str())
+            || r2_bundle.ownership.priced_edge_ids.contains(eid);
+        if is_overlay_edge {
+            if let Some(edge_rec) = static_topology
+                .edge_index_by_id
+                .get(eid)
+                .and_then(|&idx| static_topology.edges.get(idx))
+            {
+                overlay_pool_addresses.insert(edge_rec.pool_address);
+                if !edge_rec.instance_key.is_empty() {
+                    overlay_instance_keys.insert(edge_rec.instance_key.clone());
+                }
+            }
+        }
+    }
+
+    Slot0MakerFingerprint {
+        venue_keys,
+        overlay_pool_addresses,
+        overlay_instance_keys,
+    }
+}
+
+/// Filters `settlement_inputs` from the SAME R3a session to candidates eligible for secondary
+/// maker slot (`slot1`, `C14.1 ②b`):
+/// - Must contain >= 1 overlay / PropAMM edge (rejects pure-L0 fallbacks);
+/// - Must have ZERO overlap with `slot0`'s maker venue keys (`venue_keys_by_edge` / `pinned_venue_versions`);
+/// - Must have ZERO overlap with `slot0`'s overlay-active pool addresses / instance keys (catches
+///   aggregator hooks like `0x9e1aeed3`).
+/// - Shared non-overlay public L0 pools (e.g., UniV3 WETH/USDC) are explicitly ALLOWED because
+///   `slot0` and `slot1` share the same EOA nonce and at most one can execute on-chain.
+fn filter_disjoint_maker_slot_candidates(
+    slot0_winner: &SettledWaveResult,
+    settlement_inputs: &[SettlementCandidateInput],
+    r2_bundle: &FrameR2QuoteBundle,
+    static_topology: &mev_contracts::StaticTopology,
+) -> Vec<SettlementCandidateInput> {
+    let overlay_active_edges: HashSet<&str> = r2_bundle
+        .active_quotes
+        .iter()
+        .map(|q| q.edge_id.as_str())
+        .collect();
+    let fp = collect_slot0_maker_fingerprint(
+        slot0_winner,
+        &overlay_active_edges,
+        r2_bundle,
+        static_topology,
+    );
+    // Fail-closed: if slot0 had no identifiable overlay/PropAMM maker, do not emit duplicate slot1.
+    if fp.venue_keys.is_empty()
+        && fp.overlay_pool_addresses.is_empty()
+        && fp.overlay_instance_keys.is_empty()
+    {
+        return Vec::new();
+    }
+
+    let mut out = Vec::new();
+    for cand in settlement_inputs {
+        let mut has_overlay_edge = false;
+        let mut overlaps_slot0 = false;
+
+        if cand
+            .dependencies
+            .pinned_venue_versions
+            .keys()
+            .any(|vk| fp.venue_keys.contains(vk))
+        {
+            overlaps_slot0 = true;
+        }
+
+        if !overlaps_slot0 {
+            for leg in &cand.prop_amm_legs {
+                if fp.overlay_instance_keys.contains(&leg.pool_key)
+                    || parse_address_strict(&leg.pool_key)
+                        .is_some_and(|addr| fp.overlay_pool_addresses.contains(&addr))
+                {
+                    overlaps_slot0 = true;
+                    break;
+                }
+            }
+        }
+
+        if !overlaps_slot0 {
+            for eid in &cand.edge_ids {
+                let vks_opt = r2_bundle.ownership.venue_keys_by_edge.get(eid);
+                let has_vk = vks_opt.is_some_and(|vks| !vks.is_empty());
+                if overlay_active_edges.contains(eid.as_str()) || has_vk {
+                    has_overlay_edge = true;
+                }
+                if let Some(vks) = vks_opt {
+                    if vks.iter().any(|vk| fp.venue_keys.contains(vk)) {
+                        overlaps_slot0 = true;
+                        break;
+                    }
+                }
+                if let Some(edge_rec) = static_topology
+                    .edge_index_by_id
+                    .get(eid)
+                    .and_then(|&idx| static_topology.edges.get(idx))
+                {
+                    if fp.overlay_pool_addresses.contains(&edge_rec.pool_address)
+                        || fp.overlay_instance_keys.contains(&edge_rec.instance_key)
+                    {
+                        overlaps_slot0 = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if has_overlay_edge && !overlaps_slot0 {
+            out.push(cand.clone());
+        }
+    }
+    out
 }
 
 /// Single canonical production [`OpportunityEvaluator`] wired identically for ALL 7 modes
@@ -7218,6 +7381,36 @@ impl UnifiedOpportunityEvaluator {
         is_state_stream: bool,
         require_non_empty_pinned_venues: bool,
     ) -> Result<WaveDisposition, String> {
+        self.submit_settled_wave_wire_with_incumbent(
+            ctx,
+            winner,
+            submission_ctx,
+            task_id,
+            parent_block,
+            parent_block_hash,
+            stream_name,
+            seq,
+            is_state_stream,
+            require_non_empty_pinned_venues,
+            true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn submit_settled_wave_wire_with_incumbent(
+        &self,
+        ctx: &OpportunityEvalContext<'_>,
+        winner: &SettledWaveResult,
+        submission_ctx: &SubmissionContext,
+        task_id: u64,
+        parent_block: u64,
+        parent_block_hash: B256,
+        stream_name: &str,
+        seq: u64,
+        is_state_stream: bool,
+        require_non_empty_pinned_venues: bool,
+        record_as_incumbent: bool,
+    ) -> Result<WaveDisposition, String> {
         if is_state_stream
             && self.config.require_trusted_metadata_for_wave
             && require_non_empty_pinned_venues
@@ -7239,7 +7432,9 @@ impl UnifiedOpportunityEvaluator {
         ) {
             // `C13.1`: NEVER store flattened multi-cycle `PackedMultiCycle0x16` `edge_ids` in
             // `incumbent_routes`, which feeds Seat #1 (`cyc=0`) single-cycle warm-start.
-            if winner.kind == WaveSettlementWinnerKind::SingleCycle {
+            // `C14.1 ②b`: Secondary maker-slot waves (`record_as_incumbent == false`) also leave
+            // `slot0` undisturbed as the primary warm-start incumbent.
+            if record_as_incumbent && winner.kind == WaveSettlementWinnerKind::SingleCycle {
                 self.record_incumbent_route(
                     parent_block,
                     parent_block_hash,
@@ -7254,6 +7449,119 @@ impl UnifiedOpportunityEvaluator {
             }
         }
         Ok(disp)
+    }
+
+    /// `C14.1 ②b`: Emits shadow JSONL + dedicated `[searcher/state-stream-maker-slot]` summary
+    /// marker for a secondary disjoint-maker wave (`maker_slot >= 1`) strictly AFTER `slot0` has
+    /// finalized the single per-frame `[searcher/state-stream]` line (preserving 100% single-line
+    /// parser compatibility for `live-smoke-score.sh` and `latency.py`).
+    #[allow(clippy::too_many_arguments)]
+    fn record_secondary_maker_slot_telemetry(
+        &self,
+        ctx: &OpportunityEvalContext<'_>,
+        winner: &SettledWaveResult,
+        disp: &WaveDisposition,
+        stream_name: &str,
+        connection_epoch: u64,
+        seq: u64,
+        maker_slot: usize,
+        eval_started_at_ms: u64,
+    ) {
+        let total_ms = ctx
+            .clock
+            .now_unix_ms()
+            .saturating_sub(eval_started_at_ms)
+            .max(1) as f64;
+        let accepted = matches!(
+            disp.kind,
+            WaveDispositionKind::Submitted | WaveDispositionKind::DryRunSignedReady
+        );
+        let disp_label = match disp.kind {
+            WaveDispositionKind::Submitted => "submitted",
+            WaveDispositionKind::DryRunSignedReady => "dry_run_logged",
+            WaveDispositionKind::RemoteOrderUnknown => "remote_order_unknown",
+            WaveDispositionKind::RejectedStaleQuote => "rejected_stale_quote",
+            WaveDispositionKind::RejectedSafetyGuard => "rejected_safety_guard",
+            WaveDispositionKind::RejectedExpired => "rejected_expired",
+            WaveDispositionKind::ChannelError => "channel_error",
+        };
+        let actual_gas_used = winner_actual_evm_gas_used(winner);
+        let shadow_extras = winner_shadow_extras(winner);
+        let signed_tx_hash_hex = disp.signed_tx_hash.map(|h| format!("{h:#x}"));
+        let arb_tx_hash = signed_tx_hash_hex
+            .clone()
+            .unwrap_or_else(|| format!("0x{}", "00".repeat(32)));
+        let hops = u32::try_from(winner.wave_candidate.edge_ids.len()).unwrap_or(u32::MAX);
+
+        if let Some(ref sink) = self.telemetry_sink {
+            let shadow = StateStreamShadowRecord {
+                ts: format_utc_iso8601_ms(ctx.clock.now_unix_ms() as i64),
+                stream_name: stream_name.to_string(),
+                snapshot_seq: seq,
+                disposition: disp_label.to_string(),
+                accepted,
+                channel: format!("{:?}", disp.channel).to_ascii_lowercase(),
+                bundle_mode: format_state_stream_bundle_mode_for_maker_slot(maker_slot),
+                mode: if disp.kind == WaveDispositionKind::Submitted {
+                    "live".to_string()
+                } else {
+                    "dry-run".to_string()
+                },
+                submission_id: disp.submission_id.clone().unwrap_or_default(),
+                arb_tx_hash: arb_tx_hash.clone(),
+                revision: winner.wave_candidate.revision,
+                signal_id: format_state_stream_shadow_signal_id(
+                    stream_name,
+                    seq,
+                    winner.wave_candidate.target_block,
+                    maker_slot,
+                ),
+                target_block: winner.wave_candidate.target_block,
+                replacement_uuid: winner.wave_candidate.logical_replacement_uuid.clone(),
+                wire_replacement_uuid: new_run_uuid(),
+                wave: winner.wave_candidate.wave_index,
+                bundle_order: vec![arb_tx_hash],
+                tx_count: 1,
+                reverting_tx_hashes: Vec::new(),
+                builders: vec![stream_name.to_string()],
+                profit_token: format!("{:#x}", winner.wave_candidate.profit_token),
+                bribe_mode: format!("{:?}", winner.bribe_mode).to_ascii_lowercase(),
+                amount_in_weth: winner.optimal_amount_in_raw.to_string(),
+                gross_profit_raw: winner.wave_candidate.gross_profit_wei.to_string(),
+                gross_profit_weth: winner.wave_candidate.gross_profit_wei.to_string(),
+                base_gas_cost_wei: winner.economics.base_gas_cost_wei.to_string(),
+                coinbase_bid_wei: winner.wave_candidate.coinbase_bid_wei.to_string(),
+                net_profit_wei: winner.wave_candidate.net_profit_wei.to_string(),
+                gas_used: actual_gas_used.to_string(),
+                hops,
+                edge_ids: winner.wave_candidate.edge_ids.clone(),
+                eval_ms: total_ms,
+            };
+            let _ = sink.append_state_stream_shadow_with_extras(&shadow, &shadow_extras);
+        }
+
+        let marker_line = format_state_stream_maker_slot_line(&StateStreamMakerSlotLogRecord {
+            stream_name: stream_name.to_string(),
+            connection_epoch,
+            target_block: winner.wave_candidate.target_block,
+            seq,
+            maker_slot,
+            logical_replacement_uuid: winner.wave_candidate.logical_replacement_uuid.clone(),
+            disposition: disp_label.to_string(),
+            gross_profit_wei: winner.wave_candidate.gross_profit_wei.to_string(),
+            coinbase_bid_wei: winner.wave_candidate.coinbase_bid_wei.to_string(),
+            net_profit_wei: winner.wave_candidate.net_profit_wei.to_string(),
+            gas_used: actual_gas_used,
+            gas_limit: winner.wave_candidate.gas_limit,
+            hops,
+            packed_cycles: shadow_extras.packed_cycles.unwrap_or(1),
+            winner_kind: shadow_extras
+                .winner_kind
+                .unwrap_or_else(|| "single".to_string()),
+            signed_tx_hash: signed_tx_hash_hex,
+        });
+        let _ = ctx.telemetry.emit_live_log_line(&marker_line);
+        let _ = ctx.telemetry.record_wave_disposition(disp);
     }
 
     /// `C12.3C-2`: Single-owner per-frame terminal telemetry finalizer paired with
@@ -10314,7 +10622,7 @@ impl UnifiedOpportunityEvaluator {
         };
         let logical_replacement_uuid = match victim_tx8.as_deref() {
             Some(tx8) => format!("victim:{stream_name}:{tx8}:base:{target_block}"),
-            None => format_logical_replacement_uuid(&stream_name, target_block, 0),
+            None => format_logical_replacement_uuid_for_maker_slot(&stream_name, target_block, 0, 0),
         };
         let has_active_or_venue_provenance = frame_opt.is_some_and(|frame| {
             !r2_bundle.active_quotes.is_empty()
@@ -10389,6 +10697,7 @@ impl UnifiedOpportunityEvaluator {
             first_wave_hop: u8,
             first_signed_at_ms: Option<u64>,
             best_emitted: Option<EmittedWaveSnapshot>,
+            slot1_emitted: Option<(SettledWaveResult, WaveDisposition)>,
             last_rejected_attempt: Option<EmittedWaveSnapshot>,
             preempted_after_emit: bool,
             enum_max_hop_done: u8,
@@ -10427,6 +10736,7 @@ impl UnifiedOpportunityEvaluator {
             first_wave_hop: 0,
             first_signed_at_ms: None,
             best_emitted: None,
+            slot1_emitted: None,
             last_rejected_attempt: None,
             preempted_after_emit: false,
             enum_max_hop_done: 0,
@@ -11382,6 +11692,25 @@ impl UnifiedOpportunityEvaluator {
                     on_missing_probes,
                 );
             }
+            let mut slot1_accepted = false;
+            if let Some((ref slot1_winner, ref slot1_disp)) = st.slot1_emitted {
+                if is_state_stream {
+                    self.record_secondary_maker_slot_telemetry(
+                        ctx,
+                        slot1_winner,
+                        slot1_disp,
+                        &stream_name,
+                        connection_epoch,
+                        seq,
+                        1,
+                        eval_started_at_ms,
+                    );
+                }
+                slot1_accepted = matches!(
+                    slot1_disp.kind,
+                    WaveDispositionKind::Submitted | WaveDispositionKind::DryRunSignedReady
+                );
+            }
             let measured_total_gas = if bundle.snapshot.next_base_fee_wei > 0 {
                 u64::try_from(
                     best.winner.economics.base_gas_cost_wei
@@ -11391,7 +11720,8 @@ impl UnifiedOpportunityEvaluator {
             } else {
                 best.winner.wave_candidate.gas_limit
             };
-            let mut waves_emitted = u64::from(st.emitted_wave_count.max(1));
+            let mut waves_emitted =
+                u64::from(st.emitted_wave_count.max(1)).saturating_add(u64::from(slot1_accepted));
             let _ = st.r3a_session.take();
             let pass_a_accepted = matches!(
                 best.disposition.kind,
@@ -12221,6 +12551,126 @@ impl UnifiedOpportunityEvaluator {
             }
         }
 
+        // C14.1 ②b: Same-Nonce Top-2 Disjoint-Maker Independent `replacementUuid` for `StateStream`.
+        // Reuses the EXACT SAME R3a session and `final_sizing.settlement_inputs` (ZERO extra R2,
+        // ZERO extra Enum, ZERO extra R3a!) to submit an independent `slot1` bundle targeting a
+        // strictly disjoint PropAMM / overlay maker on the same EOA nonce (Module A).
+        if is_state_stream
+            && self.config.state_stream_max_maker_slots.clamp(1, 2) >= 2
+            && !sizing_cancelled
+            && !final_sizing.cancelled
+            && !final_sizing.stale_tip
+            && !task.cancel_token.load(Ordering::Acquire)
+            && (frame_deadline_ms == 0 || ctx.clock.now_unix_ms() < frame_deadline_ms)
+            && (quote_expiry_ms == 0 || ctx.clock.now_unix_ms() < quote_expiry_ms)
+            && final_sizing.settlement_inputs.len() >= 2
+        {
+            if let (Some(slot0_snap), Some(ovs_slot1)) = (
+                per_hop_state.best_emitted.as_ref(),
+                per_hop_state.r3a_overrides.clone(),
+            ) {
+                let slot1_inputs = filter_disjoint_maker_slot_candidates(
+                    &slot0_snap.winner,
+                    &final_sizing.settlement_inputs,
+                    &r2_bundle,
+                    bundle.snapshot.static_topology.as_ref(),
+                );
+                if !slot1_inputs.is_empty() {
+                    let slot1_cancel_gen = u64::from(slot0_snap.winner.wave_candidate.cancel_gen);
+                    let slot1_logical_uuid = format_logical_replacement_uuid_for_maker_slot(
+                        &stream_name,
+                        target_block,
+                        slot1_cancel_gen,
+                        1,
+                    );
+                    let slot1_settlement_ctx = SettlementExecutionContext {
+                        chain_id: self.config.chain_id,
+                        stream_name: stream_name.clone(),
+                        connection_epoch,
+                        seq,
+                        target_block,
+                        parent_block: bundle.snapshot.block_number,
+                        head_hash: bundle.snapshot.block_hash,
+                        graph_generation: bundle.snapshot.graph_generation,
+                        execution_epoch: bundle.execution_epoch,
+                        logical_replacement_uuid: slot1_logical_uuid.clone(),
+                        cancel_gen: slot0_snap.winner.wave_candidate.cancel_gen,
+                        revision: 0,
+                        wave_index: 1,
+                        executor_address: self.config.executor_address,
+                        owner_address: self.config.owner_address,
+                        nonce: 0,
+                        next_base_fee_wei: bundle.snapshot.next_base_fee_wei,
+                        wallet_balance_wei: self.config.wallet_balance_wei,
+                        target_env: target_env.clone(),
+                        blob_base_fee: None,
+                        base_r3a_overrides: ovs_slot1,
+                        forbidden_r2_harness_addresses: self
+                            .config
+                            .forbidden_r2_harness_addresses
+                            .clone(),
+                        required_code_bundle_ids: self.config.required_code_bundle_ids.clone(),
+                        quote_expiry_ms,
+                        frame_deadline_ms,
+                        received_at_ms,
+                        eval_started_at_ms,
+                        cancel_flag: Some(Arc::clone(&task.cancel_token)),
+                    };
+                    let settle_compute_ctx_slot1 =
+                        SettlementComputeContext::new(task_priority_tier, task_stream_weight);
+                    let s1_t0 = Instant::now();
+                    let slot1_res = self
+                        .sizing_engine
+                        .settlement_packer()
+                        .settle_and_pack_wave_with_session_and_compute(
+                            Some(self.revm_core.as_ref()),
+                            per_hop_state.r3a_session.as_ref(),
+                            &slot1_settlement_ctx,
+                            settle_compute_ctx_slot1,
+                            &slot1_inputs,
+                            ctx.clock,
+                        );
+                    per_hop_state.settle_wall_us_total = per_hop_state
+                        .settle_wall_us_total
+                        .saturating_add(
+                            u64::try_from(s1_t0.elapsed().as_micros()).unwrap_or(u64::MAX),
+                        );
+                    match slot1_res {
+                        Ok(slot1_outcome) if !slot1_outcome.cancelled => {
+                            if let Some(mut slot1_winner) = slot1_outcome.winner {
+                                let rev1 = self.next_revision.fetch_add(1, Ordering::Relaxed);
+                                slot1_winner.wave_candidate.logical_replacement_uuid =
+                                    slot1_logical_uuid;
+                                slot1_winner.wave_candidate.wave_index = 1;
+                                slot1_winner.wave_candidate.revision = rev1;
+                                if let Ok(slot1_disp) = self.submit_settled_wave_wire_with_incumbent(
+                                    ctx,
+                                    &slot1_winner,
+                                    &sub_ctx,
+                                    task.task_id,
+                                    bundle.snapshot.block_number,
+                                    bundle.snapshot.block_hash,
+                                    &stream_name,
+                                    seq,
+                                    is_state_stream,
+                                    has_active_or_venue_provenance,
+                                    false,
+                                ) {
+                                    per_hop_state.slot1_emitted = Some((slot1_winner, slot1_disp));
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) if is_fatal_infra_error(&err) => return Err(err),
+                        Err(_) => {
+                            // Never jeopardize an already-submitted `slot0` winner on non-fatal
+                            // secondary `slot1` settlement errors.
+                        }
+                    }
+                }
+            }
+        }
+
         // B2: Collect R3a proven-positive edges vs all-reverting suspected edges for `SingleLegSelfHealer`.
         let mut suspected_self_heal_edges: BTreeSet<String> = BTreeSet::new();
         if !sizing_cancelled && !task.cancel_token.load(Ordering::Acquire) {
@@ -12248,6 +12698,11 @@ impl UnifiedOpportunityEvaluator {
                 .or_else(|| final_settlement.as_ref().and_then(|s| s.winner.as_ref()))
             {
                 for eid in &winner.wave_candidate.edge_ids {
+                    proven_positive_edges.insert(eid.clone());
+                }
+            }
+            if let Some((ref slot1_winner, _)) = per_hop_state.slot1_emitted {
+                for eid in &slot1_winner.wave_candidate.edge_ids {
                     proven_positive_edges.insert(eid.clone());
                 }
             }
@@ -32159,6 +32614,964 @@ mod tests {
         assert_eq!(
             w_b.pinned_venue_versions,
             vec![("venue:titan-prop".to_string(), 1)]
+        );
+        Ok(())
+    }
+
+    struct C14DualUuidWaveRecord {
+        candidate: WaveCandidate,
+        sub_ctx: SubmissionContext,
+        assigned_nonce: u64,
+        wire_uuid: String,
+        rep_seq: u64,
+    }
+
+    /// Faithfully mirrors `LiveMultiChannelWaveSink` + Module A same-block shared nonce +
+    /// deterministic per-UUID wire UUID + monotonic `replacementSeqNumber` for `mev-core` E2E tests.
+    struct ModuleADualUuidRecordingSink {
+        base_nonce: u64,
+        block_shared_nonce: Mutex<HashMap<u64, u64>>,
+        next_rep_seq: AtomicU64,
+        submitted: Mutex<Vec<C14DualUuidWaveRecord>>,
+    }
+
+    impl ModuleADualUuidRecordingSink {
+        fn new(base_nonce: u64) -> Self {
+            Self {
+                base_nonce,
+                block_shared_nonce: Mutex::new(HashMap::new()),
+                next_rep_seq: AtomicU64::new(1),
+                submitted: Mutex::new(Vec::new()),
+            }
+        }
+
+        fn snapshot(&self) -> Vec<C14DualUuidWaveRecord> {
+            self.submitted
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|r| C14DualUuidWaveRecord {
+                    candidate: r.candidate.clone(),
+                    sub_ctx: r.sub_ctx.clone(),
+                    assigned_nonce: r.assigned_nonce,
+                    wire_uuid: r.wire_uuid.clone(),
+                    rep_seq: r.rep_seq,
+                })
+                .collect()
+        }
+    }
+
+    impl WaveSink for ModuleADualUuidRecordingSink {
+        fn channel_kind(&self) -> WaveChannelKind {
+            WaveChannelKind::BuilderBundle
+        }
+
+        fn validate_quote_dependencies(
+            &self,
+            _req: &QuoteDependencyCheckRequest,
+        ) -> QuoteDependencyCheckResult {
+            QuoteDependencyCheckResult::ok()
+        }
+
+        fn sign_wave(
+            &self,
+            candidate: &WaveCandidate,
+            clock: &dyn RuntimeClock,
+        ) -> Result<SignedWavePayload, String> {
+            let nonce = self.allocate_nonce_for_candidate(candidate)?;
+            let tx_hash = keccak256(format!(
+                "{}:{}:{}:{}",
+                candidate.logical_replacement_uuid,
+                nonce,
+                candidate.revision,
+                hex::encode(&candidate.calldata)
+            ));
+            let now = clock.now_unix_ms();
+            Ok(SignedWavePayload {
+                raw_tx: candidate.calldata.clone(),
+                tx_hash,
+                nonce,
+                signed_at_ms: now,
+                first_wave_ready_at_ms: now,
+            })
+        }
+
+        fn submit_wave(
+            &self,
+            candidate: &WaveCandidate,
+            clock: &dyn RuntimeClock,
+        ) -> WaveDisposition {
+            self.submit_wave_with_context(candidate, &SubmissionContext::default(), clock)
+        }
+
+        fn submit_wave_with_context(
+            &self,
+            candidate: &WaveCandidate,
+            ctx: &SubmissionContext,
+            clock: &dyn RuntimeClock,
+        ) -> WaveDisposition {
+            let assigned_nonce = self
+                .allocate_nonce_for_candidate(candidate)
+                .unwrap_or(self.base_nonce);
+            let wire_uuid = format!(
+                "wire:{}",
+                keccak256(format!("state-stream:{}", candidate.logical_replacement_uuid))
+            );
+            let rep_seq = self.next_rep_seq.fetch_add(1, Ordering::Relaxed);
+            let signed_tx_hash = keccak256(format!(
+                "{}:{}:{}:{}",
+                candidate.logical_replacement_uuid,
+                assigned_nonce,
+                rep_seq,
+                hex::encode(&candidate.calldata)
+            ));
+            self.submitted
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(C14DualUuidWaveRecord {
+                    candidate: candidate.clone(),
+                    sub_ctx: ctx.clone(),
+                    assigned_nonce,
+                    wire_uuid,
+                    rep_seq,
+                });
+            WaveDisposition {
+                stream_name: candidate.stream_name.clone(),
+                connection_epoch: candidate.connection_epoch,
+                seq: candidate.seq,
+                target_block: candidate.target_block,
+                logical_replacement_uuid: candidate.logical_replacement_uuid.clone(),
+                cancel_gen: candidate.cancel_gen,
+                revision: candidate.revision,
+                wave_index: candidate.wave_index,
+                channel: WaveChannelKind::BuilderBundle,
+                kind: WaveDispositionKind::Submitted,
+                first_wave_ready_at_ms: Some(clock.now_unix_ms()),
+                signed_tx_hash: Some(signed_tx_hash),
+                submission_id: Some(format!("c14-1-sub-{rep_seq}")),
+                reason: None,
+                remote_order_unknown: false,
+            }
+        }
+
+        fn revoke_or_replace(
+            &self,
+            _req: &RevokeOrReplaceRequest,
+            _clock: &dyn RuntimeClock,
+        ) -> Result<RevokeOrReplaceOutcome, String> {
+            Ok(RevokeOrReplaceOutcome::Revoked)
+        }
+
+        fn allocate_nonce_for_candidate(&self, candidate: &WaveCandidate) -> Result<u64, String> {
+            if candidate.nonce != 0 {
+                return Ok(candidate.nonce);
+            }
+            let mut guard = self
+                .block_shared_nonce
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let next_val = self.base_nonce.saturating_add(guard.len() as u64);
+            let assigned = *guard.entry(candidate.target_block).or_insert(next_val);
+            Ok(assigned)
+        }
+    }
+
+    struct C14DualUuidHarness {
+        snapshot: Arc<BlockSnapshot>,
+        revm: Arc<RevmCoreInner>,
+        compiler: Arc<BackrunRouteCompiler>,
+        r2_overlay: Arc<R2OverlayCoordinator>,
+        addr_index: Arc<StateStreamAddressIndex>,
+        frame: StreamFrameSnapshot,
+        r2_bundle: FrameR2QuoteBundle,
+        target_block: u64,
+    }
+
+    fn build_c14_1_dual_uuid_state_stream_harness(
+        include_disjoint_maker_b: bool,
+        clock: &VirtualClock,
+    ) -> Result<C14DualUuidHarness, String> {
+        let block_number = 26_736_283u64;
+        let target_block = block_number + 1;
+        let bh = b256!("c141000000000000000000000000000000000000000000000000000000000284");
+        let tok_usdc = address!("c141000000000000000000000000000000000001");
+        let pool_public_l0 = address!("c141000000000000000000000000000000000010");
+        let pool_public_l0_ret = address!("c141000000000000000000000000000000000011");
+        let pool_maker_a = address!("c1410000000000000000000000000000000000a1");
+        let pool_maker_a_alt = address!("c1410000000000000000000000000000000000a2");
+        let pool_maker_b = address!("c1410000000000000000000000000000000000b1");
+        let oracle_addr = address!("c141000000000000000000000000000000000999");
+
+        let one_eth = U256::from(1_000_000_000_000_000_000u128);
+        let quote_out_a = U256::from(1_080_000_000_000_000_000u128);
+        let quote_out_agg = U256::from(1_075_000_000_000_000_000u128);
+        let quote_out_a_alt = U256::from(1_070_000_000_000_000_000u128);
+        let quote_out_b = U256::from(1_060_000_000_000_000_000u128);
+        let quote_out_l0_ret = U256::from(1_078_000_000_000_000_000u128);
+
+        let profit_a = U256::from(40_000_000_000_000_000u128); // 0.040 ETH (slot0 winner)
+        let profit_a_alt = U256::from(35_000_000_000_000_000u128); // 0.035 ETH (same venue as A -> rejected!)
+        let profit_agg = U256::from(36_000_000_000_000_000u128); // 0.036 ETH (same pool as A -> rejected!)
+        let profit_l0_ret = U256::from(38_000_000_000_000_000u128); // 0.038 ETH (pure L0 -> rejected!)
+        let profit_b = U256::from(25_000_000_000_000_000u128); // 0.025 ETH (disjoint maker B -> slot1 winner!)
+
+        let mk_edge = |eid: &str, pool: Address, tin: Address, tout: Address, standby: bool| {
+            StaticEdgeRecord {
+                edge_id: eid.to_string(),
+                pool_address: pool,
+                instance_key: format!("{pool:#x}"),
+                token_in: tin,
+                token_out: tout,
+                state_resource_key: format!("{pool:#x}"),
+                conflict_resources: vec![format!("{pool:#x}")],
+                is_standby: standby,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".into(),
+                protocol_action: None,
+                edge_kind: "swap".into(),
+            }
+        };
+
+        let mut agg_hook_edge =
+            mk_edge("prop_agg_hook_edge", pool_maker_a, tok_usdc, WETH_ADDRESS, true);
+        agg_hook_edge.instance_key = format!("{pool_maker_a:#x}:agg-hook");
+        let mut edges = vec![
+            mk_edge("public_weth_usdc", pool_public_l0, WETH_ADDRESS, tok_usdc, false),
+            mk_edge("public_l0_ret_edge", pool_public_l0_ret, tok_usdc, WETH_ADDRESS, false),
+            mk_edge("prop_maker_a_edge", pool_maker_a, tok_usdc, WETH_ADDRESS, true),
+            mk_edge("prop_maker_a_alt_edge", pool_maker_a_alt, tok_usdc, WETH_ADDRESS, true),
+            // Aggregator-hook alias sharing `pool_maker_a` with distinct `venue_key` & `instance_key`.
+            agg_hook_edge,
+        ];
+        if include_disjoint_maker_b {
+            edges.push(mk_edge(
+                "prop_maker_b_edge",
+                pool_maker_b,
+                tok_usdc,
+                WETH_ADDRESS,
+                true,
+            ));
+        }
+
+        let topo = StaticTopology::build(1, "c14-1-dual-uuid", B256::repeat_byte(0x14), edges);
+        let mut overlay = QuoteOverlay {
+            block_number,
+            block_hash: bh,
+            ..QuoteOverlay::default()
+        };
+        overlay.quotes.insert(
+            "public_weth_usdc".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: one_eth,
+                amount_out_raw: one_eth,
+            },
+        );
+        overlay.quotes.insert(
+            "public_l0_ret_edge".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: one_eth,
+                amount_out_raw: quote_out_l0_ret,
+            },
+        );
+        overlay
+            .token_to_weth_ratios
+            .insert(WETH_ADDRESS, TokenMarkRate::one());
+        overlay
+            .token_to_weth_ratios
+            .insert(tok_usdc, TokenMarkRate::one());
+
+        let snapshot = Arc::new(BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number,
+            block_hash: bh,
+            parent_hash: B256::ZERO,
+            timestamp_sec: 1_798_970_000,
+            base_fee_per_gas_wei: 1_000_000_000,
+            next_base_fee_wei: 1_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: Arc::clone(&topo),
+            quote_overlay: Arc::new(overlay),
+        });
+
+        let mock_weth_code = build_c12_3c_mock_weth_credit_code(BOTVM_EXECUTOR);
+        let mock_oracle_code = build_c13_3_mock_slot_oracle_code();
+        let mock_exec_code = build_c13_3_mock_oracle_tag_executor_code(WETH_ADDRESS, oracle_addr);
+        let weth_exec_slot = weth_balance_slot(BOTVM_EXECUTOR);
+        let revm = seed_memory_revm(
+            bh,
+            block_number,
+            &[
+                (
+                    BOTVM_EXECUTOR,
+                    1,
+                    U256::ZERO,
+                    Some(&mock_exec_code),
+                    Vec::new(),
+                ),
+                (
+                    oracle_addr,
+                    1,
+                    U256::ZERO,
+                    Some(&mock_oracle_code),
+                    Vec::new(),
+                ),
+                (
+                    BOTVM_OWNER,
+                    10,
+                    U256::from(50_000_000_000_000_000_000u128),
+                    None,
+                    Vec::new(),
+                ),
+                (
+                    WETH_ADDRESS,
+                    1,
+                    U256::ZERO,
+                    Some(&mock_weth_code),
+                    vec![(weth_exec_slot, U256::from(100_000_000_000_000_000_000u128))],
+                ),
+            ],
+        )?;
+
+        let mut legs_map = HashMap::new();
+        let mut route_descs = Vec::new();
+        let mut edge_defs: Vec<(&str, Address, Address, Address, [u8; 4])> = vec![
+            (
+                "public_weth_usdc",
+                pool_public_l0,
+                WETH_ADDRESS,
+                tok_usdc,
+                [0x11, 0x22, 0x33, 0x44],
+            ),
+            (
+                "public_l0_ret_edge",
+                pool_public_l0_ret,
+                tok_usdc,
+                WETH_ADDRESS,
+                [0xde, 0xad, 0xbe, 0x05],
+            ),
+            (
+                "prop_maker_a_edge",
+                pool_maker_a,
+                tok_usdc,
+                WETH_ADDRESS,
+                [0xde, 0xad, 0xbe, 0x01],
+            ),
+            (
+                "prop_maker_a_alt_edge",
+                pool_maker_a_alt,
+                tok_usdc,
+                WETH_ADDRESS,
+                [0xde, 0xad, 0xbe, 0x03],
+            ),
+            (
+                "prop_agg_hook_edge",
+                pool_maker_a,
+                tok_usdc,
+                WETH_ADDRESS,
+                [0xde, 0xad, 0xbe, 0x04],
+            ),
+        ];
+        if include_disjoint_maker_b {
+            edge_defs.push((
+                "prop_maker_b_edge",
+                pool_maker_b,
+                tok_usdc,
+                WETH_ADDRESS,
+                [0xde, 0xad, 0xbe, 0x02],
+            ));
+        }
+        for (eid, pool, tin, tout, marker) in edge_defs {
+            let mut b = BotVmRuntimeAmountProgram::new();
+            b.direct_call(&format!("{pool:#x}"), &marker)?;
+            let prog = b.bytes()?;
+            legs_map.insert(
+                eid.to_string(),
+                CompiledExecutionLeg {
+                    token_in: format!("{tin:#x}"),
+                    token_out: format!("{tout:#x}"),
+                    program_hex: format!("0x{}", hex::encode(&prog)),
+                    program: prog,
+                    input_mode: None,
+                    is_dynamic_signed: false,
+                    used_rate_fallback: false,
+                    variant_id: None,
+                },
+            );
+            let inst_key = if eid == "prop_agg_hook_edge" {
+                format!("{pool:#x}:agg-hook")
+            } else {
+                format!("{pool:#x}")
+            };
+            route_descs.push(RouteEdgeDescriptor {
+                edge_id: eid.to_string(),
+                pool_address: format!("{pool:#x}"),
+                token_in: format!("{tin:#x}"),
+                token_out: format!("{tout:#x}"),
+                instance_key: inst_key,
+                resources: vec![format!("{pool:#x}")],
+                conflict_resources: vec![format!("{pool:#x}")],
+                leaves_standing_position: false,
+                is_dynamic_rfq: false,
+                is_credit: false,
+            });
+        }
+
+        struct DualUuidLegSession {
+            executor: String,
+            legs: HashMap<String, CompiledExecutionLeg>,
+        }
+        impl ExecutionLegSession for DualUuidLegSession {
+            fn executor(&self) -> &str {
+                &self.executor
+            }
+            fn is_prepared(&self, edge_id: &str) -> bool {
+                self.legs.contains_key(edge_id)
+            }
+            fn prepare_edges(&self, edge_ids: &[String]) -> Result<usize, String> {
+                Ok(edge_ids.iter().filter(|id| self.legs.contains_key(*id)).count())
+            }
+            fn execution_variant_ids(&self, _edge_id: &str) -> Vec<String> {
+                Vec::new()
+            }
+            fn compile_execution_leg(
+                &self,
+                edge_id: &str,
+                _executor: &str,
+                _variant_id: Option<&str>,
+            ) -> Option<CompiledExecutionLeg> {
+                self.legs.get(edge_id).cloned()
+            }
+        }
+
+        let leg_sess = Arc::new(DualUuidLegSession {
+            executor: format!("{BOTVM_EXECUTOR:#x}"),
+            legs: legs_map,
+        });
+        let tpl_cache = Arc::new(CycleTemplateCache::new(64));
+        let mut compiler = BackrunRouteCompiler::new(
+            format!("{BOTVM_EXECUTOR:#x}"),
+            format!("{BOTVM_OWNER:#x}"),
+            None,
+            true,
+            leg_sess,
+            tpl_cache,
+        );
+        for d in route_descs {
+            compiler.register_edge(d);
+        }
+        compiler.register_funding(
+            &format!("{WETH_ADDRESS:#x}"),
+            FundingChoice::morpho_default(BigInt::from(100_000_000_000_000_000_000u128)),
+        );
+        let compiler = Arc::new(compiler);
+
+        let snapshots = Arc::new(BlockSnapshotStore::new(Arc::clone(&snapshot)));
+        let r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
+            Arc::clone(&snapshots),
+            Arc::clone(&revm),
+        ));
+        r2_overlay.commit_block_snapshot(Arc::clone(&snapshot), CommitSnapshotMeta::default())?;
+        let addr_index = Arc::new(StateStreamAddressIndex::from_static_topology(
+            Arc::clone(&topo),
+            BTreeSet::new(),
+            None,
+        ));
+
+        let now_ms = clock.now_unix_ms();
+        let exp_ms = now_ms + 3_000;
+        let mut exec_slots: BTreeMap<String, String> = BTreeMap::new();
+        for (slot_tag, val) in [
+            (1u64, profit_a),
+            (2u64, profit_b),
+            (3u64, profit_a_alt),
+            (4u64, profit_agg),
+            (5u64, profit_l0_ret),
+        ] {
+            exec_slots.insert(
+                format!("{:#x}", B256::from(U256::from(slot_tag).to_be_bytes::<32>())),
+                format!("{:#x}", B256::from(val.to_be_bytes::<32>())),
+            );
+        }
+        let mut merged_diff = BTreeMap::new();
+        merged_diff.insert(format!("{oracle_addr:#x}"), exec_slots);
+
+        let mut venues = vec![
+            mev_contracts::StreamVenueSnapshot {
+                venue_key: "venue:maker-a".to_string(),
+                quote_address: Some(format!("{pool_maker_a:#x}")),
+                maker: Some("maker-a".to_string()),
+                priced_addresses: vec![
+                    format!("{pool_maker_a:#x}"),
+                    format!("{pool_maker_a_alt:#x}"),
+                ],
+                state_diff_addresses: vec![format!("{oracle_addr:#x}")],
+                state_diff: BTreeMap::new(),
+                input_digest: "digest-maker-a".to_string(),
+                updated_at_ms: now_ms as f64,
+                expires_at_ms: exp_ms as f64,
+            },
+            mev_contracts::StreamVenueSnapshot {
+                venue_key: "venue:agg-alias".to_string(),
+                quote_address: Some(format!("{pool_maker_a:#x}")),
+                maker: Some("agg-alias".to_string()),
+                priced_addresses: vec![format!("{pool_maker_a:#x}")],
+                state_diff_addresses: vec![format!("{oracle_addr:#x}")],
+                state_diff: BTreeMap::new(),
+                input_digest: "digest-agg-alias".to_string(),
+                updated_at_ms: now_ms as f64,
+                expires_at_ms: exp_ms as f64,
+            },
+        ];
+        let mut priced_addresses = vec![
+            format!("{pool_maker_a:#x}"),
+            format!("{pool_maker_a_alt:#x}"),
+        ];
+        if include_disjoint_maker_b {
+            venues.push(mev_contracts::StreamVenueSnapshot {
+                venue_key: "venue:maker-b".to_string(),
+                quote_address: Some(format!("{pool_maker_b:#x}")),
+                maker: Some("maker-b".to_string()),
+                priced_addresses: vec![format!("{pool_maker_b:#x}")],
+                state_diff_addresses: vec![format!("{oracle_addr:#x}")],
+                state_diff: BTreeMap::new(),
+                input_digest: "digest-maker-b".to_string(),
+                updated_at_ms: now_ms as f64,
+                expires_at_ms: exp_ms as f64,
+            });
+            priced_addresses.push(format!("{pool_maker_b:#x}"));
+        }
+
+        let frame = StreamFrameSnapshot {
+            stream_name: "titan-eu".to_string(),
+            ws_url: "wss://example.invalid".to_string(),
+            connection_epoch: 1,
+            seq: 11,
+            target_block: Some(target_block),
+            target_slot: Some(900_284),
+            fee_recipient: None,
+            has_trusted_metadata: true,
+            received_at_ms: now_ms as f64,
+            earliest_expires_at_ms: exp_ms as f64,
+            active_venue_count: venues.len(),
+            venues,
+            priced_addresses,
+            state_diff_addresses: vec![format!("{oracle_addr:#x}")],
+            withdrawn_addresses: Vec::new(),
+            conflicting_addresses: Vec::new(),
+            merged_state_diff: merged_diff,
+            state_diff_digest: format!("{:#x}", keccak256("c14-1-dual-uuid-frame")),
+            slot_count: 5,
+            venue_input_digests: None,
+        };
+
+        let store = r2_overlay.overlay_store();
+        store.on_stream_connect("titan-eu", 1);
+        store.set_execution_context_all(
+            bh,
+            snapshot.graph_generation,
+            r2_overlay.current_execution_epoch(),
+        );
+        store
+            .apply_snapshot(&frame)
+            .map_err(|e| format!("apply_snapshot: {e:?}"))?;
+
+        let mut venue_keys_by_edge: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        venue_keys_by_edge.insert(
+            "prop_maker_a_edge".into(),
+            BTreeSet::from(["venue:maker-a".to_string()]),
+        );
+        venue_keys_by_edge.insert(
+            "prop_maker_a_alt_edge".into(),
+            BTreeSet::from(["venue:maker-a".to_string()]),
+        );
+        venue_keys_by_edge.insert(
+            "prop_agg_hook_edge".into(),
+            BTreeSet::from(["venue:agg-alias".to_string()]),
+        );
+
+        let mut active_quotes = vec![
+            EdgeQuote::new("prop_maker_a_edge", one_eth, quote_out_a),
+            EdgeQuote::new("prop_maker_a_alt_edge", one_eth, quote_out_a_alt),
+            EdgeQuote::new("prop_agg_hook_edge", one_eth, quote_out_agg),
+        ];
+        let mut priced_edge_ids = BTreeSet::from([
+            "prop_maker_a_edge".to_string(),
+            "prop_maker_a_alt_edge".to_string(),
+            "prop_agg_hook_edge".to_string(),
+        ]);
+        if include_disjoint_maker_b {
+            venue_keys_by_edge.insert(
+                "prop_maker_b_edge".into(),
+                BTreeSet::from(["venue:maker-b".to_string()]),
+            );
+            active_quotes.push(EdgeQuote::new("prop_maker_b_edge", one_eth, quote_out_b));
+            priced_edge_ids.insert("prop_maker_b_edge".to_string());
+        }
+
+        let r2_bundle = FrameR2QuoteBundle {
+            active_quotes,
+            ownership: FrameEdgeOwnership {
+                venue_keys_by_edge,
+                priced_edge_ids: priced_edge_ids.clone(),
+                diff_only_edge_ids: Vec::new(),
+                ever_priced_edge_ids: priced_edge_ids,
+                suppressed_ever_priced_diff_edge_ids: BTreeSet::new(),
+            },
+            r2_probed_count: if include_disjoint_maker_b { 4 } else { 3 },
+            ..FrameR2QuoteBundle::default()
+        };
+
+        Ok(C14DualUuidHarness {
+            snapshot,
+            revm,
+            compiler,
+            r2_overlay,
+            addr_index,
+            frame,
+            r2_bundle,
+            target_block,
+        })
+    }
+
+    struct FixedFrameR2Provider {
+        bundle: FrameR2QuoteBundle,
+    }
+
+    impl FrameR2QuoteProvider for FixedFrameR2Provider {
+        fn resolve_frame_r2_quotes(
+            &self,
+            _bundle: &CommittedBlockBundle,
+            _frame: &StreamFrameSnapshot,
+            _table: &UnifiedEnumTable,
+            _ctx: &OpportunityEvalContext<'_>,
+        ) -> Result<FrameR2QuoteBundle, String> {
+            Ok(self.bundle.clone())
+        }
+    }
+
+    #[test]
+    fn c14_1_dual_uuid_emits_disjoint_maker_slot1_sharing_same_nonce() -> Result<(), String> {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+        let clock = Arc::new(VirtualClock::new(1_798_970_000_000));
+
+        // ── Part A: Disjoint Maker A (0.04 ETH) + Maker B (0.025 ETH) + same-venue Maker A2 (0.035 ETH)
+        //    + same-pool Aggregator Hook (0.036 ETH) + pure-L0 fallback (0.038 ETH) ──
+        let h_dual = build_c14_1_dual_uuid_state_stream_harness(true, clock.as_ref())?;
+        let run_dir = std::env::temp_dir().join(format!(
+            "mev_c14_1_dual_uuid_e2e_{}_{}",
+            std::process::id(),
+            clock.now_unix_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&run_dir);
+        let contract = RunDirContract::from_run_dir(&run_dir);
+        let mut tel_cfg =
+            UnifiedTelemetryConfig::minimal(contract, Arc::clone(&clock) as Arc<dyn RuntimeClock>);
+        tel_cfg.enable_shadow_jsonl = true;
+        let telemetry = Arc::new(UnifiedTelemetrySink::open_with_config(tel_cfg)?);
+
+        let evaluator = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                chain_id: 1,
+                executor_address: BOTVM_EXECUTOR,
+                owner_address: BOTVM_OWNER,
+                weth_address: WETH_ADDRESS,
+                funding_tokens: vec![WETH_ADDRESS],
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&h_dual.revm),
+            Some(Arc::clone(&h_dual.compiler)),
+            None,
+            None,
+        )
+        .with_address_index(Arc::clone(&h_dual.addr_index))
+        .with_r2_quote_provider(Arc::new(FixedFrameR2Provider {
+            bundle: h_dual.r2_bundle.clone(),
+        }))
+        .with_telemetry_sink(Arc::clone(&telemetry));
+
+        let sink = ModuleADualUuidRecordingSink::new(226);
+        let ctx = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: clock.as_ref(),
+            r2_overlay: &h_dual.r2_overlay,
+            wave_sink: &sink,
+            telemetry: telemetry.as_ref(),
+            admission_pre_verified: true,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+        let task = OpportunityTask {
+            task_id: 14_100,
+            source: OpportunitySource::StateStream,
+            stream_name: "titan-eu".into(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&h_dual.snapshot),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::StateStream(Box::new(h_dual.frame.clone()))),
+            channel_hint: None,
+            target_block: Some(h_dual.target_block),
+            received_at_ms: clock.now_unix_ms(),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+
+        let (outcome, rec) = evaluator.evaluate_opportunity_task_detailed(&task, &ctx)?;
+        assert!(rec.profitable);
+        assert_eq!(
+            outcome.waves_submitted, 2,
+            "dual disjoint makers MUST emit exactly 2 waves (slot0 + slot1); outcome={outcome:?}"
+        );
+        let emitted = sink.snapshot();
+        assert_eq!(emitted.len(), 2);
+
+        let s0 = &emitted[0];
+        let s1 = &emitted[1];
+        assert_eq!(
+            s0.candidate.logical_replacement_uuid,
+            format!("state-stream:titan-eu:{}", h_dual.target_block)
+        );
+        assert_eq!(
+            s1.candidate.logical_replacement_uuid,
+            format!("state-stream:titan-eu:slot1:{}", h_dual.target_block)
+        );
+        assert_eq!(
+            s0.assigned_nonce, 226,
+            "slot0 must allocate base nonce 226"
+        );
+        assert_eq!(
+            s1.assigned_nonce, s0.assigned_nonce,
+            "slot1 MUST share EXACT same EOA nonce as slot0 (Module A)"
+        );
+        assert_ne!(
+            s0.wire_uuid, s1.wire_uuid,
+            "slot0 and slot1 MUST have distinct wire replacementUuids"
+        );
+        assert!(
+            s1.rep_seq > s0.rep_seq,
+            "replacementSeqNumber must remain strictly monotonic"
+        );
+        assert_eq!(
+            s0.candidate.edge_ids,
+            vec!["public_weth_usdc".to_string(), "prop_maker_a_edge".to_string()]
+        );
+        // slot1 MUST skip pure-L0 (0.038), same-pool agg (0.036), and same-venue Maker A2 (0.035),
+        // picking ONLY truly disjoint Maker B (0.025 ETH)!
+        assert_eq!(
+            s1.candidate.edge_ids,
+            vec!["public_weth_usdc".to_string(), "prop_maker_b_edge".to_string()],
+            "slot1 must select disjoint Maker B and reject same-venue, same-overlay-pool, and pure-L0 candidates"
+        );
+        assert_eq!(
+            s0.candidate.pinned_venue_versions,
+            vec![("venue:maker-a".to_string(), 1)]
+        );
+        assert_eq!(
+            s1.candidate.pinned_venue_versions,
+            vec![("venue:maker-b".to_string(), 1)]
+        );
+        assert_eq!(s1.sub_ctx.target_channels, vec![WaveChannelKind::BuilderBundle]);
+        assert!(!s1.sub_ctx.requires_victim_context);
+
+        // Verify live.log keeps strictly ONE `[searcher/state-stream]` per-frame line (for
+        // live-smoke-score.sh) + ONE `[searcher/state-stream-maker-slot]` marker line, AND
+        // state-stream-shadow.jsonl contains BOTH slot0 and slot1 rows!
+        let live_log = std::fs::read_to_string(run_dir.join("live.log"))
+            .map_err(|e| format!("read live.log: {e}"))?;
+        let ss_lines: Vec<&str> = live_log
+            .lines()
+            .filter(|l| l.contains("[searcher/state-stream]"))
+            .collect();
+        assert_eq!(
+            ss_lines.len(),
+            1,
+            "live.log MUST emit strictly ONE [searcher/state-stream] line per frame; got: {ss_lines:?}"
+        );
+        let slot_lines: Vec<&str> = live_log
+            .lines()
+            .filter(|l| l.starts_with("[searcher/state-stream-maker-slot] "))
+            .collect();
+        assert_eq!(
+            slot_lines.len(),
+            1,
+            "live.log must emit 1 [searcher/state-stream-maker-slot] summary marker; got: {slot_lines:?}"
+        );
+        assert!(
+            slot_lines[0].contains("makerSlot=1")
+                && slot_lines[0].contains(&format!(
+                    "uuid=state-stream:titan-eu:slot1:{}",
+                    h_dual.target_block
+                )),
+            "unexpected slot1 marker line: {}",
+            slot_lines[0]
+        );
+
+        let shadow_raw = std::fs::read_to_string(run_dir.join("state-stream-shadow.jsonl"))
+            .map_err(|e| format!("read state-stream-shadow.jsonl: {e}"))?;
+        let shadow_rows: Vec<Value> = shadow_raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str::<Value>(l).map_err(|e| format!("parse shadow: {e}")))
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(
+            shadow_rows.len(),
+            2,
+            "state-stream-shadow.jsonl must contain both slot0 and slot1 records; got: {shadow_rows:?}"
+        );
+        assert_eq!(
+            shadow_rows[0]["replacementUuid"].as_str(),
+            Some(format!("state-stream:titan-eu:{}", h_dual.target_block).as_str())
+        );
+        assert_eq!(
+            shadow_rows[0]["bundleMode"].as_str(),
+            Some("state-stream-atomic")
+        );
+        assert_eq!(
+            shadow_rows[1]["replacementUuid"].as_str(),
+            Some(format!("state-stream:titan-eu:slot1:{}", h_dual.target_block).as_str())
+        );
+        assert_eq!(
+            shadow_rows[1]["bundleMode"].as_str(),
+            Some("state-stream-atomic-slot1")
+        );
+        let _ = std::fs::remove_dir_all(&run_dir);
+
+        // ── Part B: Same-maker-only frame (Maker A + Maker A2 same-venue + Aggregator same-pool
+        //    + pure-L0 fallback, NO disjoint Maker B) MUST NOT emit slot1! ──
+        let h_same = build_c14_1_dual_uuid_state_stream_harness(false, clock.as_ref())?;
+        let eval_same = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                chain_id: 1,
+                executor_address: BOTVM_EXECUTOR,
+                owner_address: BOTVM_OWNER,
+                weth_address: WETH_ADDRESS,
+                funding_tokens: vec![WETH_ADDRESS],
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&h_same.revm),
+            Some(Arc::clone(&h_same.compiler)),
+            None,
+            None,
+        )
+        .with_address_index(Arc::clone(&h_same.addr_index))
+        .with_r2_quote_provider(Arc::new(FixedFrameR2Provider {
+            bundle: h_same.r2_bundle.clone(),
+        }));
+        let sink_same = ModuleADualUuidRecordingSink::new(226);
+        let tel_same = NoopTestTelemetry::new("c14_1_same_maker_no_slot1");
+        let ctx_same = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: clock.as_ref(),
+            r2_overlay: &h_same.r2_overlay,
+            wave_sink: &sink_same,
+            telemetry: &tel_same,
+            admission_pre_verified: true,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+        let task_same = OpportunityTask {
+            task_id: 14_101,
+            source: OpportunitySource::StateStream,
+            stream_name: "titan-eu".into(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&h_same.snapshot),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::StateStream(Box::new(h_same.frame.clone()))),
+            channel_hint: None,
+            target_block: Some(h_same.target_block),
+            received_at_ms: clock.now_unix_ms(),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+
+        let (out_same, _) = eval_same.evaluate_opportunity_task_detailed(&task_same, &ctx_same)?;
+        assert_eq!(
+            out_same.waves_submitted, 1,
+            "same-venue / same-overlay-pool / pure-L0 candidates MUST NOT emit slot1"
+        );
+        let snap_same = sink_same.snapshot();
+        assert_eq!(snap_same.len(), 1);
+        assert_eq!(
+            snap_same[0].candidate.logical_replacement_uuid,
+            format!("state-stream:titan-eu:{}", h_same.target_block)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn c14_1_env_max_maker_slots_one_falls_back_cleanly() -> Result<(), String> {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+        let clock = VirtualClock::new(1_798_971_000_000);
+        let h_dual = build_c14_1_dual_uuid_state_stream_harness(true, &clock)?;
+
+        let evaluator = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                chain_id: 1,
+                executor_address: BOTVM_EXECUTOR,
+                owner_address: BOTVM_OWNER,
+                weth_address: WETH_ADDRESS,
+                funding_tokens: vec![WETH_ADDRESS],
+                state_stream_max_maker_slots: 1,
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&h_dual.revm),
+            Some(Arc::clone(&h_dual.compiler)),
+            None,
+            None,
+        )
+        .with_address_index(Arc::clone(&h_dual.addr_index))
+        .with_r2_quote_provider(Arc::new(FixedFrameR2Provider {
+            bundle: h_dual.r2_bundle.clone(),
+        }));
+
+        let sink = ModuleADualUuidRecordingSink::new(300);
+        let telemetry = NoopTestTelemetry::new("c14_1_max_maker_slots_one");
+        let ctx = OpportunityEvalContext {
+            entry_mode: EntryMode::Live,
+            clock: &clock,
+            r2_overlay: &h_dual.r2_overlay,
+            wave_sink: &sink,
+            telemetry: &telemetry,
+            admission_pre_verified: true,
+            admission_wait_us: 0,
+            tier_yield_count: 0,
+        };
+        let task = OpportunityTask {
+            task_id: 14_102,
+            source: OpportunitySource::StateStream,
+            stream_name: "titan-eu".into(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&h_dual.snapshot),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::StateStream(Box::new(h_dual.frame.clone()))),
+            channel_hint: None,
+            target_block: Some(h_dual.target_block),
+            received_at_ms: clock.now_unix_ms(),
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+
+        let (outcome, rec) = evaluator.evaluate_opportunity_task_detailed(&task, &ctx)?;
+        assert!(rec.profitable);
+        assert_eq!(
+            outcome.waves_submitted, 1,
+            "state_stream_max_maker_slots=1 MUST emit strictly 1 slot (legacy behavior)"
+        );
+        let emitted = sink.snapshot();
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(
+            emitted[0].candidate.logical_replacement_uuid,
+            format!("state-stream:titan-eu:{}", h_dual.target_block)
+        );
+        assert_eq!(
+            emitted[0].candidate.edge_ids,
+            vec!["public_weth_usdc".to_string(), "prop_maker_a_edge".to_string()]
         );
         Ok(())
     }

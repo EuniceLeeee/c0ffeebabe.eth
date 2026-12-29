@@ -28,6 +28,13 @@ pub const CUTOVER_SEGMENTS_LOG_PREFIX: &str = "[searcher/cutover-segments] ";
 /// Canonical prefix for Point 7 (`C12.1`) startup binary identity lines.
 pub const BINARY_IDENTITY_LOG_PREFIX: &str = "[searcher/binary-identity] ";
 
+/// Canonical prefix for `C14.1 ②b` secondary maker-slot (`slot >= 1`) summary lines in `live.log`.
+///
+/// Deliberately distinct from [`STATE_STREAM_LOG_PREFIX`] (`[searcher/state-stream] `) so
+/// single-line-per-frame parsers (`scripts/live-smoke-score.sh`, `latency.py`) NEVER double-count
+/// frames while preserving full per-slot observability!
+pub const STATE_STREAM_MAKER_SLOT_LOG_PREFIX: &str = "[searcher/state-stream-maker-slot] ";
+
 /// Canonical classified state-stream evaluation outcomes.
 ///
 /// Intentionally omits the legacy unclassified `"no_profitable_opportunity"` label so
@@ -502,6 +509,66 @@ pub fn format_startup_identity_line(
     )
 }
 
+/// Structured summary marker for an independent secondary maker-slot (`maker_slot >= 1`)
+/// `StateStream` wave sharing the same EOA nonce as `slot0` (`C14.1 ②b`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StateStreamMakerSlotLogRecord {
+    pub stream_name: String,
+    pub connection_epoch: u64,
+    pub target_block: u64,
+    pub seq: u64,
+    pub maker_slot: usize,
+    pub logical_replacement_uuid: String,
+    pub disposition: String,
+    pub gross_profit_wei: String,
+    pub coinbase_bid_wei: String,
+    pub net_profit_wei: String,
+    pub gas_used: u64,
+    pub gas_limit: u64,
+    pub hops: u32,
+    pub packed_cycles: u16,
+    pub winner_kind: String,
+    pub signed_tx_hash: Option<String>,
+}
+
+/// Emits a structured single-line `[searcher/state-stream-maker-slot] ...` summary marker for
+/// secondary disjoint-maker waves (`maker_slot >= 1`) without disturbing `[searcher/state-stream]`
+/// single-line-per-frame parsers (`live-smoke-score.sh`, `latency.py`).
+pub fn format_state_stream_maker_slot_line(rec: &StateStreamMakerSlotLogRecord) -> String {
+    let clean_token = |raw: &str, fallback: &str| -> String {
+        let s = scrub_log_secrets(raw.trim()).replace(char::is_whitespace, "_");
+        if s.is_empty() {
+            fallback.to_string()
+        } else {
+            s
+        }
+    };
+    let stream = clean_token(&rec.stream_name, "unknown");
+    let uuid = clean_token(&rec.logical_replacement_uuid, "none");
+    let disp = clean_token(&rec.disposition, "unknown");
+    let gross = clean_token(&rec.gross_profit_wei, "0");
+    let bid = clean_token(&rec.coinbase_bid_wei, "0");
+    let net = clean_token(&rec.net_profit_wei, "0");
+    let winner_kind = clean_token(&rec.winner_kind, "single");
+    let tx_hash = rec
+        .signed_tx_hash
+        .as_deref()
+        .map(|h| clean_token(h, "none"))
+        .unwrap_or_else(|| "none".to_string());
+    format!(
+        "{STATE_STREAM_MAKER_SLOT_LOG_PREFIX}stream={stream} connectionEpoch={} target={} seq={} makerSlot={} uuid={uuid} disposition={disp} gross={gross} bid={bid} net={net} gasUsed={} gasLimit={} hops={} packedCycles={} winnerKind={winner_kind} txHash={tx_hash}",
+        rec.connection_epoch,
+        rec.target_block,
+        rec.seq,
+        rec.maker_slot,
+        rec.gas_used,
+        rec.gas_limit,
+        rec.hops,
+        rec.packed_cycles,
+    )
+}
+
 /// Emits the canonical affirmative dry-run / mode bootstrap line matched by `abc-perf.ts::dry`.
 pub fn format_bootstrap_mode_line(mode: EntryMode, dry_run: bool, run_id: &str) -> String {
     let mode_str = match mode {
@@ -626,5 +693,42 @@ mod tests {
         assert_eq!(kv_mid.get("enumMaxHop").map(String::as_str), Some("4"));
         assert_eq!(kv_mid.get("r3aMaxHop").map(String::as_str), Some("3"));
         assert_eq!(kv_mid.get("r3aEntered").map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn c14_1_maker_slot_log_line_preserves_single_frame_parser_and_parses_kv() {
+        let line = format_state_stream_maker_slot_line(&StateStreamMakerSlotLogRecord {
+            stream_name: "titan-eu".to_string(),
+            connection_epoch: 2,
+            target_block: 26_736_284,
+            seq: 19,
+            maker_slot: 1,
+            logical_replacement_uuid: "state-stream:titan-eu:slot1:26736284".to_string(),
+            disposition: "submitted".to_string(),
+            gross_profit_wei: "25000000000000000".to_string(),
+            coinbase_bid_wei: "24000000000000000".to_string(),
+            net_profit_wei: "500000000000000".to_string(),
+            gas_used: 180_000,
+            gas_limit: 260_000,
+            hops: 2,
+            packed_cycles: 1,
+            winner_kind: "single".to_string(),
+            signed_tx_hash: Some(format!("0x{}", "ab".repeat(32))),
+        });
+        assert!(line.starts_with(STATE_STREAM_MAKER_SLOT_LOG_PREFIX));
+        assert!(
+            !line.contains("[searcher/state-stream]"),
+            "maker-slot marker MUST NOT match [searcher/state-stream] single-frame parser: {line}"
+        );
+        let kv = parse_state_stream_log_kv(&line);
+        assert_eq!(kv.get("stream").map(String::as_str), Some("titan-eu"));
+        assert_eq!(kv.get("makerSlot").map(String::as_str), Some("1"));
+        assert_eq!(
+            kv.get("uuid").map(String::as_str),
+            Some("state-stream:titan-eu:slot1:26736284")
+        );
+        assert_eq!(kv.get("disposition").map(String::as_str), Some("submitted"));
+        assert_eq!(kv.get("gasUsed").map(String::as_str), Some("180000"));
+        assert_eq!(kv.get("gasLimit").map(String::as_str), Some("260000"));
     }
 }
