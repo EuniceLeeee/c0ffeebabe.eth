@@ -1933,6 +1933,15 @@ fn fetch_head_block_number_verified(rpc_client: &GzipJsonRpcClient) -> Result<u6
     parse_rpc_hex_u64(hex_str, "eth_blockNumber")
 }
 
+/// Default ceiling for pre-existing warm-slot `WETH` dust on the executor contract (`0.01 WETH`).
+///
+/// `BotVM v5` enforces per-transaction `0x15` balance-delta (`after - before`), so tiny warm-slot
+/// dust on the executor is intentional (saves ~15k gas/tx) while unswept `WETH` above this
+/// ceiling still fails closed at startup. Override via `SEARCHER_MAX_EXECUTOR_WETH_ETH` (`0`
+/// restores the strict `0 wei` WETH check).
+pub const DEFAULT_MAX_EXECUTOR_STANDING_WETH_WEI: U256 =
+    U256::from_limbs([10_000_000_000_000_000, 0, 0, 0]);
+
 fn parse_env_eth_wei_optional(env: &dyn EnvSource, var: &str) -> Result<Option<U256>, String> {
     let Some(raw) = env.get(var) else {
         return Ok(None);
@@ -1947,6 +1956,242 @@ fn parse_env_eth_wei_optional(env: &dyn EnvSource, var: &str) -> Result<Option<U
         return Err(format!("{var} must be > 0"));
     }
     Ok(Some(val))
+}
+
+/// Strictly parses an optional decimal ETH env var (e.g. `"0.01"`, `"0"`, `"0.00000597"`) into
+/// wei (`10^18`), allowing `0` to explicitly opt into strict zero checks.
+fn parse_env_eth_to_wei_allow_zero_optional(
+    env: &dyn EnvSource,
+    var: &str,
+) -> Result<Option<U256>, String> {
+    let Some(raw) = env.get(var) else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.starts_with('-') || trimmed.starts_with('+') {
+        return Err(format!("invalid ETH amount in {var}='{trimmed}'"));
+    }
+    let parts: Vec<&str> = trimmed.split('.').collect();
+    if parts.len() > 2 {
+        return Err(format!("invalid ETH decimal in {var}='{trimmed}'"));
+    }
+    let whole_raw = parts[0];
+    let frac_raw = if parts.len() == 2 { parts[1] } else { "" };
+    if whole_raw.is_empty() && frac_raw.is_empty() {
+        return Err(format!("invalid ETH amount in {var}='{trimmed}'"));
+    }
+    let whole_str = if whole_raw.is_empty() { "0" } else { whole_raw };
+    if !whole_str.bytes().all(|b| b.is_ascii_digit())
+        || !frac_raw.bytes().all(|b| b.is_ascii_digit())
+        || frac_raw.len() > 18
+    {
+        return Err(format!("invalid ETH amount in {var}='{trimmed}'"));
+    }
+    let whole = U256::from_str_radix(whole_str, 10)
+        .map_err(|_| format!("overflow in {var}='{trimmed}'"))?;
+    let mut padded_frac = String::with_capacity(18);
+    padded_frac.push_str(frac_raw);
+    while padded_frac.len() < 18 {
+        padded_frac.push('0');
+    }
+    let frac = U256::from_str_radix(&padded_frac, 10)
+        .map_err(|_| format!("overflow in {var}='{trimmed}'"))?;
+    let ten18 = U256::from(1_000_000_000_000_000_000u128);
+    let wei = whole
+        .checked_mul(ten18)
+        .and_then(|w| w.checked_add(frac))
+        .ok_or_else(|| format!("overflow in {var}='{trimmed}'"))?;
+    Ok(Some(wei))
+}
+
+fn resolve_max_executor_standing_weth_wei(env: &dyn EnvSource) -> Result<U256, String> {
+    Ok(
+        parse_env_eth_to_wei_allow_zero_optional(env, "SEARCHER_MAX_EXECUTOR_WETH_ETH")?
+            .unwrap_or(DEFAULT_MAX_EXECUTOR_STANDING_WETH_WEI),
+    )
+}
+
+/// Verified read-only Stage 6.5 live broadcast preflight bundle shared between Step 0 fail-fast
+/// preflight (BEFORE 210s cold-start) and Step 6 full `LiveMultiChannelWaveSink` construction
+/// (AFTER cold-start). Strictly read-only: NEVER anchors `bounded-session-state.json` or syncs
+/// on-chain pending nonce.
+struct VerifiedLiveBroadcastPreflight {
+    signer_pk: String,
+    signer_addr: Address,
+    rpc_client: GzipJsonRpcClient,
+    owner_eth_balance_wei: U256,
+    max_wallet_wei: U256,
+    onchain_executor_owner: Address,
+    deployed_tipper_bytecode: Vec<u8>,
+    executor_weth_balance_wei: Option<U256>,
+    max_executor_standing_weth_wei: U256,
+}
+
+fn verify_live_broadcast_readonly_preflight(
+    cfg: &ResolvedRuntimeConfig,
+    boot: &BootstrappedRuntime,
+    revm_core_opt: Option<&Arc<RevmCoreInner>>,
+    env: &dyn EnvSource,
+) -> Result<VerifiedLiveBroadcastPreflight, String> {
+    if cfg.dry_run && cfg.broadcast_enabled {
+        return Err(
+            "Stage 6.5 live broadcast guard: contradictory dry_run=true and broadcast_enabled=true"
+                .to_string(),
+        );
+    }
+
+    assert_pending_bounded_live_session(
+        &boot.safety_config,
+        cfg.bounded_live_session.as_ref(),
+        boot.clock.now_unix_ms(),
+    )
+    .map_err(|e| format!("Stage 6.5 broadcast session guard failed: {e}"))?;
+
+    let signer_pk = env
+        .get("SEARCHER_PRIVATE_KEY")
+        .or_else(|| env.get("PRIVATE_KEY"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "Stage 6.5 live broadcast guard: SEARCHER_PRIVATE_KEY (or PRIVATE_KEY) is required"
+                .to_string()
+        })?;
+    let signer_addr = derive_signer_address(&signer_pk)
+        .map_err(|e| format!("Stage 6.5 live broadcast guard: invalid signer key: {e}"))?;
+    if signer_addr != boot.safety_config.owner_address {
+        return Err(format!(
+            "Stage 6.5 live broadcast guard: derived signer {signer_addr:#x} != configured owner_address {:#x}",
+            boot.safety_config.owner_address
+        ));
+    }
+
+    // Require verified loopback Reth RPC for on-chain safety proofs & pending nonce sync (0 CU).
+    let rpc_url = cfg.rpc_url.as_deref().ok_or_else(|| {
+        "Stage 6.5 live broadcast guard: local loopback --rpc-url is required for real on-chain safety verification and pending nonce sync"
+            .to_string()
+    })?;
+    assert_loopback_l0_rpc_url(rpc_url)?;
+    let rpc_client = cached_loopback_rpc_client(rpc_url)?;
+
+    let head_hash = boot.snapshots.load().block_hash;
+
+    // 1. Real on-chain owner ETH balance (`revm_core.read_owner_eth_balance_inproc` or loopback RPC).
+    let owner_eth_balance_wei = fetch_owner_eth_balance_verified(
+        revm_core_opt,
+        head_hash,
+        &rpc_client,
+        boot.safety_config.owner_address,
+    )
+    .map_err(|e| {
+        format!("Stage 6.5 live broadcast fail-closed: cannot verify real on-chain owner ETH balance: {e}")
+    })?;
+
+    let max_wallet_wei = parse_env_eth_wei_optional(env, "SEARCHER_MAX_WALLET_WEI")?
+        .unwrap_or(AUTHORIZED_MAX_WALLET_WEI);
+    if max_wallet_wei > AUTHORIZED_MAX_WALLET_WEI {
+        return Err(format!(
+            "Stage 6.5 live broadcast fail-closed: max_wallet_wei {max_wallet_wei} exceeds AUTHORIZED_MAX_WALLET_WEI {AUTHORIZED_MAX_WALLET_WEI}"
+        ));
+    }
+    if owner_eth_balance_wei > max_wallet_wei {
+        return Err(format!(
+            "Stage 6.5 live broadcast fail-closed: on-chain owner balance {owner_eth_balance_wei} exceeds wallet cap {max_wallet_wei}"
+        ));
+    }
+    validate_live_envelope(
+        &boot.safety_config,
+        owner_eth_balance_wei,
+        U256::ZERO,
+        boot.safety_config.max_gas_price_wei,
+    )
+    .map_err(|e| format!("Stage 6.5 broadcast envelope failed with real on-chain balance: {e}"))?;
+
+    // 2. Real on-chain executor `owner()` verification against `owner_address` & `signer_addr`.
+    let onchain_executor_owner =
+        fetch_executor_onchain_owner_verified(&rpc_client, boot.safety_config.executor_address)
+            .map_err(|e| {
+                format!(
+                    "Stage 6.5 live broadcast fail-closed: cannot verify on-chain executor owner(): {e}"
+                )
+            })?;
+    if onchain_executor_owner != boot.safety_config.owner_address
+        || onchain_executor_owner != signer_addr
+    {
+        return Err(format!(
+            "Stage 6.5 live broadcast fail-closed: on-chain executor owner() {onchain_executor_owner:#x} != configured owner/signer {:#x}",
+            boot.safety_config.owner_address
+        ));
+    }
+
+    // 3. Real on-chain deployed Coinbase Tipper bytecode verification against canonical codehash.
+    let deployed_tipper_bytecode = fetch_deployed_bytecode_verified(
+        revm_core_opt,
+        &rpc_client,
+        boot.safety_config.coinbase_tipper_address,
+    )
+    .map_err(|e| {
+        format!(
+            "Stage 6.5 live broadcast fail-closed: cannot verify deployed coinbase tipper bytecode at {:#x}: {e}",
+            boot.safety_config.coinbase_tipper_address
+        )
+    })?;
+    assert_canonical_coinbase_tipper_deployed(&boot.safety_config, &deployed_tipper_bytecode)
+        .map_err(|e| {
+            format!("Stage 6.5 live broadcast fail-closed: coinbase tipper verification failed: {e}")
+        })?;
+
+    // 4. Dust-aware startup WETH standing balance verification on executor (fail-closed if RPC
+    //    fails OR if WETH balance exceeds `max_executor_standing_weth_wei`; default `0.01 WETH`,
+    //    overridable via `SEARCHER_MAX_EXECUTOR_WETH_ETH`, where `0` enforces strict `0 wei`).
+    let max_executor_standing_weth_wei = resolve_max_executor_standing_weth_wei(env)?;
+    let executor_weth_balance_wei = if boot.safety_config.enforce_standing_position_safety {
+        let weth_bal = fetch_erc20_balance_verified(
+            &rpc_client,
+            WETH_ADDRESS,
+            boot.safety_config.executor_address,
+        )
+        .map_err(|e| {
+            format!(
+                "Stage 6.5 live broadcast fail-closed: cannot verify executor standing balance for token {WETH_ADDRESS:#x}: {e}"
+            )
+        })?;
+        if weth_bal > max_executor_standing_weth_wei {
+            return Err(format!(
+                "Stage 6.5 live broadcast fail-closed: executor {:#x} holds WETH standing balance {weth_bal} wei of token {WETH_ADDRESS:#x} exceeding allowed ceiling {max_executor_standing_weth_wei} wei (sweep unswept WETH from executor or adjust SEARCHER_MAX_EXECUTOR_WETH_ETH)",
+                boot.safety_config.executor_address
+            ));
+        }
+        Some(weth_bal)
+    } else {
+        None
+    };
+
+    if cfg.enabled_channels.is_empty() {
+        return Err(
+            "Stage 6.5 live broadcast guard (P0-14): enabled_channels cannot be empty".to_string(),
+        );
+    }
+    if cfg.enabled_channels.contains(&WaveChannelKind::DryRun) {
+        return Err(
+            "Stage 6.5 live broadcast guard: DryRun channel forbidden when --broadcast is set"
+                .to_string(),
+        );
+    }
+
+    Ok(VerifiedLiveBroadcastPreflight {
+        signer_pk,
+        signer_addr,
+        rpc_client,
+        owner_eth_balance_wei,
+        max_wallet_wei,
+        onchain_executor_owner,
+        deployed_tipper_bytecode,
+        executor_weth_balance_wei,
+        max_executor_standing_weth_wei,
+    })
 }
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
@@ -2147,115 +2392,33 @@ pub fn build_production_wave_sink_with_env(
 
     // P0-12: Live broadcast mode MUST verify EVERY safety check against real on-chain state
     // (NEVER calling `LiveSafetyRuntimeState::for_dry_run`!) and FAIL CLOSED on ANY error!
-    assert_pending_bounded_live_session(
-        &boot.safety_config,
-        cfg.bounded_live_session.as_ref(),
-        boot.clock.now_unix_ms(),
-    )
-    .map_err(|e| format!("Stage 6.5 broadcast session guard failed: {e}"))?;
-
-    let signer_pk = env
-        .get("SEARCHER_PRIVATE_KEY")
-        .or_else(|| env.get("PRIVATE_KEY"))
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            "Stage 6.5 live broadcast guard: SEARCHER_PRIVATE_KEY (or PRIVATE_KEY) is required"
-                .to_string()
-        })?;
-    let signer_addr = derive_signer_address(&signer_pk)
-        .map_err(|e| format!("Stage 6.5 live broadcast guard: invalid signer key: {e}"))?;
-    if signer_addr != boot.safety_config.owner_address {
-        return Err(format!(
-            "Stage 6.5 live broadcast guard: derived signer {signer_addr:#x} != configured owner_address {:#x}",
-            boot.safety_config.owner_address
-        ));
-    }
-
-    // Require verified loopback Reth RPC for on-chain safety proofs & pending nonce sync (0 CU).
-    let rpc_url = cfg.rpc_url.as_deref().ok_or_else(|| {
-        "Stage 6.5 live broadcast guard: local loopback --rpc-url is required for real on-chain safety verification and pending nonce sync"
-            .to_string()
-    })?;
-    assert_loopback_l0_rpc_url(rpc_url)?;
-    let rpc_client = cached_loopback_rpc_client(rpc_url)?;
-
     let revm_core_opt = r2_overlay
         .probe_executor()
         .map(|pe| Arc::clone(pe.revm_core()));
-    let head_hash = boot.snapshots.load().block_hash;
-
-    // 1. Real on-chain owner ETH balance (`revm_core.read_owner_eth_balance_inproc` or loopback RPC).
-    let owner_eth_balance_wei = fetch_owner_eth_balance_verified(
-        revm_core_opt.as_ref(),
-        head_hash,
-        &rpc_client,
-        boot.safety_config.owner_address,
-    )
-    .map_err(|e| {
-        format!("Stage 6.5 live broadcast fail-closed: cannot verify real on-chain owner ETH balance: {e}")
-    })?;
-
-    let max_wallet_wei = parse_env_eth_wei_optional(env, "SEARCHER_MAX_WALLET_WEI")?
-        .unwrap_or(AUTHORIZED_MAX_WALLET_WEI);
-    if max_wallet_wei > AUTHORIZED_MAX_WALLET_WEI {
-        return Err(format!(
-            "Stage 6.5 live broadcast fail-closed: max_wallet_wei {max_wallet_wei} exceeds AUTHORIZED_MAX_WALLET_WEI {AUTHORIZED_MAX_WALLET_WEI}"
-        ));
-    }
-    if owner_eth_balance_wei > max_wallet_wei {
-        return Err(format!(
-            "Stage 6.5 live broadcast fail-closed: on-chain owner balance {owner_eth_balance_wei} exceeds wallet cap {max_wallet_wei}"
-        ));
-    }
-    validate_live_envelope(
-        &boot.safety_config,
+    let VerifiedLiveBroadcastPreflight {
+        signer_pk,
+        signer_addr,
+        rpc_client,
         owner_eth_balance_wei,
-        U256::ZERO,
-        boot.safety_config.max_gas_price_wei,
-    )
-    .map_err(|e| format!("Stage 6.5 broadcast envelope failed with real on-chain balance: {e}"))?;
+        max_wallet_wei,
+        onchain_executor_owner,
+        deployed_tipper_bytecode,
+        executor_weth_balance_wei,
+        max_executor_standing_weth_wei,
+    } = verify_live_broadcast_readonly_preflight(cfg, boot, revm_core_opt.as_ref(), env)?;
 
-    // 2. Real on-chain executor `owner()` verification against `owner_address` & `signer_addr`.
-    let onchain_executor_owner =
-        fetch_executor_onchain_owner_verified(&rpc_client, boot.safety_config.executor_address)
-            .map_err(|e| {
-                format!(
-                    "Stage 6.5 live broadcast fail-closed: cannot verify on-chain executor owner(): {e}"
-                )
-            })?;
-    if onchain_executor_owner != boot.safety_config.owner_address
-        || onchain_executor_owner != signer_addr
-    {
-        return Err(format!(
-            "Stage 6.5 live broadcast fail-closed: on-chain executor owner() {onchain_executor_owner:#x} != configured owner/signer {:#x}",
-            boot.safety_config.owner_address
-        ));
-    }
-
-    // 3. Real on-chain deployed Coinbase Tipper bytecode verification against canonical codehash.
-    let deployed_tipper_bytecode = fetch_deployed_bytecode_verified(
-        revm_core_opt.as_ref(),
-        &rpc_client,
-        boot.safety_config.coinbase_tipper_address,
-    )
-    .map_err(|e| {
-        format!(
-            "Stage 6.5 live broadcast fail-closed: cannot verify deployed coinbase tipper bytecode at {:#x}: {e}",
-            boot.safety_config.coinbase_tipper_address
-        )
-    })?;
-    assert_canonical_coinbase_tipper_deployed(&boot.safety_config, &deployed_tipper_bytecode)
-        .map_err(|e| {
-            format!("Stage 6.5 live broadcast fail-closed: coinbase tipper verification failed: {e}")
-        })?;
-
-    // 4. P0-12: Real on-chain standing position check on executor across ALL configured funding
-    //    & settlement tokens (ZERO `.take(8)` / `< 8` cap — fail closed if ANY token holds a
-    //    non-zero residual balance on the executor!).
+    // 4. P0-12 (dust-aware): `WETH` standing balance was already verified `<= max_executor_standing_weth_wei`
+    //    above (fail-closed on RPC error or excess WETH). Inspect ALL configured non-WETH funding
+    //    & settlement ERC20s (ZERO 8-token cap) and emit ONE transparent baseline audit line
+    //    without false fail-closed on warm-slot dust or unsolicited mainnet spam/airdrop tokens.
+    //    Per-cycle `standing_position_safety` in `mev-submitter` remains 100% intact.
     let mut standing_position_clean = false;
     if boot.safety_config.enforce_standing_position_safety {
-        let mut check_tokens: Vec<Address> = vec![WETH_ADDRESS];
+        let weth_bal = executor_weth_balance_wei.ok_or_else(|| {
+            "Stage 6.5 live broadcast fail-closed: missing verified executor WETH standing balance"
+                .to_string()
+        })?;
+        let mut check_tokens: Vec<Address> = Vec::new();
         let mut seen_tokens: BTreeSet<Address> = BTreeSet::from([WETH_ADDRESS]);
         if let Some(ref rt) = boot.ready_report.loaded_runtime {
             for &tok in &rt.topology.funding_tokens {
@@ -2274,24 +2437,48 @@ pub fn build_production_wave_sink_with_env(
                 }
             }
         }
-        for tok in check_tokens {
-            let bal = fetch_erc20_balance_verified(
+        let mut non_zero_other_tokens: Vec<(Address, U256)> = Vec::new();
+        let mut audit_error_count: usize = 0;
+        for &tok in &check_tokens {
+            match fetch_erc20_balance_verified(
                 &rpc_client,
                 tok,
                 boot.safety_config.executor_address,
-            )
-            .map_err(|e| {
-                format!(
-                    "Stage 6.5 live broadcast fail-closed: cannot verify executor standing balance for token {tok:#x}: {e}"
-                )
-            })?;
-            if !bal.is_zero() {
-                return Err(format!(
-                    "Stage 6.5 live broadcast fail-closed: executor {:#x} holds non-zero standing balance {bal} of token {tok:#x}",
-                    boot.safety_config.executor_address
-                ));
+            ) {
+                Ok(bal) if !bal.is_zero() => non_zero_other_tokens.push((tok, bal)),
+                Ok(_) => {}
+                Err(_) => audit_error_count = audit_error_count.saturating_add(1),
             }
         }
+        let non_zero_summary = if non_zero_other_tokens.is_empty() {
+            "none".to_string()
+        } else {
+            const MAX_AUDIT_TOKENS_LOGGED: usize = 32;
+            let mut parts: Vec<String> = Vec::with_capacity(
+                non_zero_other_tokens.len().min(MAX_AUDIT_TOKENS_LOGGED) + 1,
+            );
+            for (idx, (tok, bal)) in non_zero_other_tokens.iter().enumerate() {
+                if idx >= MAX_AUDIT_TOKENS_LOGGED {
+                    parts.push(format!(
+                        "...(+{} more)",
+                        non_zero_other_tokens.len() - MAX_AUDIT_TOKENS_LOGGED
+                    ));
+                    break;
+                }
+                parts.push(format!("{tok:#x}:{bal}"));
+            }
+            parts.join(",")
+        };
+        let _ = boot.telemetry.emit_live_log_line(&format!(
+            "[searcher/live-standing-audit] executor={:#x} wethWei={} maxAllowedWethWei={} nonZeroOtherTokenCount={} checkedOtherTokenCount={} auditErrorCount={} nonZeroOtherTokens={}",
+            boot.safety_config.executor_address,
+            weth_bal,
+            max_executor_standing_weth_wei,
+            non_zero_other_tokens.len(),
+            check_tokens.len(),
+            audit_error_count,
+            non_zero_summary,
+        ));
         standing_position_clean = true;
     }
 
@@ -11784,6 +11971,40 @@ pub fn build_production_runtime_components(
     cfg: &ResolvedRuntimeConfig,
     boot: &BootstrappedRuntime,
 ) -> Result<ProductionRuntimeComponents, String> {
+    build_production_runtime_components_with_env(cfg, boot, &ProcessEnv)
+}
+
+/// Environment-injected variant of [`build_production_runtime_components`] allowing deterministic
+/// offline verification of Step 0 fail-fast Stage 6.5 live broadcast preflight without mutating
+/// global process environment variables.
+pub fn build_production_runtime_components_with_env(
+    cfg: &ResolvedRuntimeConfig,
+    boot: &BootstrappedRuntime,
+    env: &dyn EnvSource,
+) -> Result<ProductionRuntimeComponents, String> {
+    // 0. Fail-fast read-only Stage 6.5 live broadcast preflight BEFORE MDBX open, route compiler
+    //    setup, and the ~210s cold-start L0 quote seeding (`seed_initial_quote_overlay`).
+    //    Strictly read-only: NEVER anchors `bounded-session-state.json` (`first_target_block`) or
+    //    syncs `pending_nonce` here — Step 6 (`build_production_wave_sink_with_env`) remains AFTER
+    //    cold-start so zero blocks of the bounded live session window are wasted!
+    if cfg.entry_mode == EntryMode::Live && cfg.broadcast_enabled && !cfg.dry_run {
+        let preflight = verify_live_broadcast_readonly_preflight(cfg, boot, None, env)?;
+        let _ = boot.telemetry.emit_live_log_line(&format!(
+            "[searcher/live-broadcast-preflight] status=ok owner={:#x} executor={:#x} balanceWei={} tipperCodeHash={:#x} executorWethWei={} maxAllowedWethWei={}",
+            boot.safety_config.owner_address,
+            boot.safety_config.executor_address,
+            preflight.owner_eth_balance_wei,
+            canonical_coinbase_tipper_codehash(),
+            preflight.executor_weth_balance_wei.unwrap_or(U256::ZERO),
+            preflight.max_executor_standing_weth_wei,
+        ));
+    } else if cfg.dry_run && cfg.broadcast_enabled {
+        return Err(
+            "Stage 6.5 live broadcast guard: contradictory dry_run=true and broadcast_enabled=true"
+                .to_string(),
+        );
+    }
+
     let l0_cfg = production_l0_pricing_config();
     let pricing_state_keys: BTreeMap<String, String> = boot
         .ready_report
@@ -11886,7 +12107,7 @@ pub fn build_production_runtime_components(
     // 6. Production `WaveSink` + concrete `Arc<UnifiedOpportunityEvaluator>` (with Claim provider +
     //    ColdProbeCompiler + C12.3B enriched `TouchIndex` & `StateStreamAddressIndex`).
     let built_sink =
-        build_production_wave_sink_with_env(cfg, boot, Arc::clone(&r2_overlay), &ProcessEnv)?;
+        build_production_wave_sink_with_env(cfg, boot, Arc::clone(&r2_overlay), env)?;
     let (evaluator, claim_provider_attached) = build_production_opportunity_evaluator_with_shared(
         cfg,
         boot,
@@ -13662,9 +13883,10 @@ mod tests {
         let owner_word_ok = format!("0x000000000000000000000000{}", hex::encode(anvil0_addr.as_slice()));
         let owner_word_bad = format!("0x000000000000000000000000{}", hex::encode(wrong_owner.as_slice()));
         let zero_word = format!("0x{}", "00".repeat(32));
-        let nonzero_word = format!("0x{}01", "00".repeat(31));
+        // 0.02 WETH = 20_000_000_000_000_000 wei (> DEFAULT_MAX_EXECUTOR_STANDING_WETH_WEI = 0.01 WETH).
+        let nonzero_word = format!("0x{:064x}", 20_000_000_000_000_000u128);
 
-        // Fault injection flags: 0=all ok, 1=wrong owner, 2=empty tipper code, 3=standing balance>0, 4=nonce RPC err, 5=wallet cap exceeded
+        // Fault injection flags: 0=all ok, 1=wrong owner, 2=empty tipper code, 3=WETH standing balance>ceiling, 4=nonce RPC err, 5=wallet cap exceeded
         let fault_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
         let fm = Arc::clone(&fault_mode);
         let tipper_hex_bg = tipper_hex.clone();
@@ -14163,9 +14385,12 @@ mod tests {
         );
         let zero_word = format!("0x{}", "00".repeat(32));
         let nonzero_word = format!("0x{}09", "00".repeat(31));
+        let excess_weth_word = format!("0x{:064x}", 20_000_000_000_000_000u128);
+        let weth_hex = format!("{WETH_ADDRESS:#x}");
 
         // Create 12 distinct funding + settlement tokens (strictly > 8!). Token #11 (index 10)
-        // is `0x...000b`; verify it is inspected and fails closed when non-zero!
+        // is `0x...000b`; verify ALL 12 tokens are inspected for baseline audit without false
+        // fail-closed on non-WETH dust, while WETH > 0.01 WETH fails closed!
         let extra_tokens: Vec<Address> = (1u8..=11u8)
             .map(|i| {
                 let mut bytes = [0u8; 20];
@@ -14178,12 +14403,15 @@ mod tests {
 
         let head_block_atom = Arc::new(AtomicU64::new(26_708_683));
         let eleventh_nonzero = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let weth_excess = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let checked_tokens_log = Arc::new(Mutex::new(BTreeSet::<String>::new()));
 
         let hb_bg = Arc::clone(&head_block_atom);
         let nz_bg = Arc::clone(&eleventh_nonzero);
+        let wx_bg = Arc::clone(&weth_excess);
         let log_bg = Arc::clone(&checked_tokens_log);
         let eleventh_hex_bg = eleventh_token_hex.clone();
+        let weth_hex_bg = weth_hex.clone();
 
         let mock_rpc = MockLoopbackRpcServer::start(move |req| {
             let method = req.get("method").and_then(Value::as_str).unwrap_or("");
@@ -14204,8 +14432,13 @@ mod tests {
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
                             .insert(to.clone());
-                        let is_bad = nz_bg.load(Ordering::Acquire) && to == eleventh_hex_bg;
-                        let out = if is_bad { &nonzero_word } else { &zero_word };
+                        let out = if wx_bg.load(Ordering::Acquire) && to == weth_hex_bg {
+                            &excess_weth_word
+                        } else if nz_bg.load(Ordering::Acquire) && to == eleventh_hex_bg {
+                            &nonzero_word
+                        } else {
+                            &zero_word
+                        };
                         serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": out })
                     }
                 }
@@ -14305,25 +14538,26 @@ mod tests {
         let r2 = Arc::new(R2OverlayCoordinator::new(Arc::clone(&boot.snapshots)));
         let env = MapEnv::default().with("SEARCHER_PRIVATE_KEY", anvil0_pk);
 
-        // Part A: Token #11 (beyond the removed 8-token cap!) holds non-zero residual balance -> MUST fail closed!
-        let err_11th = match build_production_wave_sink_with_env(&cfg, &boot, Arc::clone(&r2), &env)
+        // Part A: Unswept WETH above 0.01 WETH ceiling MUST fail closed!
+        let err_weth = match build_production_wave_sink_with_env(&cfg, &boot, Arc::clone(&r2), &env)
         {
             Err(e) => e,
-            Ok(_) => panic!("P0-12: non-zero residual on 11th token MUST fail closed (no 8-token cap)"),
+            Ok(_) => panic!("P0-12: unswept WETH above 0.01 WETH ceiling MUST fail closed"),
         };
         assert!(
-            err_11th.contains("standing balance") && err_11th.contains(&eleventh_token_hex),
-            "expected standing balance failure on 11th token {eleventh_token_hex}, got: {err_11th}"
+            err_weth.contains("standing balance") && err_weth.contains(&weth_hex),
+            "expected standing balance failure on WETH {weth_hex}, got: {err_weth}"
         );
 
-        // Once all 12 tokens are zero -> succeeds AND inspects ALL 12 tokens!
-        eleventh_nonzero.store(false, Ordering::Release);
+        // Once WETH is within ceiling, non-WETH warm-slot dust on Token #11 (beyond the removed
+        // 8-token cap!) is transparently audited across ALL >= 12 tokens WITHOUT false fail-closed!
+        weth_excess.store(false, Ordering::Release);
         checked_tokens_log
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clear();
         let built1 = build_production_wave_sink_with_env(&cfg, &boot, Arc::clone(&r2), &env)
-            .expect("clean standing positions across all 12 tokens succeed");
+            .expect("WETH clean + non-WETH dust audited across all 12 tokens must succeed");
         let checked_count = checked_tokens_log
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -14332,6 +14566,14 @@ mod tests {
             checked_count >= 12,
             "P0-12: MUST inspect ALL >= 12 configured funding & settlement tokens (got {checked_count})"
         );
+        let live_log = fs::read_to_string(run_dir.join("live.log")).expect("read live.log");
+        assert!(
+            live_log.contains("[searcher/live-standing-audit]")
+                && live_log.contains("nonZeroOtherTokenCount=1")
+                && live_log.contains(&format!("{eleventh_token_hex}:9")),
+            "expected transparent [searcher/live-standing-audit] line for 11th token dust, got:\n{live_log}"
+        );
+        eleventh_nonzero.store(false, Ordering::Release);
 
         // Part B: Verify `bounded-session-state.json` was written with mode `0600` and initial bounds!
         let state_path = bounded_session_state_path(&run_dir);
@@ -21185,5 +21427,604 @@ mod tests {
         assert_bit_identical_to_full("block106_p5_resumed", tbl106.as_ref(), snap106.as_ref());
 
         let _ = std::fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn c12_dust_aware_standing_weth_ceiling_override_and_non_weth_audit() {
+        assert_eq!(
+            DEFAULT_MAX_EXECUTOR_STANDING_WETH_WEI,
+            U256::from(10_000_000_000_000_000u128),
+            "DEFAULT_MAX_EXECUTOR_STANDING_WETH_WEI must be exactly 0.01 WETH"
+        );
+
+        let anvil0_pk = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+        let anvil0_addr = derive_signer_address(anvil0_pk).expect("anvil0 addr");
+        let tipper_addr: Address = "0x1111111111111111111111111111111111111111"
+            .parse()
+            .expect("tipper");
+        let pinned_sha = "f455f6fd8ae18fac99ca4966c14bc75ece73e6ac0275ad1bda9408ad5e0af291";
+        let tipper_hex = format!(
+            "0x{}",
+            hex::encode(mev_submitter::COINBASE_TIPPER_RUNTIME_BYTES)
+        );
+        let owner_word_ok = format!(
+            "0x000000000000000000000000{}",
+            hex::encode(anvil0_addr.as_slice())
+        );
+
+        // Mainnet warm-slot dust tokens + unsolicited spam token + reverting ERC20 token.
+        let usdc_addr: Address = "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48"
+            .parse()
+            .expect("usdc");
+        let usdt_addr: Address = "0xdAC17F958D2ee523a2206206994597C13D831ec7"
+            .parse()
+            .expect("usdt");
+        let wbtc_addr: Address = "0x2260FAC5E5542a773Aa44fBCfeDf7C193bc2C599"
+            .parse()
+            .expect("wbtc");
+        let spam_addr: Address = "0x00e2b60000000000000000000000000000000001"
+            .parse()
+            .expect("spam");
+        let revert_non_weth_addr: Address = "0xb810ad0000000000000000000000000000000002"
+            .parse()
+            .expect("revert non-weth");
+
+        let weth_hex = format!("{WETH_ADDRESS:#x}");
+        let usdc_hex = format!("{usdc_addr:#x}");
+        let usdt_hex = format!("{usdt_addr:#x}");
+        let wbtc_hex = format!("{wbtc_addr:#x}");
+        let spam_hex = format!("{spam_addr:#x}");
+        let revert_hex = format!("{revert_non_weth_addr:#x}");
+
+        let weth_balance_wei = Arc::new(AtomicU64::new(5_970_000_000_000u64));
+        let fail_weth_rpc = Arc::new(AtomicBool::new(false));
+        let wb_bg = Arc::clone(&weth_balance_wei);
+        let fw_bg = Arc::clone(&fail_weth_rpc);
+        let weth_hex_bg = weth_hex.clone();
+        let usdc_hex_bg = usdc_hex.clone();
+        let usdt_hex_bg = usdt_hex.clone();
+        let wbtc_hex_bg = wbtc_hex.clone();
+        let spam_hex_bg = spam_hex.clone();
+        let revert_hex_bg = revert_hex.clone();
+
+        let mock_rpc = MockLoopbackRpcServer::start(move |req| {
+            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+            match method {
+                "eth_getBalance" => serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "result": "0x214e8348c4f0000" // 0.15 ETH
+                }),
+                "eth_call" => {
+                    let to = req["params"][0]["to"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let data = req["params"][0]["data"].as_str().unwrap_or("");
+                    if data.starts_with("0x8da5cb5b") {
+                        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": owner_word_ok })
+                    } else if to == weth_hex_bg {
+                        if fw_bg.load(Ordering::Acquire) {
+                            serde_json::json!({
+                                "jsonrpc": "2.0", "id": 1,
+                                "error": { "code": -32000, "message": "weth balanceOf rpc failure" }
+                            })
+                        } else {
+                            let wei = wb_bg.load(Ordering::Acquire);
+                            serde_json::json!({
+                                "jsonrpc": "2.0", "id": 1,
+                                "result": format!("0x{:064x}", wei)
+                            })
+                        }
+                    } else if to == usdc_hex_bg {
+                        serde_json::json!({
+                            "jsonrpc": "2.0", "id": 1,
+                            "result": format!("0x{:064x}", 1421u64)
+                        })
+                    } else if to == usdt_hex_bg {
+                        serde_json::json!({
+                            "jsonrpc": "2.0", "id": 1,
+                            "result": format!("0x{:064x}", 1453u64)
+                        })
+                    } else if to == wbtc_hex_bg {
+                        serde_json::json!({
+                            "jsonrpc": "2.0", "id": 1,
+                            "result": format!("0x{:064x}", 6u64)
+                        })
+                    } else if to == spam_hex_bg {
+                        serde_json::json!({
+                            "jsonrpc": "2.0", "id": 1,
+                            "result": format!("0x{:064x}", 999_999_999u64)
+                        })
+                    } else if to == revert_hex_bg {
+                        serde_json::json!({
+                            "jsonrpc": "2.0", "id": 1,
+                            "error": { "code": 3, "message": "execution reverted" }
+                        })
+                    } else {
+                        serde_json::json!({
+                            "jsonrpc": "2.0", "id": 1,
+                            "result": format!("0x{}", "00".repeat(32))
+                        })
+                    }
+                }
+                "eth_getCode" => serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "result": tipper_hex
+                }),
+                "eth_blockNumber" => serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "result": "0x197848b"
+                }),
+                "eth_getTransactionCount" => serde_json::json!({
+                    "jsonrpc": "2.0", "id": 1, "result": "0x0b"
+                }),
+                _ => serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": null}),
+            }
+        });
+
+        let venues_dir = selector_native_venues_dir();
+        let base_rt = build_synthetic_ready_runtime_with_propamm_and_claims(&venues_dir);
+        let mut custom_topology = base_rt.topology.clone();
+        custom_topology.funding_tokens = vec![
+            WETH_ADDRESS,
+            usdc_addr,
+            usdt_addr,
+            wbtc_addr,
+            spam_addr,
+            revert_non_weth_addr,
+        ];
+        let custom_rt = Arc::new(LoadedReadyRuntime {
+            topology: custom_topology,
+            catalog: base_rt.catalog.clone(),
+            touched_scopes: base_rt.touched_scopes.clone(),
+            touch_index: base_rt.touch_index.clone(),
+            verified_release_file_count: 1,
+            load_elapsed_ms: 1,
+        });
+
+        let run_dir = make_unique_temp_dir("c12_dust_aware_standing");
+        let rel_dir = run_dir.join("rel");
+        fs::create_dir_all(&rel_dir).expect("mkdir rel");
+        let sess_path = run_dir.join("session-armed.json");
+        fs::write(
+            &sess_path,
+            r#"{"sessionId":"sess-dust-001","maxBlocks":10,"maxSpendWei":"100000000000000000","expiresAtMs":4102444800000,"armed":true}"#,
+        )
+        .expect("write session");
+
+        let owner_hex = format!("{anvil0_addr:#x}");
+        let tipper_str = format!("{tipper_addr:#x}");
+        let cli = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            run_dir.to_str().expect("utf8"),
+            "--broadcast",
+            "--confirm-stage65-broadcast",
+            "--release-dir",
+            rel_dir.to_str().expect("utf8"),
+            "--expected-release-sha256",
+            pinned_sha,
+            "--botvm-owner",
+            owner_hex.as_str(),
+            "--coinbase-tipper",
+            tipper_str.as_str(),
+            "--rpc-url",
+            mock_rpc.url.as_str(),
+            "--channels",
+            "builder-bundle",
+            "--bounded-live-session",
+            sess_path.to_str().expect("utf8"),
+        ])
+        .expect("parse broadcast cli");
+        let cfg = match cli.command {
+            Command::Live(args) => resolve_live_config(&args, &MapEnv::default()).expect("cfg"),
+            _ => unreachable!(),
+        };
+        let ready_provider = SyntheticReadyProvider { runtime: custom_rt };
+        let selector_provider = SyntheticSelectorProvider { venues_dir };
+        let boot = bootstrap_ready_and_telemetry(&cfg, &ready_provider, &selector_provider)
+            .expect("bootstrap");
+        let r2 = Arc::new(R2OverlayCoordinator::new(Arc::clone(&boot.snapshots)));
+        let env_default = MapEnv::default().with("SEARCHER_PRIVATE_KEY", anvil0_pk);
+
+        // (a) & (d): Mainnet WETH warm-slot dust (`5_970_000_000_000 wei`) + non-WETH dust/spam/revert
+        // tokens PASS default `0.01 WETH` ceiling and emit ONE transparent `[searcher/live-standing-audit]` line!
+        weth_balance_wei.store(5_970_000_000_000u64, Ordering::Release);
+        let built_dust =
+            build_production_wave_sink_with_env(&cfg, &boot, Arc::clone(&r2), &env_default)
+                .expect("5_970_000_000_000 wei WETH warm-slot dust + non-WETH spam must pass");
+        assert_eq!(built_dust.synced_onchain_nonce, Some(11));
+
+        let live_log = fs::read_to_string(run_dir.join("live.log")).expect("read live.log");
+        let audit_lines: Vec<&str> = live_log
+            .lines()
+            .filter(|l| l.contains("[searcher/live-standing-audit]"))
+            .collect();
+        assert_eq!(
+            audit_lines.len(),
+            1,
+            "must emit exactly ONE [searcher/live-standing-audit] line, got: {audit_lines:?}"
+        );
+        let audit_line = audit_lines[0];
+        assert!(
+            audit_line.contains("wethWei=5970000000000")
+                && audit_line.contains("maxAllowedWethWei=10000000000000000")
+                && audit_line.contains("nonZeroOtherTokenCount=4")
+                && audit_line.contains("auditErrorCount=1")
+                && audit_line.contains(&format!("{usdc_hex}:1421"))
+                && audit_line.contains(&format!("{usdt_hex}:1453"))
+                && audit_line.contains(&format!("{wbtc_hex}:6"))
+                && audit_line.contains(&format!("{spam_hex}:999999999")),
+            "unexpected standing audit line: {audit_line}"
+        );
+
+        // Exact ceiling (`10_000_000_000_000_000 wei` = 0.01 WETH) also passes.
+        weth_balance_wei.store(10_000_000_000_000_000u64, Ordering::Release);
+        build_production_wave_sink_with_env(&cfg, &boot, Arc::clone(&r2), &env_default)
+            .expect("exact 0.01 WETH ceiling must pass");
+
+        // (b) WETH 1 wei above ceiling (`10_000_000_000_000_001 wei`) FAILS CLOSED!
+        weth_balance_wei.store(10_000_000_000_000_001u64, Ordering::Release);
+        let err_above =
+            match build_production_wave_sink_with_env(&cfg, &boot, Arc::clone(&r2), &env_default) {
+                Err(e) => e,
+                Ok(_) => panic!("WETH above 0.01 WETH ceiling must fail closed"),
+            };
+        assert!(
+            err_above.contains("standing balance")
+                && err_above.contains("10000000000000001")
+                && err_above.contains("10000000000000000")
+                && err_above.contains(&weth_hex),
+            "unexpected above-ceiling error: {err_above}"
+        );
+
+        // WETH RPC failure itself MUST STILL FAIL CLOSED!
+        weth_balance_wei.store(0u64, Ordering::Release);
+        fail_weth_rpc.store(true, Ordering::Release);
+        let err_weth_rpc =
+            match build_production_wave_sink_with_env(&cfg, &boot, Arc::clone(&r2), &env_default) {
+                Err(e) => e,
+                Ok(_) => panic!("WETH balanceOf RPC failure must fail closed"),
+            };
+        assert!(
+            err_weth_rpc.contains("standing balance") && err_weth_rpc.contains(&weth_hex),
+            "unexpected WETH RPC error: {err_weth_rpc}"
+        );
+        fail_weth_rpc.store(false, Ordering::Release);
+
+        // (c) `SEARCHER_MAX_EXECUTOR_WETH_ETH=0` restores strict `0 wei` WETH fail-closed!
+        let env_strict_zero = MapEnv::default()
+            .with("SEARCHER_PRIVATE_KEY", anvil0_pk)
+            .with("SEARCHER_MAX_EXECUTOR_WETH_ETH", "0");
+        weth_balance_wei.store(5_970_000_000_000u64, Ordering::Release);
+        let err_zero_dust = match build_production_wave_sink_with_env(
+            &cfg,
+            &boot,
+            Arc::clone(&r2),
+            &env_strict_zero,
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("SEARCHER_MAX_EXECUTOR_WETH_ETH=0 must reject 5_970_000_000_000 wei"),
+        };
+        assert!(
+            err_zero_dust.contains("standing balance")
+                && err_zero_dust.contains("5970000000000")
+                && err_zero_dust.contains("ceiling 0 wei"),
+            "unexpected strict-zero error: {err_zero_dust}"
+        );
+
+        weth_balance_wei.store(1u64, Ordering::Release);
+        assert!(
+            build_production_wave_sink_with_env(&cfg, &boot, Arc::clone(&r2), &env_strict_zero)
+                .is_err(),
+            "SEARCHER_MAX_EXECUTOR_WETH_ETH=0 must reject even 1 wei WETH"
+        );
+
+        weth_balance_wei.store(0u64, Ordering::Release);
+        build_production_wave_sink_with_env(&cfg, &boot, Arc::clone(&r2), &env_strict_zero)
+            .expect("SEARCHER_MAX_EXECUTOR_WETH_ETH=0 must pass when WETH == 0 wei");
+
+        // Malformed `SEARCHER_MAX_EXECUTOR_WETH_ETH` MUST fail closed.
+        for bad in ["-0.01", "abc", ".", "1.2.3", "0.0000000000000000001"] {
+            let env_bad = MapEnv::default()
+                .with("SEARCHER_PRIVATE_KEY", anvil0_pk)
+                .with("SEARCHER_MAX_EXECUTOR_WETH_ETH", bad);
+            assert!(
+                build_production_wave_sink_with_env(&cfg, &boot, Arc::clone(&r2), &env_bad)
+                    .is_err(),
+                "malformed SEARCHER_MAX_EXECUTOR_WETH_ETH='{bad}' must fail closed"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn c12_live_broadcast_preflight_fails_fast_before_cold_start_and_preserves_post_cold_start_anchoring()
+    {
+        let anvil0_pk = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80";
+        let wrong_pk = "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d";
+        let anvil0_addr = derive_signer_address(anvil0_pk).expect("anvil0 addr");
+        let tipper_addr: Address = "0x1111111111111111111111111111111111111111"
+            .parse()
+            .expect("tipper");
+        let pinned_sha = "f455f6fd8ae18fac99ca4966c14bc75ece73e6ac0275ad1bda9408ad5e0af291";
+        let tipper_hex = format!(
+            "0x{}",
+            hex::encode(mev_submitter::COINBASE_TIPPER_RUNTIME_BYTES)
+        );
+        let owner_word_ok = format!(
+            "0x000000000000000000000000{}",
+            hex::encode(anvil0_addr.as_slice())
+        );
+
+        // Fault modes: 0=all ok (5_970_000_000_000 wei WETH dust), 1=low owner ETH (< 0.1 ETH),
+        // 2=bad tipper bytecode, 3=WETH above 0.01 WETH ceiling.
+        let fault_mode = Arc::new(std::sync::atomic::AtomicU8::new(0));
+        let block_number_calls = Arc::new(AtomicU64::new(0));
+        let nonce_calls = Arc::new(AtomicU64::new(0));
+
+        let fm_bg = Arc::clone(&fault_mode);
+        let bn_bg = Arc::clone(&block_number_calls);
+        let nc_bg = Arc::clone(&nonce_calls);
+        let weth_hex_bg = format!("{WETH_ADDRESS:#x}");
+
+        let mock_rpc = MockLoopbackRpcServer::start(move |req| {
+            let mode = fm_bg.load(Ordering::Acquire);
+            let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+            match method {
+                "eth_getBalance" => {
+                    let bal_hex = if mode == 1 {
+                        "0xb1a2bc2ec50000" // 0.05 ETH (< 0.1 ETH min_owner_eth_balance_wei)
+                    } else {
+                        "0x214e8348c4f0000" // 0.15 ETH
+                    };
+                    serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": bal_hex })
+                }
+                "eth_call" => {
+                    let to = req["params"][0]["to"]
+                        .as_str()
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    let data = req["params"][0]["data"].as_str().unwrap_or("");
+                    if data.starts_with("0x8da5cb5b") {
+                        serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": owner_word_ok })
+                    } else if to == weth_hex_bg {
+                        let wei: u128 = if mode == 3 {
+                            10_000_000_000_000_001
+                        } else {
+                            5_970_000_000_000
+                        };
+                        serde_json::json!({
+                            "jsonrpc": "2.0", "id": 1,
+                            "result": format!("0x{:064x}", wei)
+                        })
+                    } else {
+                        serde_json::json!({
+                            "jsonrpc": "2.0", "id": 1,
+                            "result": format!("0x{}", "00".repeat(32))
+                        })
+                    }
+                }
+                "eth_getCode" => {
+                    let out = if mode == 2 { "0x6000" } else { tipper_hex.as_str() };
+                    serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": out })
+                }
+                "eth_blockNumber" => {
+                    bn_bg.fetch_add(1, Ordering::Relaxed);
+                    serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": "0x197848b" })
+                }
+                "eth_getTransactionCount" => {
+                    nc_bg.fetch_add(1, Ordering::Relaxed);
+                    serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": "0x2a" })
+                }
+                _ => serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": null}),
+            }
+        });
+
+        let run_dir = make_unique_temp_dir("c12_preflight_fast_fail");
+        let rel_dir = run_dir.join("rel");
+        fs::create_dir_all(&rel_dir).expect("mkdir rel");
+        let sess_path = run_dir.join("session-armed.json");
+        fs::write(
+            &sess_path,
+            r#"{"sessionId":"sess-preflight-001","maxBlocks":10,"maxSpendWei":"100000000000000000","expiresAtMs":4102444800000,"armed":true}"#,
+        )
+        .expect("write session");
+
+        let owner_hex = format!("{anvil0_addr:#x}");
+        let tipper_str = format!("{tipper_addr:#x}");
+
+        // Part 1: `--fresh-prices` WITHOUT `--mdbx-path` -> Step 1 (`build_shared_revm_core`) would
+        // return a `P0-01` error if reached. Every Step 0 preflight failure MUST abort BEFORE Step 1
+        // and BEFORE `seed_initial_quote_overlay` with ZERO `eth_blockNumber`/`eth_getTransactionCount`
+        // calls and ZERO `bounded-session-state.json` created!
+        let cli_fresh = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            run_dir.to_str().expect("utf8"),
+            "--broadcast",
+            "--confirm-stage65-broadcast",
+            "--fresh-prices",
+            "--release-dir",
+            rel_dir.to_str().expect("utf8"),
+            "--expected-release-sha256",
+            pinned_sha,
+            "--botvm-owner",
+            owner_hex.as_str(),
+            "--coinbase-tipper",
+            tipper_str.as_str(),
+            "--rpc-url",
+            mock_rpc.url.as_str(),
+            "--channels",
+            "builder-bundle",
+            "--bounded-live-session",
+            sess_path.to_str().expect("utf8"),
+        ])
+        .expect("parse broadcast fresh cli");
+        let cfg_fresh = match cli_fresh.command {
+            Command::Live(args) => resolve_live_config(&args, &MapEnv::default()).expect("cfg"),
+            _ => unreachable!(),
+        };
+        let venues_dir = selector_native_venues_dir();
+        let ready_provider = SyntheticReadyProvider {
+            runtime: build_synthetic_ready_runtime_with_propamm_and_claims(&venues_dir),
+        };
+        let selector_provider = SyntheticSelectorProvider {
+            venues_dir: venues_dir.clone(),
+        };
+        let boot_fresh =
+            bootstrap_ready_and_telemetry(&cfg_fresh, &ready_provider, &selector_provider)
+                .expect("bootstrap");
+
+        // 1a. Missing / wrong private key aborts in Step 0 BEFORE MDBX / cold-start!
+        let err_missing_pk = match build_production_runtime_components_with_env(
+            &cfg_fresh,
+            &boot_fresh,
+            &MapEnv::default(),
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("missing private key must fail fast in preflight"),
+        };
+        assert!(
+            err_missing_pk.contains("SEARCHER_PRIVATE_KEY") && !err_missing_pk.contains("P0-01"),
+            "expected preflight signer error before Step 1/cold-start, got: {err_missing_pk}"
+        );
+
+        let err_wrong_pk = match build_production_runtime_components_with_env(
+            &cfg_fresh,
+            &boot_fresh,
+            &MapEnv::default().with("SEARCHER_PRIVATE_KEY", wrong_pk),
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("mismatched private key must fail fast in preflight"),
+        };
+        assert!(
+            err_wrong_pk.contains("derived signer") && !err_wrong_pk.contains("P0-01"),
+            "expected preflight signer mismatch before Step 1/cold-start, got: {err_wrong_pk}"
+        );
+
+        let env_ok = MapEnv::default().with("SEARCHER_PRIVATE_KEY", anvil0_pk);
+
+        // 1b. Owner ETH below floor aborts in Step 0 BEFORE MDBX / cold-start!
+        fault_mode.store(1, Ordering::Release);
+        let err_low_eth =
+            match build_production_runtime_components_with_env(&cfg_fresh, &boot_fresh, &env_ok) {
+                Err(e) => e,
+                Ok(_) => panic!("owner ETH below floor must fail fast in preflight"),
+            };
+        assert!(
+            err_low_eth.contains("envelope") && !err_low_eth.contains("P0-01"),
+            "expected preflight owner balance envelope error, got: {err_low_eth}"
+        );
+
+        // 1c. Bad coinbase tipper bytecode aborts in Step 0 BEFORE MDBX / cold-start!
+        fault_mode.store(2, Ordering::Release);
+        let err_tipper =
+            match build_production_runtime_components_with_env(&cfg_fresh, &boot_fresh, &env_ok) {
+                Err(e) => e,
+                Ok(_) => panic!("bad tipper bytecode must fail fast in preflight"),
+            };
+        assert!(
+            err_tipper.contains("coinbase tipper") && !err_tipper.contains("P0-01"),
+            "expected preflight coinbase tipper error, got: {err_tipper}"
+        );
+
+        // 1d. Unswept WETH above 0.01 WETH ceiling aborts in Step 0 BEFORE MDBX / cold-start!
+        fault_mode.store(3, Ordering::Release);
+        let err_weth =
+            match build_production_runtime_components_with_env(&cfg_fresh, &boot_fresh, &env_ok) {
+                Err(e) => e,
+                Ok(_) => panic!("excess WETH standing balance must fail fast in preflight"),
+            };
+        assert!(
+            err_weth.contains("standing balance") && !err_weth.contains("P0-01"),
+            "expected preflight WETH standing balance error, got: {err_weth}"
+        );
+
+        // 1e. Valid preflight (with 5_970_000_000_000 wei WETH warm-slot dust) passes Step 0 and
+        // reaches Step 1 (`P0-01`) WITHOUT calling `eth_blockNumber` or `eth_getTransactionCount`
+        // or writing `bounded-session-state.json`!
+        fault_mode.store(0, Ordering::Release);
+        let err_reaches_step1 =
+            match build_production_runtime_components_with_env(&cfg_fresh, &boot_fresh, &env_ok) {
+                Err(e) => e,
+                Ok(_) => panic!("without MDBX, Step 1 should fail with P0-01 after passing Step 0"),
+            };
+        assert!(
+            err_reaches_step1.contains("P0-01"),
+            "valid preflight must proceed cleanly to Step 1 (P0-01), got: {err_reaches_step1}"
+        );
+        assert_eq!(
+            block_number_calls.load(Ordering::Relaxed),
+            0,
+            "Step 0 preflight MUST NOT call eth_blockNumber or anchor session bounds before cold-start"
+        );
+        assert_eq!(
+            nonce_calls.load(Ordering::Relaxed),
+            0,
+            "Step 0 preflight MUST NOT sync pending nonce before cold-start"
+        );
+        assert!(
+            !bounded_session_state_path(&run_dir).exists(),
+            "Step 0 preflight MUST NOT create bounded-session-state.json before cold-start"
+        );
+
+        // Part 2: With `--no-fresh-prices`, full assembly runs Step 0 preflight -> cold-start ->
+        // Step 6 `build_production_wave_sink_with_env` anchoring nonce & bounded session AFTER cold-start!
+        let run_dir_full = run_dir.join("full");
+        fs::create_dir_all(&run_dir_full).expect("mkdir full");
+        let cli_full = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--run-dir",
+            run_dir_full.to_str().expect("utf8"),
+            "--broadcast",
+            "--confirm-stage65-broadcast",
+            "--no-fresh-prices",
+            "--release-dir",
+            rel_dir.to_str().expect("utf8"),
+            "--expected-release-sha256",
+            pinned_sha,
+            "--botvm-owner",
+            owner_hex.as_str(),
+            "--coinbase-tipper",
+            tipper_str.as_str(),
+            "--rpc-url",
+            mock_rpc.url.as_str(),
+            "--channels",
+            "builder-bundle",
+            "--bounded-live-session",
+            sess_path.to_str().expect("utf8"),
+        ])
+        .expect("parse broadcast no-fresh cli");
+        let cfg_full = match cli_full.command {
+            Command::Live(args) => resolve_live_config(&args, &MapEnv::default()).expect("cfg"),
+            _ => unreachable!(),
+        };
+        let boot_full =
+            bootstrap_ready_and_telemetry(&cfg_full, &ready_provider, &selector_provider)
+                .expect("bootstrap full");
+        let components = build_production_runtime_components_with_env(&cfg_full, &boot_full, &env_ok)
+            .expect("full runtime components succeed with warm-slot WETH dust");
+        assert_eq!(components.synced_onchain_nonce, Some(42));
+        assert_eq!(block_number_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(nonce_calls.load(Ordering::Relaxed), 1);
+        assert!(bounded_session_state_path(&run_dir_full).is_file());
+        let full_log = fs::read_to_string(run_dir_full.join("live.log")).expect("read full log");
+        let preflight_pos = full_log
+            .find("[searcher/live-broadcast-preflight] status=ok")
+            .expect("preflight log present");
+        let audit_pos = full_log
+            .find("[searcher/live-standing-audit]")
+            .expect("standing audit log present");
+        let safety_pos = full_log
+            .find("[searcher/live-broadcast-safety]")
+            .expect("broadcast safety log present");
+        assert!(
+            preflight_pos < audit_pos && audit_pos < safety_pos,
+            "expected log order preflight < standing-audit < broadcast-safety, got:\n{full_log}"
+        );
+
+        let _ = fs::remove_dir_all(&run_dir);
     }
 }

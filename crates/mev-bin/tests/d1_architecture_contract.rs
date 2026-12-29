@@ -1491,7 +1491,8 @@ fn g05_production_assembly_l0_002weth_r2_revm_multihop_coldstart_and_fail_closed
         alloy_primitives::hex::encode(wrong_owner.as_slice())
     );
     let zero_word = format!("0x{}", "00".repeat(32));
-    let nonzero_word = format!("0x{}05", "00".repeat(31));
+    // 0.02 WETH = 20_000_000_000_000_000 wei (> DEFAULT_MAX_EXECUTOR_STANDING_WETH_WEI = 0.01 WETH).
+    let nonzero_word = format!("0x{:064x}", 20_000_000_000_000_000u128);
 
     let fault_mode = Arc::new(AtomicU8::new(0));
     let fm_bg = Arc::clone(&fault_mode);
