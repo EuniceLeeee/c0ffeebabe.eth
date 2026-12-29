@@ -4803,7 +4803,9 @@ mod tests {
             assert_eq!(budget.reserved_wei(), U256::ZERO);
             assert_eq!(followup.snapshot().total_submitted, 1);
 
-            let next_cand = sample_candidate("c10:nb:timeout:next", 302, now_ms);
+            let mut next_cand = sample_candidate("c10:nb:timeout:next", 302, now_ms);
+            next_cand.target_block += 1;
+            next_cand.parent_block += 1;
             assert_eq!(
                 sink.allocate_nonce_for_candidate(&next_cand)
                     .expect("next nonce"),
@@ -4855,7 +4857,9 @@ mod tests {
             assert_eq!(budget.reserved_wei(), U256::ZERO);
             assert_eq!(followup.snapshot().total_submitted, 1);
 
-            let next_cand = sample_candidate("c10:nb:http503:next", 304, now_ms);
+            let mut next_cand = sample_candidate("c10:nb:http503:next", 304, now_ms);
+            next_cand.target_block += 1;
+            next_cand.parent_block += 1;
             assert_eq!(
                 sink.allocate_nonce_for_candidate(&next_cand)
                     .expect("next nonce"),
@@ -4871,7 +4875,9 @@ mod tests {
         let clock = VirtualClock::new(now_ms);
         let cand1 = sample_candidate("c10:nb:cap:w1", 401, now_ms);
         let cand2 = sample_candidate("c10:nb:cap:w2", 402, now_ms);
-        let cand3 = sample_candidate("c10:nb:cap:w3", 403, now_ms);
+        let mut cand3 = sample_candidate("c10:nb:cap:w3", 403, now_ms);
+        cand3.target_block += 1;
+        cand3.parent_block += 1;
         let initial_remaining = U256::from(50_000_000_000_000_000u128);
         let relay = DelayedMockRelay::start(
             Duration::from_millis(250),

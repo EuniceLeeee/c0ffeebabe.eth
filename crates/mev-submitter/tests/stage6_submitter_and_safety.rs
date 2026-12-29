@@ -1622,10 +1622,13 @@ fn astra_p0_12_fail_closed_live_broadcast_state_atomic_budget_and_mandatory_foll
     assert_eq!(budget.remaining_wei(), initial_budget - worst_gas);
     assert_eq!(budget.committed_wei(), worst_gas);
 
-    // Attempt 2: 200 OK accepted -> second worst_gas committed, trips followup spend cap!
+    // Attempt 2: 200 OK accepted on next target block -> distinct nonce/spend slot commits
+    // second worst_gas and trips followup spend cap!
     let mut c2 = cand.clone();
     c2.nonce = 0;
-    c2.logical_replacement_uuid = "state-stream:bombora:26708800-c".to_string();
+    c2.target_block = target_block + 1;
+    c2.parent_block = target_block;
+    c2.logical_replacement_uuid = format!("state-stream:bombora:{}-c", target_block + 1);
     let d2 = sink.submit_wave(&c2, &clock);
     assert_eq!(d2.kind, WaveDispositionKind::Submitted);
     assert_eq!(budget.committed_wei(), worst_gas * U256::from(2u64));
@@ -1637,7 +1640,9 @@ fn astra_p0_12_fail_closed_live_broadcast_state_atomic_budget_and_mandatory_foll
     // Attempt 3: blocked by tripped spend-cap circuit-breaker before any HTTP dispatch!
     let mut c3 = cand.clone();
     c3.nonce = 0;
-    c3.logical_replacement_uuid = "state-stream:bombora:26708800-d".to_string();
+    c3.target_block = target_block + 2;
+    c3.parent_block = target_block + 1;
+    c3.logical_replacement_uuid = format!("state-stream:bombora:{}-d", target_block + 2);
     let d3 = sink.submit_wave(&c3, &clock);
     assert_eq!(d3.kind, WaveDispositionKind::RejectedSafetyGuard);
     assert_eq!(srv.requests().len(), 3);
@@ -1709,15 +1714,19 @@ fn astra_p0_13_single_authority_nonce_manager_sync_auto_assign_replacement_and_r
         42
     );
 
-    // 4. Distinct logical UUID gets nonce 43 -> definite rejection recycles 43 cleanly!
+    // 4. Next target block gets sequential nonce 43 -> definite rejection recycles 43 cleanly!
     let mut c_rej = c_zero.clone();
-    c_rej.logical_replacement_uuid = format!("state-stream:bombora:{target_block}:other");
+    c_rej.target_block = target_block + 1;
+    c_rej.parent_block = target_block;
+    c_rej.logical_replacement_uuid = format!("state-stream:bombora:{}:other", target_block + 1);
     let d3 = sink.submit_wave(&c_rej, &clock);
     assert_eq!(d3.kind, WaveDispositionKind::ChannelError);
 
-    // Next fresh logical UUID reuses recycled 43 (zero nonce gap!)
+    // Next fresh logical UUID on that block reuses recycled 43 (zero nonce gap!)
     let mut c_reuse = c_zero.clone();
-    c_reuse.logical_replacement_uuid = format!("state-stream:bombora:{target_block}:fresh");
+    c_reuse.target_block = target_block + 1;
+    c_reuse.parent_block = target_block;
+    c_reuse.logical_replacement_uuid = format!("state-stream:bombora:{}:fresh", target_block + 1);
     let d4 = sink.submit_wave(&c_reuse, &clock);
     assert_eq!(d4.kind, WaveDispositionKind::Submitted);
     assert_eq!(
@@ -1732,19 +1741,30 @@ fn astra_p0_13_single_authority_nonce_manager_sync_auto_assign_replacement_and_r
     sink.on_tx_confirmed(43);
     sink.sync_onchain_nonce(100).expect("sync restart nonce 100");
     let mut c_restart = c_zero.clone();
-    c_restart.logical_replacement_uuid = format!("state-stream:bombora:{target_block}:restart");
+    c_restart.target_block = target_block + 2;
+    c_restart.parent_block = target_block + 1;
+    c_restart.logical_replacement_uuid = format!("state-stream:bombora:{}:restart", target_block + 2);
     assert_eq!(
         sink.allocate_nonce_for_candidate(&c_restart)
             .expect("allocate after restart sync"),
         100
     );
 
-    // 6. DryRunWaveSink also auto-allocates nonce == 0 via internal NonceManager!
+    // 6. DryRunWaveSink also auto-allocates nonce == 0 via internal NonceManager
+    //    (sharing 7 on same block and advancing to 8 on next target block)!
     let dry_sink = DryRunWaveSink::new(1, TEST_PK_ANVIL_0, make_live_safety_config(owner, false));
     dry_sink.sync_onchain_nonce(7).expect("dry sync");
     let d_dry1 = dry_sink.submit_wave(&c_zero, &clock);
     assert_eq!(d_dry1.kind, WaveDispositionKind::DryRunSignedReady);
     assert_eq!(dry_sink.active_orders()[0].nonce, 7);
+    let mut c_dry_same_block = c_zero.clone();
+    c_dry_same_block.logical_replacement_uuid = format!("state-stream:bombora:{target_block}:sibling");
+    assert_eq!(
+        dry_sink
+            .allocate_nonce_for_candidate(&c_dry_same_block)
+            .expect("same-block shared nonce"),
+        7
+    );
     let d_dry2 = dry_sink.submit_wave(&c_reuse, &clock);
     assert_eq!(d_dry2.kind, WaveDispositionKind::DryRunSignedReady);
     let nonces: Vec<u64> = dry_sink.active_orders().iter().map(|o| o.nonce).collect();
@@ -2075,8 +2095,10 @@ fn astra_p1_05_post_send_ambiguity_vs_definite_rejection_classification() {
     );
     assert_eq!(budget.committed_wei(), worst_gas);
 
-    // Case B: Connection reset after request sent -> RemoteOrderUnknown!
+    // Case B: Connection reset after request sent (next block -> distinct nonce 51) -> RemoteOrderUnknown!
     let mut cb = base_cand.clone();
+    cb.target_block = target_block + 1;
+    cb.parent_block = target_block;
     cb.logical_replacement_uuid = "state-stream:bombora:p105-reset".to_string();
     let db = sink.submit_wave(&cb, &clock);
     assert_eq!(db.kind, WaveDispositionKind::RemoteOrderUnknown);
@@ -2088,8 +2110,10 @@ fn astra_p1_05_post_send_ambiguity_vs_definite_rejection_classification() {
     );
     assert_eq!(budget.committed_wei(), worst_gas * U256::from(2u64));
 
-    // Case C: HTTP 503 ambiguity -> RemoteOrderUnknown!
+    // Case C: HTTP 503 ambiguity (next block -> distinct nonce 52) -> RemoteOrderUnknown!
     let mut cc = base_cand.clone();
+    cc.target_block = target_block + 2;
+    cc.parent_block = target_block + 1;
     cc.logical_replacement_uuid = "state-stream:bombora:p105-503".to_string();
     let dc = sink.submit_wave(&cc, &clock);
     assert_eq!(dc.kind, WaveDispositionKind::RemoteOrderUnknown);
@@ -2102,8 +2126,10 @@ fn astra_p1_05_post_send_ambiguity_vs_definite_rejection_classification() {
     assert_eq!(budget.committed_wei(), worst_gas * U256::from(3u64));
     assert_eq!(fu.snapshot().total_submitted, 3);
 
-    // Case D: HTTP 400 definite rejection -> ChannelError, budget refunded, nonce 53 recycled!
+    // Case D: HTTP 400 definite rejection (next block -> nonce 53) -> ChannelError, budget refunded, nonce 53 recycled!
     let mut cd = base_cand.clone();
+    cd.target_block = target_block + 3;
+    cd.parent_block = target_block + 2;
     cd.logical_replacement_uuid = "state-stream:bombora:p105-400".to_string();
     let dd = sink.submit_wave(&cd, &clock);
     assert_eq!(dd.kind, WaveDispositionKind::ChannelError);
@@ -2116,6 +2142,8 @@ fn astra_p1_05_post_send_ambiguity_vs_definite_rejection_classification() {
     );
     assert_eq!(
         sink.allocate_nonce_for_candidate(&WaveCandidate {
+            target_block: target_block + 3,
+            parent_block: target_block + 2,
             logical_replacement_uuid: "state-stream:bombora:p105-next".to_string(),
             ..base_cand.clone()
         })
@@ -2205,9 +2233,9 @@ fn astra_r2_p0_13_cancel_rpc_error_never_returns_revoked_and_reconcile_onchain_h
     .with_safety_state(make_armed_runtime_state(owner, now_ms, target_block));
     sink.sync_onchain_nonce(100).expect("sync nonce 100");
 
-    // Submit 3 waves:
+    // Submit 3 waves across distinct target blocks:
     // - w1: nonce 100, target_block 26_708_910 (will have cancel rejected, then confirmed on-chain!)
-    // - w2: nonce 101, target_block 26_708_910 (will age out / drop on head 26_708_910!)
+    // - w2: nonce 101, target_block 26_708_911 (will age out / drop on head 26_708_911!)
     // - w3: nonce 102, target_block 26_708_912 (future block, stays active!)
     let mut w1 = make_candidate(target_block, now_ms);
     w1.nonce = 0;
@@ -2215,7 +2243,7 @@ fn astra_r2_p0_13_cancel_rpc_error_never_returns_revoked_and_reconcile_onchain_h
     let d1 = sink.submit_wave(&w1, &clock);
     assert_eq!(d1.kind, WaveDispositionKind::Submitted);
 
-    let mut w2 = make_candidate(target_block, now_ms);
+    let mut w2 = make_candidate(target_block + 1, now_ms);
     w2.nonce = 0;
     w2.logical_replacement_uuid = "state-stream:bombora:p013-w2".to_string();
     let d2 = sink.submit_wave(&w2, &clock);
@@ -2270,15 +2298,15 @@ fn astra_r2_p0_13_cancel_rpc_error_never_returns_revoked_and_reconcile_onchain_h
     );
     assert!(sink.active_order(&w1.logical_replacement_uuid).is_some());
 
-    // 3. On-chain reconciliation at head_block = 26_708_910, onchain_pending_nonce = 101:
+    // 3. On-chain reconciliation at head_block = 26_708_911, onchain_pending_nonce = 101:
     //    - w1 (nonce 100 < 101) -> confirmed!
     //    - w2 (nonce 101 >= 101, target_block <= head) -> dropped aged, nonce 101 reclaimed!
     //    - w3 (nonce 102, target_block 26_708_912 > head) -> remains active!
     let updated_bal = U256::from(900_000_000_000_000_000u128); // 0.9 ETH (above 0.2 ETH floor)
     let summary = sink
-        .reconcile_onchain_head(target_block, 101, updated_bal, now_ms + 1_000)
+        .reconcile_onchain_head(target_block + 1, 101, updated_bal, now_ms + 1_000)
         .expect("reconcile_onchain_head");
-    assert_eq!(summary.head_block, target_block);
+    assert_eq!(summary.head_block, target_block + 1);
     assert_eq!(summary.synced_onchain_pending_nonce, 101);
     assert_eq!(summary.confirmed_orders.len(), 1);
     assert_eq!(
@@ -2313,7 +2341,7 @@ fn astra_r2_p0_13_cancel_rpc_error_never_returns_revoked_and_reconcile_onchain_h
     assert_eq!(snap.total_submitted, 3);
     assert_eq!(snap.total_reconciled_confirmed, 1);
     assert_eq!(snap.total_not_included, 1);
-    assert_eq!(snap.last_reconciled_head_block, target_block);
+    assert_eq!(snap.last_reconciled_head_block, target_block + 1);
     assert_eq!(snap.latest_balance_wei, Some(updated_bal));
     assert!(snap.tripped_reason.is_none());
 

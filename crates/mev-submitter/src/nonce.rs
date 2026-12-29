@@ -51,28 +51,6 @@ struct InFlightDispatchRecord {
     cancel_gen: u32,
 }
 
-/// Normalizes a stream name for same-block shared-nonce slot tracking.
-#[inline]
-fn normalized_stream_nonce_key(stream_name: &str) -> String {
-    stream_name.trim().to_ascii_lowercase()
-}
-
-/// Returns `true` when `(stream_key, logical_replacement_uuid)` identifies a mutually-exclusive
-/// same-block competing bundle (e.g. Victim Pass A `victim:...`, PropAMM Pass B `...:overlay:...`,
-/// or competing `public-mempool` victims) that MUST share `block_shared_nonce` even within the
-/// same `stream_name` (`C13.3`).
-#[inline]
-fn is_mutually_exclusive_same_block_candidate(
-    stream_key: &str,
-    logical_replacement_uuid: &str,
-) -> bool {
-    if matches!(stream_key, "public-mempool" | "public_mempool" | "mempool") {
-        return true;
-    }
-    let u = logical_replacement_uuid.trim().to_ascii_lowercase();
-    u.starts_with("victim:") || u.starts_with("overlay:") || u.contains(":overlay:")
-}
-
 /// Deterministic nonce & replacement-slot coordinator (`#![forbid(unsafe_code)]`, `P0-13`).
 #[derive(Debug, Default)]
 pub struct SubmitterOrderState {
@@ -89,15 +67,11 @@ pub struct SubmitterOrderState {
     /// Pinned nonce per `(signer, target_block, logical_replacement_uuid)` so Wave 2 replacement
     /// reuses the EXACT same nonce and can NEVER double-execute on-chain.
     pinned_nonces: BTreeMap<(Address, u64, String), u64>,
-    /// Shared executable base nonce per `(signer, target_block)` so mutually-exclusive competing
-    /// streams/sources targeting the SAME `target_block` (`titan-eu`, `bombora`, `block-scan`, etc.)
-    /// all share the same executable nonce (ZERO nonce gap!) rather than advancing `next_nonce`
-    /// across sibling streams.
+    /// Shared executable base nonce per `(signer, target_block)` so ALL auto-nonce
+    /// (`candidate.nonce == 0`) candidates targeting the SAME `(signer, target_block)`
+    /// unconditionally share the single block-pinned pending nonce (ZERO nonce gap!)
+    /// regardless of `stream_name` or logical UUID format.
     block_shared_nonce: BTreeMap<(Address, u64), u64>,
-    /// Primary logical UUID per `(signer, target_block, normalized_stream_name)` that claimed the
-    /// block's shared executable nonce. A second distinct logical UUID within the SAME stream on
-    /// the same block still receives sequential nonces.
-    block_stream_primary_uuid: BTreeMap<(Address, u64, String), String>,
     /// Currently in-flight live HTTP dispatches keyed by `(signer, target_block, logical_replacement_uuid)`.
     in_flight_dispatches: BTreeMap<(Address, u64, String), InFlightDispatchRecord>,
     /// Monotonic `cancel_gen` per `logical_replacement_uuid`.
@@ -172,8 +146,6 @@ impl SubmitterOrderState {
             .retain(|(s, _, _), n| *s != signer || *n >= onchain_pending_nonce);
         self.block_shared_nonce
             .retain(|(s, _), n| *s != signer || *n >= onchain_pending_nonce);
-        self.block_stream_primary_uuid
-            .retain(|(s, tb, _), _| *s != signer || self.block_shared_nonce.contains_key(&(*s, *tb)));
 
         let has_higher_in_flight = self
             .in_flight_nonces_by_signer
@@ -201,8 +173,6 @@ impl SubmitterOrderState {
         self.dropped_reusable_nonces_by_signer.remove(&signer);
         self.pinned_nonces.retain(|(s, _, _), _| *s != signer);
         self.block_shared_nonce.retain(|(s, _), _| *s != signer);
-        self.block_stream_primary_uuid
-            .retain(|(s, _, _), _| *s != signer);
         self.in_flight_dispatches.retain(|(s, _, _), _| *s != signer);
     }
 
@@ -240,44 +210,23 @@ impl SubmitterOrderState {
             .get(&signer)
             .copied()
             .unwrap_or(0);
-        let stream_key = normalized_stream_nonce_key(&candidate.stream_name);
 
-        // C13.1 P0-1 + C13.3: Mutually-exclusive competing bundles targeting the SAME
-        // `(signer, target_block)` (`candidate.nonce == 0`) MUST share the same block-pinned
-        // executable nonce rather than incrementing `next_nonce` across sibling streams or across
-        // mutually-exclusive same-stream victim / overlay passes (which causes 100% nonce-gap
-        // rejections when an earlier bundle does not land!).
-        if candidate.nonce == 0 && !stream_key.is_empty() {
+        // Module A (unconditional same-block shared nonce): Every bundle we submit contains ONLY
+        // ONE of our own transactions. Therefore for any `(signer, target_block)`, ALL auto-nonce
+        // (`candidate.nonce == 0`) candidates unconditionally share the single block-pinned
+        // executable `block_shared_nonce` regardless of `stream_name` or logical UUID format
+        // (including same-stream competing victims and `#c{cancel_gen}` cancel re-emits).
+        if candidate.nonce == 0 {
             if let Some(&shared_nonce) = self
                 .block_shared_nonce
                 .get(&(signer, candidate.target_block))
             {
-                let stream_slot = (signer, candidate.target_block, stream_key.clone());
-                let stream_already_claimed = self
-                    .block_stream_primary_uuid
-                    .get(&stream_slot)
-                    .is_some_and(|primary_uuid| {
-                        self.pinned_nonces.contains_key(&(
-                            signer,
-                            candidate.target_block,
-                            primary_uuid.clone(),
-                        ))
-                    });
-                let mutually_exclusive_same_block = is_mutually_exclusive_same_block_candidate(
-                    &stream_key,
-                    &candidate.logical_replacement_uuid,
-                );
-                if shared_nonce >= floor && (!stream_already_claimed || mutually_exclusive_same_block)
-                {
+                if shared_nonce >= floor {
                     self.in_flight_nonces_by_signer
                         .entry(signer)
                         .or_default()
                         .insert(shared_nonce);
                     self.pinned_nonces.insert(key, shared_nonce);
-                    if !stream_already_claimed {
-                        self.block_stream_primary_uuid
-                            .insert(stream_slot, candidate.logical_replacement_uuid.clone());
-                    }
                     return Ok(shared_nonce);
                 }
             }
@@ -299,13 +248,9 @@ impl SubmitterOrderState {
                         .or_default()
                         .insert(hole);
                     self.pinned_nonces.insert(key, hole);
-                    if candidate.nonce == 0 && !stream_key.is_empty() {
+                    if candidate.nonce == 0 {
                         self.block_shared_nonce
-                            .entry((signer, candidate.target_block))
-                            .or_insert(hole);
-                        self.block_stream_primary_uuid
-                            .entry((signer, candidate.target_block, stream_key))
-                            .or_insert_with(|| candidate.logical_replacement_uuid.clone());
+                            .insert((signer, candidate.target_block), hole);
                     }
                     return Ok(hole);
                 }
@@ -327,13 +272,9 @@ impl SubmitterOrderState {
             .or_default()
             .insert(chosen);
         self.pinned_nonces.insert(key, chosen);
-        if candidate.nonce == 0 && !stream_key.is_empty() {
+        if candidate.nonce == 0 {
             self.block_shared_nonce
-                .entry((signer, candidate.target_block))
-                .or_insert(chosen);
-            self.block_stream_primary_uuid
-                .entry((signer, candidate.target_block, stream_key))
-                .or_insert_with(|| candidate.logical_replacement_uuid.clone());
+                .insert((signer, candidate.target_block), chosen);
         }
         Ok(chosen)
     }
@@ -368,13 +309,11 @@ impl SubmitterOrderState {
             .retain(|(s, _, _), n| *s != signer || *n >= next_floor);
         self.block_shared_nonce
             .retain(|(s, _), n| *s != signer || *n >= next_floor);
-        self.block_stream_primary_uuid
-            .retain(|(s, tb, _), _| *s != signer || self.block_shared_nonce.contains_key(&(*s, *tb)));
     }
 
-    /// Releases a specific order's pinned/stream slot on definite pre-send abort or channel
-    /// rejection before delegating to [`Self::on_tx_dropped`], so a rejected sibling stream
-    /// cleans up its own slot without disturbing another active stream sharing the same nonce.
+    /// Releases a specific order's pinned slot on definite pre-send abort or channel rejection
+    /// before delegating to [`Self::on_tx_dropped`], so a rejected candidate cleans up its own
+    /// slot without disturbing another active candidate sharing the same block-pinned nonce.
     pub fn on_order_tx_dropped(
         &mut self,
         signer: Address,
@@ -391,9 +330,6 @@ impl SubmitterOrderState {
         if !uuid_still_active {
             self.pinned_nonces
                 .remove(&(signer, target_block, logical_replacement_uuid.to_string()));
-            self.block_stream_primary_uuid.retain(|(s, tb, _), u| {
-                !(*s == signer && *tb == target_block && u == logical_replacement_uuid)
-            });
         }
         let still_pinned_by_other = self
             .pinned_nonces
@@ -430,8 +366,6 @@ impl SubmitterOrderState {
             .retain(|(s, _, _), n| !(*s == signer && *n == nonce));
         self.block_shared_nonce
             .retain(|(s, _), n| !(*s == signer && *n == nonce));
-        self.block_stream_primary_uuid
-            .retain(|(s, tb, _), _| *s != signer || self.block_shared_nonce.contains_key(&(*s, *tb)));
 
         let floor = self
             .confirmed_floor_by_signer
@@ -766,8 +700,6 @@ impl SubmitterOrderState {
         }
 
         let removed = self.active_submitted.remove(logical_replacement_uuid);
-        self.block_stream_primary_uuid
-            .retain(|_, u| u != logical_replacement_uuid);
         (next_gen, removed)
     }
 
@@ -900,9 +832,6 @@ impl SubmitterOrderState {
             });
         self.block_shared_nonce
             .retain(|(s, tb), n| !(*s == signer && (*tb <= head_block || *n < onchain_pending_nonce)));
-        self.block_stream_primary_uuid.retain(|(s, tb, _), _| {
-            !(*s == signer && (*tb <= head_block || !self.block_shared_nonce.contains_key(&(*s, *tb))))
-        });
         let mut expired_pinned_nonces = Vec::new();
         self.pinned_nonces.retain(|(s, tb, _), n| {
             if *s == signer && *tb <= head_block {
@@ -961,8 +890,6 @@ impl SubmitterOrderState {
             .retain(|(_, tb, _), _| *tb > canonical_head_block);
         self.block_shared_nonce
             .retain(|(_, tb), _| *tb > canonical_head_block);
-        self.block_stream_primary_uuid
-            .retain(|(_, tb, _), _| *tb > canonical_head_block);
         self.in_flight_dispatches
             .retain(|(_, tb, _), _| *tb > canonical_head_block);
         before.saturating_sub(self.active_submitted.len())
@@ -1277,5 +1204,307 @@ mod tests {
         assert_eq!(miss.dropped_aged_orders.len(), 3);
         assert_eq!(miss.next_local_nonce, 720);
         assert!(st.active_orders().is_empty());
+    }
+
+    #[test]
+    fn module_a_arbitrary_distinct_uuids_same_stream_all_share_block_nonce() {
+        let streams = [
+            "titan-eu",
+            "mev-blocker",
+            "mev-share",
+            "public-mempool",
+            "",
+        ];
+        for (idx, stream_name) in streams.iter().enumerate() {
+            let signer = Address::repeat_byte(0x60 + idx as u8);
+            let mut st = SubmitterOrderState::new();
+            let base_nonce = 800 + (idx as u64) * 10;
+            st.sync_onchain_nonce(signer, base_nonce);
+            let tb = 26_741_000 + idx as u64;
+
+            // Arbitrary UUID formats with ZERO prefix assumptions (no `victim:` / `overlay:` prefix).
+            let mut c1 = make_test_candidate(tb, 1);
+            c1.stream_name = (*stream_name).to_string();
+            c1.logical_replacement_uuid = format!("arbitrary-alpha-{idx}");
+
+            let mut c2 = make_test_candidate(tb, 2);
+            c2.stream_name = (*stream_name).to_string();
+            c2.logical_replacement_uuid = format!("completely-unrelated-beta-{idx}");
+
+            let mut c3 = make_test_candidate(tb, 3);
+            c3.stream_name = (*stream_name).to_string();
+            c3.logical_replacement_uuid = format!("third-random-uuid-{idx}");
+
+            let n1 = st.try_allocate_nonce(signer, &c1, true).expect("c1");
+            let n2 = st.try_allocate_nonce(signer, &c2, true).expect("c2");
+            let n3 = st.try_allocate_nonce(signer, &c3, true).expect("c3");
+
+            assert_eq!(n1, base_nonce, "stream={stream_name:?} c1");
+            assert_eq!(
+                n2, base_nonce,
+                "stream={stream_name:?} c2 MUST unconditionally share nonce N={base_nonce} (NOT N+1)"
+            );
+            assert_eq!(
+                n3, base_nonce,
+                "stream={stream_name:?} c3 MUST unconditionally share nonce N={base_nonce} (NOT N+2)"
+            );
+            assert_eq!(st.next_nonce(signer), Some(base_nonce + 1));
+            assert_eq!(st.in_flight_nonces(signer), vec![base_nonce]);
+        }
+
+        // Cross-signer isolation on the exact same target_block: each signer gets its own N.
+        let signer_a = Address::repeat_byte(0x71);
+        let signer_b = Address::repeat_byte(0x72);
+        let mut st = SubmitterOrderState::new();
+        st.sync_onchain_nonce(signer_a, 10);
+        st.sync_onchain_nonce(signer_b, 99);
+        let tb = 26_741_100u64;
+        let mut ca = make_test_candidate(tb, 1);
+        ca.logical_replacement_uuid = "signer-iso-1".to_string();
+        let mut cb = make_test_candidate(tb, 2);
+        cb.logical_replacement_uuid = "signer-iso-2".to_string();
+        assert_eq!(st.try_allocate_nonce(signer_a, &ca, true).expect("a1"), 10);
+        assert_eq!(st.try_allocate_nonce(signer_b, &ca, true).expect("b1"), 99);
+        assert_eq!(st.try_allocate_nonce(signer_a, &cb, true).expect("a2"), 10);
+        assert_eq!(st.try_allocate_nonce(signer_b, &cb, true).expect("b2"), 99);
+    }
+
+    #[test]
+    fn module_a_cancel_and_reemit_cancel_gen_suffix_same_block_reuses_exact_nonce() {
+        let signer = Address::repeat_byte(0x81);
+        let mut st = SubmitterOrderState::new();
+        st.sync_onchain_nonce(signer, 900);
+        let tb = 26_742_000u64;
+
+        // 1. Confirmed cancel (`remote_unknown = false`) on `titan-eu` -> re-emit `#c1` and `#c2`
+        //    on the SAME `(signer, target_block)` MUST get exact nonce 900 (NEVER 901!).
+        let uuid_c0 = mev_contracts::format_logical_replacement_uuid("titan-eu", tb, 0);
+        let uuid_c1 = mev_contracts::format_logical_replacement_uuid("titan-eu", tb, 1);
+        let uuid_c2 = mev_contracts::format_logical_replacement_uuid("titan-eu", tb, 2);
+        assert!(uuid_c1.ends_with("#c1"));
+        assert!(uuid_c2.ends_with("#c2"));
+
+        let mut w0 = make_test_candidate(tb, 1);
+        w0.stream_name = "titan-eu".to_string();
+        w0.logical_replacement_uuid = uuid_c0.clone();
+        w0.cancel_gen = 0;
+
+        let n0 = st.try_allocate_nonce(signer, &w0, true).expect("w0");
+        assert_eq!(n0, 900);
+        st.record_confirmed_submission(
+            &w0,
+            "wire-c0".into(),
+            0,
+            1,
+            n0,
+            B256::repeat_byte(0x10),
+            WaveChannelKind::BuilderBundle,
+        );
+
+        let (gen1, removed0) = st.mark_revoked(&uuid_c0, 1, false);
+        assert_eq!(gen1, 1);
+        assert!(removed0.is_some());
+        assert!(st.active_order(&uuid_c0).is_none());
+
+        let mut w1 = make_test_candidate(tb, 2);
+        w1.stream_name = "titan-eu".to_string();
+        w1.logical_replacement_uuid = uuid_c1.clone();
+        w1.cancel_gen = 1;
+        let n1 = st.try_allocate_nonce(signer, &w1, true).expect("w1 #c1");
+        assert_eq!(
+            n1, 900,
+            "re-emitting #c1 after confirmed cancel on same block MUST reuse nonce N=900 (NEVER N+1)"
+        );
+        st.record_confirmed_submission(
+            &w1,
+            "wire-c1".into(),
+            1,
+            2,
+            n1,
+            B256::repeat_byte(0x11),
+            WaveChannelKind::BuilderBundle,
+        );
+
+        // 2. R-15 uncertain cancel (`remote_unknown = true`) on `#c1` -> re-emit `#c2` on the
+        //    SAME `(signer, target_block)` MUST STILL reuse exact nonce 900 (NEVER 901!).
+        let (gen2, kept1) = st.mark_revoked(&uuid_c1, 2, true);
+        assert_eq!(gen2, 2);
+        assert!(kept1.is_some_and(|o| o.remote_order_unknown));
+        assert!(st.active_order(&uuid_c1).is_some_and(|o| o.remote_order_unknown));
+
+        let mut w2 = make_test_candidate(tb, 3);
+        w2.stream_name = "titan-eu".to_string();
+        w2.logical_replacement_uuid = uuid_c2.clone();
+        w2.cancel_gen = 2;
+        let n2 = st.try_allocate_nonce(signer, &w2, true).expect("w2 #c2");
+        assert_eq!(
+            n2, 900,
+            "re-emitting #c2 after R-15 uncertain cancel on same block MUST reuse nonce N=900 (NEVER N+1)"
+        );
+        assert_eq!(st.next_nonce(signer), Some(901));
+
+        // 3. Cancel + explicit `on_order_tx_dropped` on a clean block (no other live candidate) ->
+        //    rolls back to N and `#c1` re-allocates exact N!
+        let signer2 = Address::repeat_byte(0x82);
+        st.sync_onchain_nonce(signer2, 950);
+        let tb2 = 26_742_010u64;
+        let ms_c0 = mev_contracts::format_logical_replacement_uuid("mev-share", tb2, 0);
+        let ms_c1 = mev_contracts::format_logical_replacement_uuid("mev-share", tb2, 1);
+
+        let mut m0 = make_test_candidate(tb2, 1);
+        m0.stream_name = "mev-share".to_string();
+        m0.logical_replacement_uuid = ms_c0.clone();
+        assert_eq!(st.try_allocate_nonce(signer2, &m0, true).expect("m0"), 950);
+        st.record_confirmed_submission(
+            &m0,
+            "wire-ms-0".into(),
+            0,
+            1,
+            950,
+            B256::repeat_byte(0x20),
+            WaveChannelKind::MevShare,
+        );
+        st.mark_revoked(&ms_c0, 1, false);
+        st.on_order_tx_dropped(signer2, tb2, &ms_c0, 950);
+        assert_eq!(st.next_nonce(signer2), Some(950));
+
+        let mut m1 = make_test_candidate(tb2, 2);
+        m1.stream_name = "mev-share".to_string();
+        m1.logical_replacement_uuid = ms_c1;
+        m1.cancel_gen = 1;
+        assert_eq!(
+            st.try_allocate_nonce(signer2, &m1, true).expect("m1 #c1"),
+            950,
+            "re-emitting #c1 after cancel + drop on same block MUST allocate exact N=950"
+        );
+    }
+
+    #[test]
+    fn module_a_on_order_tx_dropped_preserves_shared_nonce_until_last_pin_drops() {
+        let signer = Address::repeat_byte(0x83);
+        let mut st = SubmitterOrderState::new();
+        st.sync_onchain_nonce(signer, 1000);
+        let tb = 26_743_000u64;
+
+        let mut a = make_test_candidate(tb, 1);
+        a.stream_name = "mev-blocker".to_string();
+        a.logical_replacement_uuid = "blocker-order-a".to_string();
+
+        let mut b = make_test_candidate(tb, 2);
+        b.stream_name = "mev-blocker".to_string();
+        b.logical_replacement_uuid = "blocker-order-b".to_string();
+
+        let mut c = make_test_candidate(tb, 3);
+        c.stream_name = "mev-blocker".to_string();
+        c.logical_replacement_uuid = "blocker-order-c".to_string();
+
+        assert_eq!(st.try_allocate_nonce(signer, &a, true).expect("a"), 1000);
+        assert_eq!(st.try_allocate_nonce(signer, &b, true).expect("b"), 1000);
+
+        // Dropping `a` while `b` is still pinned MUST NOT release shared nonce 1000!
+        st.on_order_tx_dropped(signer, tb, &a.logical_replacement_uuid, 1000);
+        assert_eq!(st.next_nonce(signer), Some(1001));
+        assert_eq!(st.in_flight_nonces(signer), vec![1000]);
+        assert_eq!(st.try_allocate_nonce(signer, &c, true).expect("c"), 1000);
+
+        // Dropping `b` still leaves `c` pinned -> nonce 1000 stays protected.
+        st.on_order_tx_dropped(signer, tb, &b.logical_replacement_uuid, 1000);
+        assert_eq!(st.next_nonce(signer), Some(1001));
+        assert_eq!(st.in_flight_nonces(signer), vec![1000]);
+
+        // Dropping the last pinned candidate `c` cleanly rolls `next_nonce` back to 1000.
+        st.on_order_tx_dropped(signer, tb, &c.logical_replacement_uuid, 1000);
+        assert_eq!(st.next_nonce(signer), Some(1000));
+        assert!(st.in_flight_nonces(signer).is_empty());
+    }
+
+    #[test]
+    fn module_a_explicit_nonce_preserved_and_multi_block_advancement_clean() {
+        let signer = Address::repeat_byte(0x84);
+        let mut st = SubmitterOrderState::new();
+        st.sync_onchain_nonce(signer, 1100);
+        let tb1 = 26_744_000u64;
+        let tb2 = tb1 + 1;
+        let tb3 = tb1 + 2;
+
+        // 1. Explicit candidate.nonce > 0 does NOT reuse or clobber block_shared_nonce.
+        let mut auto1 = make_test_candidate(tb1, 1);
+        auto1.logical_replacement_uuid = "auto-tb1-a".to_string();
+        auto1.nonce = 0;
+        assert_eq!(st.try_allocate_nonce(signer, &auto1, true).expect("auto1"), 1100);
+
+        let mut explicit = make_test_candidate(tb1, 2);
+        explicit.logical_replacement_uuid = "explicit-tb1".to_string();
+        explicit.nonce = 1105;
+        assert_eq!(
+            st.try_allocate_nonce(signer, &explicit, true)
+                .expect("explicit"),
+            1105,
+            "explicit candidate.nonce > 0 must preserve explicit nonce behavior"
+        );
+
+        let mut auto2 = make_test_candidate(tb1, 3);
+        auto2.logical_replacement_uuid = "auto-tb1-b".to_string();
+        auto2.nonce = 0;
+        assert_eq!(
+            st.try_allocate_nonce(signer, &auto2, true).expect("auto2"),
+            1100,
+            "auto-nonce on tb1 must continue sharing block_shared_nonce 1100"
+        );
+
+        // 2. Multi-block advancement after on-chain confirmation via reconcile_onchain_head.
+        let mut st2 = SubmitterOrderState::new();
+        st2.sync_onchain_nonce(signer, 1200);
+
+        let mut b1_a = make_test_candidate(tb1, 1);
+        b1_a.stream_name = "titan-eu".to_string();
+        b1_a.logical_replacement_uuid = "tb1-titan-1".to_string();
+        let mut b1_b = make_test_candidate(tb1, 2);
+        b1_b.stream_name = "titan-eu".to_string();
+        b1_b.logical_replacement_uuid = "tb1-titan-2".to_string();
+
+        assert_eq!(st2.try_allocate_nonce(signer, &b1_a, true).expect("b1_a"), 1200);
+        assert_eq!(st2.try_allocate_nonce(signer, &b1_b, true).expect("b1_b"), 1200);
+        st2.record_confirmed_submission(
+            &b1_a,
+            "wire-b1-a".into(),
+            0,
+            1,
+            1200,
+            B256::repeat_byte(0x31),
+            WaveChannelKind::BuilderBundle,
+        );
+        st2.record_confirmed_submission(
+            &b1_b,
+            "wire-b1-b".into(),
+            0,
+            2,
+            1200,
+            B256::repeat_byte(0x32),
+            WaveChannelKind::BuilderBundle,
+        );
+
+        // Block tb1 confirms on-chain -> pending nonce advances from 1200 to 1201.
+        let rec1 = st2.reconcile_onchain_head(signer, tb1, 1201);
+        assert_eq!(rec1.confirmed_orders.len(), 2);
+        assert!(rec1.dropped_aged_orders.is_empty());
+        assert_eq!(rec1.next_local_nonce, 1201);
+
+        // Block tb2 cleanly allocates N+1 = 1201 (and shares 1201 across all tb2 candidates).
+        let mut b2_a = make_test_candidate(tb2, 3);
+        b2_a.stream_name = "mev-share".to_string();
+        b2_a.logical_replacement_uuid = "tb2-share-1".to_string();
+        let mut b2_b = make_test_candidate(tb2, 4);
+        b2_b.stream_name = "mev-share".to_string();
+        b2_b.logical_replacement_uuid = "tb2-share-2".to_string();
+        assert_eq!(st2.try_allocate_nonce(signer, &b2_a, true).expect("b2_a"), 1201);
+        assert_eq!(st2.try_allocate_nonce(signer, &b2_b, true).expect("b2_b"), 1201);
+
+        // Direct on_tx_confirmed(1201) + next target block tb3 cleanly advances to N+2 = 1202.
+        st2.on_tx_confirmed(signer, 1201);
+        let mut b3 = make_test_candidate(tb3, 5);
+        b3.stream_name = "mev-blocker".to_string();
+        b3.logical_replacement_uuid = "tb3-blocker-1".to_string();
+        assert_eq!(st2.try_allocate_nonce(signer, &b3, true).expect("b3"), 1202);
     }
 }
