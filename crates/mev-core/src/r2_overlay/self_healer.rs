@@ -4,7 +4,7 @@
 //! Standalone detached self-heal coordinator:
 //! - Owns the single authoritative Rust [`SingleLegSelfHealer`] preserving ALL live optimizations:
 //!   * `2,048` hard cap on cross-block `force_refresh_keys` with deterministic oldest-flagged eviction;
-//!   * `10 bps` silent drift detection strictly on pools absent from `block_touched_state_keys`;
+//!   * `2 bps` silent drift detection strictly on pools absent from `block_touched_state_keys`;
 //!   * Clean-block eviction (`5` clean blocks by default);
 //!   * Never killing proven-positive healthy pools in the current block;
 //!   * Same-block `is_authority_refresh` preservation of per-block self-heal state & epoch;
@@ -44,8 +44,13 @@ use crate::state_stream_journal::core::RecordedSelfHealFacts;
 pub const SELF_HEAL_FORCE_REFRESH_CAP: usize = SINGLE_LEG_SELF_HEAL_FORCE_REFRESH_CAP;
 /// Canonical alias for the bounded force-refresh cap (`2,048` cap).
 pub const FORCE_REFRESH_LIST_CAP: usize = SINGLE_LEG_SELF_HEAL_FORCE_REFRESH_CAP;
-/// Default silent-drift threshold (`10 bps`) for flagging untouched pools into `force_refresh`.
-pub const DEFAULT_SELF_HEAL_DRIFT_BPS: u64 = 10;
+/// Default silent-drift threshold (`2 bps`) for flagging drifted/untouched pools into `force_refresh`.
+pub const DEFAULT_SELF_HEAL_DRIFT_BPS: u64 = 2;
+/// Maximum relative principal deviation (`20%`) allowed when comparing a live non-WETH
+/// funding-prefix probe (`amount_in != base_quote.amount_in`) against the frozen L0 unit rate.
+/// Differences strictly above this guard stay classified as `principal_mismatch` to prevent large
+/// size jumps from being mistaken for pool drift due to AMM slippage (`R2-P0-2`).
+pub const DEFAULT_SELF_HEAL_PRINCIPAL_TOLERANCE_PCT: u64 = 20;
 /// Default number of consecutive clean blocks before evicting an edge from `force_refresh`.
 pub const DEFAULT_FORCE_REFRESH_CLEAN_BLOCKS_EVICT: u32 = 5;
 /// Default minimum spread (bps) for self-heal prioritization.
@@ -660,7 +665,7 @@ impl SingleLegSelfHealer {
                         checked = checked.saturating_add(1);
                         let dev =
                             compute_quote_deviation_bps(prev.amount_in, prev.amount_out, ni, no);
-                        if dev > g.drift_threshold_bps {
+                        if dev >= g.drift_threshold_bps {
                             flagged = flagged.saturating_add(1);
                             flagged_ids.insert(entry.edge_id.clone());
                             evicted = evicted.saturating_add(Self::insert_force_refresh_locked(
@@ -688,7 +693,11 @@ impl SingleLegSelfHealer {
             let thresh = g.clean_blocks_to_evict;
             let mut drop_ids = Vec::new();
             for (eid, e) in &mut g.force_refresh {
-                if !flagged_ids.contains(eid) && e.last_flagged_block < new_head_number {
+                // Preserve edges flagged during `prior_block` (or `new_head_number`) across
+                // `on_commit_block(new_head_number)` so an edge flagged in block `B` — including
+                // detached probes finishing after `on_new_head(B+1)` snapshotted `force_refresh` —
+                // is never prematurely evicted before L0 cutover drains it.
+                if !flagged_ids.contains(eid) && e.last_flagged_block < prior_block {
                     e.clean_blocks = e.clean_blocks.saturating_add(1);
                     if e.clean_blocks >= thresh {
                         drop_ids.push(eid.clone());
@@ -1465,7 +1474,7 @@ impl DetachedSelfHealCoordinator {
     }
 
     /// Advances cross-block self-heal state on atomic block commit:
-    /// - Detects silent drift (`> drift_threshold_bps` on edges untouched in `block_touched_state_keys`);
+    /// - Detects silent drift (`>= drift_threshold_bps` on edges untouched in `block_touched_state_keys`);
     /// - Preserves cross-block bounded `force_refresh_keys` (cap `2,048`) and evicts clean edges;
     /// - Clears intra-block temporary disabled/refreshed/probed state (unless `is_authority_refresh`);
     /// - Advances monotonic `self_heal_epoch`.
@@ -1490,11 +1499,32 @@ impl DetachedSelfHealCoordinator {
     }
 }
 
-/// Pure single-leg probe outcome classifier (`C12.0`):
-/// - Enforces the **same-principal guard**: ONLY allows automatic `LiveDrifted` quote updates
-///   when `amount_in == base_quote.amount_in`; otherwise returns
-///   `InconclusiveOrHealthy { reason: "principal_mismatch:..." }` (NEVER overwrites base quote
-///   due to AMM slippage!).
+#[inline]
+fn within_principal_tolerance(probe_in: U256, base_in: U256) -> bool {
+    if probe_in.is_zero() || base_in.is_zero() {
+        return false;
+    }
+    if probe_in == base_in {
+        return true;
+    }
+    let diff = if probe_in >= base_in {
+        probe_in - base_in
+    } else {
+        base_in - probe_in
+    };
+    U512::from(diff) * U512::from(100u64)
+        <= U512::from(base_in) * U512::from(DEFAULT_SELF_HEAL_PRINCIPAL_TOLERANCE_PCT)
+}
+
+/// Pure single-leg probe outcome classifier (`C12.0`, hardened in `C14.3` / `R2-P0-2`):
+/// - Enforces the **principal-tolerance guard**: compares live unit exchange rate against frozen
+///   L0 `base_quote` whenever `|amount_in - oi| <= 20% * oi` (`DEFAULT_SELF_HEAL_PRINCIPAL_TOLERANCE_PCT`),
+///   covering non-WETH `StartupPrefixBatchProbe` live prefix drift while keeping `> 20%` size jumps
+///   classified as `InconclusiveOrHealthy { reason: "principal_mismatch:..." }` (so AMM slippage at
+///   materially different probe sizes is NEVER mistaken for drift).
+///   * When `amount_in != oi` (within `<= 20%`), ONLY adverse unit-rate drift (`downgraded && dev >= drift_threshold`)
+///     emits `LiveDrifted` with `needs_closure_refresh = true`, preventing smaller prefix probes from
+///     inflating base quotes.
 /// - Enforces the **prefix-interference guard**: when a probe used a funding prefix
 ///   (`legs_len > 1 || funding_context > 0`) and reverted without cleanly isolating a target-leg
 ///   pool revert free of prefix/funding interference, returns `InconclusiveOrHealthy` rather than
@@ -1515,7 +1545,7 @@ pub fn classify_single_leg_probe_outcome(
             ..
         } => match base_quote {
             Some((oi, oo)) => {
-                if *amount_in != oi {
+                if oi.is_zero() || oo.is_zero() || !within_principal_tolerance(*amount_in, oi) {
                     (
                         SingleLegProbeOutcome::InconclusiveOrHealthy {
                             reason: format!(
@@ -1524,11 +1554,19 @@ pub fn classify_single_leg_probe_outcome(
                         },
                         false,
                     )
+                } else if amount_out.is_zero() {
+                    (
+                        SingleLegProbeOutcome::InconclusiveOrHealthy {
+                            reason: "zero_out".into(),
+                        },
+                        false,
+                    )
                 } else {
                     let dev = compute_quote_deviation_bps(oi, oo, *amount_in, *amount_out);
-                    if dev > drift_threshold {
-                        let downgraded = U512::from(*amount_out) * U512::from(oi)
-                            < U512::from(oo) * U512::from(*amount_in);
+                    let downgraded = U512::from(*amount_out) * U512::from(oi)
+                        < U512::from(oo) * U512::from(*amount_in);
+                    let same_principal = *amount_in == oi;
+                    if dev >= drift_threshold && (downgraded || same_principal) {
                         (
                             SingleLegProbeOutcome::LiveDrifted {
                                 amount_in: *amount_in,
@@ -2313,5 +2351,453 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn c14_3_self_healer_detects_non_weth_prefix_drift_curve_twocrypto_152bps() {
+        use alloy_primitives::address;
+        use mev_contracts::{ProbeProtocol, PropAmmR2ProbeSpec};
+
+        let pool = address!("3333333333333333333333333333333333333333");
+        let token_in = address!("2222222222222222222222222222222222222222");
+        let token_out = address!("1111111111111111111111111111111111111111");
+        let owner = address!("b8578b6de173c8554ff0390db5a7effa567dda3c");
+
+        let spec = PropAmmR2ProbeSpec {
+            edge_id: "edge:non-weth-twocrypto-ramp".into(),
+            protocol: ProbeProtocol::StartupPrefixBatchProbe,
+            from: format!("{owner:#x}"),
+            to: format!("{owner:#x}"),
+            data_hex: "0xba7c00001234".into(),
+            gas_limit: 500_000,
+            amount_in_raw: "100000".into(),
+            pool_address: format!("{pool:#x}"),
+            instance_key: format!("curve-twocrypto:{pool:#x}"),
+            token_in: format!("{token_in:#x}"),
+            token_out: format!("{token_out:#x}"),
+            recorder_address: None,
+            diagnostic_key_hex: None,
+            diagnostic_flow_hashes: vec![
+                format!("{:#x}", B256::repeat_byte(0x11)),
+                format!("{:#x}", B256::repeat_byte(0x22)),
+                format!("{:#x}", B256::repeat_byte(0x33)),
+            ],
+            is_standby: false,
+            slot_index: Some(0),
+            conflict_resources: Vec::new(),
+        };
+        let reg = RegisteredProbeEntry::from_spec(&spec).expect("valid prefixed reg");
+        assert_eq!(reg.validated.legs_len, 2);
+
+        // Frozen L0 quote: oi = 100_000, oo = 100e18.
+        // Live funding-prefix probe delivers +1.5% different amount_in = 101_500 and -152 bps
+        // lower unit output rate (99.9572e18 instead of 101.5e18).
+        let oi = U256::from(100_000u64);
+        let oo = U256::from(100_000_000_000_000_000_000u128);
+        let probe_in = U256::from(101_500u64);
+        let probe_out = U256::from(99_957_200_000_000_000_000u128);
+        let decoded = BatchProbeOutcome::Quoted {
+            amount_in: probe_in,
+            amount_out: probe_out,
+            gas_used: 145_000,
+            receipts: Vec::new(),
+        };
+
+        let (outcome, needs_refresh) = classify_single_leg_probe_outcome(
+            &reg,
+            Some((oi, oo)),
+            DEFAULT_SELF_HEAL_DRIFT_BPS,
+            &decoded,
+        );
+        assert!(needs_refresh, "downgraded -152 bps non-WETH drift must refresh closure");
+        assert_eq!(
+            outcome,
+            SingleLegProbeOutcome::LiveDrifted {
+                amount_in: probe_in,
+                amount_out: probe_out,
+                deviation_bps: 152,
+            }
+        );
+
+        let healer = SingleLegSelfHealer::with_defaults();
+        let (_, ep53) = healer.on_commit_block(53, B256::repeat_byte(0x53), &[], &[], false, false);
+        assert!(healer.claim_probe_slot(&spec.edge_id, ep53));
+        healer.apply_probe_outcome(&spec.edge_id, ep53, outcome);
+
+        assert_eq!(
+            healer
+                .current_block_refreshed_quotes_for_epoch(ep53)
+                .get(&spec.edge_id),
+            Some(&(probe_in, probe_out)),
+            "in-block refreshed quote must record the live downgraded (amount_in, amount_out)"
+        );
+        assert!(
+            healer
+                .get_force_refresh_snapshot()
+                .edge_ids
+                .contains(&spec.edge_id),
+            "drifted non-WETH edge must enter force_refresh for next block L0 cutover"
+        );
+        assert_eq!(healer.outcome_counters().drifted, 1);
+        assert_eq!(healer.outcome_counters().amount_mismatch, 0);
+
+        // Verify `force_refresh` survives `on_commit_block(54)` even with `clean_blocks_to_evict = 1`
+        // (protecting detached probes completing after `on_new_head(54)` from premature eviction).
+        healer.set_clean_blocks_to_evict(1);
+        let (_, _ep54) =
+            healer.on_commit_block(54, B256::repeat_byte(0x54), &[], &[], false, false);
+        assert!(
+            healer
+                .get_force_refresh_snapshot()
+                .edge_ids
+                .contains(&spec.edge_id),
+            "force_refresh flagged in block 53 must survive on_commit_block(54) for L0 cutover"
+        );
+        let (_, _ep55) =
+            healer.on_commit_block(55, B256::repeat_byte(0x55), &[], &[], false, false);
+        assert!(
+            !healer
+                .get_force_refresh_snapshot()
+                .edge_ids
+                .contains(&spec.edge_id),
+            "clean edge must evict cleanly on subsequent clean block after draining"
+        );
+
+        // Smaller prefix input (-1.5%) with slightly HIGHER unit rate must NOT inflate base quote.
+        let upward_prefixed = BatchProbeOutcome::Quoted {
+            amount_in: U256::from(98_500u64),
+            amount_out: U256::from(99_000_000_000_000_000_000u128),
+            gas_used: 145_000,
+            receipts: Vec::new(),
+        };
+        let (up_outcome, up_refresh) = classify_single_leg_probe_outcome(
+            &reg,
+            Some((oi, oo)),
+            DEFAULT_SELF_HEAL_DRIFT_BPS,
+            &upward_prefixed,
+        );
+        assert!(!up_refresh);
+        assert!(
+            matches!(
+                up_outcome,
+                SingleLegProbeOutcome::InconclusiveOrHealthy { ref reason }
+                    if reason.starts_with("live_matching:")
+            ),
+            "non-downgraded mismatched-principal prefix probe must not inflate quote, got {up_outcome:?}"
+        );
+    }
+
+    #[test]
+    fn c14_3_self_healer_detects_3bps_adverse_drift_v4_0xdd5df92b() {
+        use alloy_primitives::address;
+        use mev_contracts::{
+            EdgeQuoteEntry, ProbeProtocol, PropAmmR2ProbeSpec, QuoteOverlay, ShardedQuoteMap,
+            StaticEdgeRecord, StaticTopology, TokenMarkRate,
+        };
+
+        assert_eq!(
+            DEFAULT_SELF_HEAL_DRIFT_BPS, 2,
+            "default self-heal drift threshold must catch >= 2 bps adverse drift"
+        );
+
+        let pool_v4 = address!("5555555555555555555555555555555555555555");
+        let pool_rev = address!("6666666666666666666666666666666666666666");
+        let usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let weth = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
+        let owner = address!("b8578b6de173c8554ff0390db5a7effa567dda3c");
+
+        let spec = PropAmmR2ProbeSpec {
+            edge_id: "edge:v4-usdc-weth-3bps".into(),
+            protocol: ProbeProtocol::StartupPrefixBatchProbe,
+            from: format!("{owner:#x}"),
+            to: format!("{owner:#x}"),
+            data_hex: "0xba7c00001234".into(),
+            gas_limit: 500_000,
+            amount_in_raw: "50000000".into(),
+            pool_address: format!("{pool_v4:#x}"),
+            instance_key: format!("v4:{pool_v4:#x}"),
+            token_in: format!("{usdc:#x}"),
+            token_out: format!("{weth:#x}"),
+            recorder_address: None,
+            diagnostic_key_hex: None,
+            diagnostic_flow_hashes: vec![
+                format!("{:#x}", B256::repeat_byte(0x41)),
+                format!("{:#x}", B256::repeat_byte(0x42)),
+                format!("{:#x}", B256::repeat_byte(0x43)),
+            ],
+            is_standby: false,
+            slot_index: Some(0),
+            conflict_resources: Vec::new(),
+        };
+        let reg = RegisteredProbeEntry::from_spec(&spec).expect("valid v4 reg");
+
+        // Frozen L0 quote: 50_000_000 USDC -> 0.02 WETH.
+        // Live prefix delivers +0.5% USDC (50_250_000), and live output has -3 bps adverse drift
+        // (20_093_970_000_000_000 vs 20_100_000_000_000_000 at frozen L0 rate).
+        let oi = U256::from(50_000_000u64);
+        let oo = U256::from(20_000_000_000_000_000u64);
+        let probe_in = U256::from(50_250_000u64);
+        let probe_out = U256::from(20_093_970_000_000_000u64);
+        let decoded_3bps = BatchProbeOutcome::Quoted {
+            amount_in: probe_in,
+            amount_out: probe_out,
+            gas_used: 110_000,
+            receipts: Vec::new(),
+        };
+
+        let (outcome_3bps, needs_refresh) = classify_single_leg_probe_outcome(
+            &reg,
+            Some((oi, oo)),
+            DEFAULT_SELF_HEAL_DRIFT_BPS,
+            &decoded_3bps,
+        );
+        assert!(needs_refresh, "+3 bps adverse drift must trigger closure refresh");
+        assert_eq!(
+            outcome_3bps,
+            SingleLegProbeOutcome::LiveDrifted {
+                amount_in: probe_in,
+                amount_out: probe_out,
+                deviation_bps: 3,
+            }
+        );
+
+        // 1 bps noise (< 2 bps default threshold) stays healthy (`live_matching:1bps`).
+        let decoded_1bps = BatchProbeOutcome::Quoted {
+            amount_in: probe_in,
+            amount_out: U256::from(20_097_990_000_000_000u64),
+            gas_used: 110_000,
+            receipts: Vec::new(),
+        };
+        let (outcome_1bps, refresh_1bps) = classify_single_leg_probe_outcome(
+            &reg,
+            Some((oi, oo)),
+            DEFAULT_SELF_HEAL_DRIFT_BPS,
+            &decoded_1bps,
+        );
+        assert!(!refresh_1bps);
+        assert_eq!(
+            outcome_1bps,
+            SingleLegProbeOutcome::InconclusiveOrHealthy {
+                reason: "live_matching:1bps".into(),
+            }
+        );
+
+        // Verify downstream UnifiedEnumTable closure bound refresh consumes the downgraded
+        // non-WETH `(probe_in != oi, probe_out)` ratio cleanly and enters `force_refresh`.
+        let bh = B256::repeat_byte(0x66);
+        let topo = StaticTopology::build(
+            1,
+            "c14-3-v4-3bps-fp",
+            bh,
+            vec![
+                StaticEdgeRecord {
+                    edge_id: spec.edge_id.clone(),
+                    pool_address: pool_v4,
+                    instance_key: spec.instance_key.clone(),
+                    token_in: usdc,
+                    token_out: weth,
+                    state_resource_key: format!("{pool_v4:#x}"),
+                    conflict_resources: vec![format!("{pool_v4:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+                StaticEdgeRecord {
+                    edge_id: "edge:weth-usdc-base".into(),
+                    pool_address: pool_rev,
+                    instance_key: format!("v3:{pool_rev:#x}"),
+                    token_in: weth,
+                    token_out: usdc,
+                    state_resource_key: format!("{pool_rev:#x}"),
+                    conflict_resources: vec![format!("{pool_rev:#x}")],
+                    is_standby: false,
+                    is_protocol: false,
+                    conversion: true,
+                    leaves_standing_position: false,
+                    slot_kind: "swap".into(),
+                    protocol_action: None,
+                    edge_kind: "swap".into(),
+                },
+            ],
+        );
+        let mut quotes = ShardedQuoteMap::new();
+        quotes.insert(
+            spec.edge_id.clone(),
+            EdgeQuoteEntry {
+                amount_in_raw: oi,
+                amount_out_raw: oo,
+            },
+        );
+        quotes.insert(
+            "edge:weth-usdc-base".into(),
+            EdgeQuoteEntry {
+                amount_in_raw: oo,
+                amount_out_raw: U256::from(50_020_000u64),
+            },
+        );
+        let mut ratios = BTreeMap::new();
+        ratios.insert(weth, TokenMarkRate::one());
+        ratios.insert(
+            usdc,
+            TokenMarkRate::from_u128(20_000_000_000_000_000, 50_000_000).expect("usdc mark"),
+        );
+        let snap = BlockSnapshot {
+            execution_epoch: 1,
+            graph_generation: 1,
+            block_number: 66,
+            block_hash: bh,
+            parent_hash: B256::ZERO,
+            timestamp_sec: 1_798_550_066,
+            base_fee_per_gas_wei: 10_000_000_000,
+            next_base_fee_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            static_topology: topo,
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: 66,
+                block_hash: bh,
+                quotes,
+                token_to_weth_ratios: ratios,
+                ..QuoteOverlay::default()
+            }),
+        };
+        let table = UnifiedEnumTable::from_block_snapshot(&snap, weth, true).expect("enum table");
+        let before_closure = table.ensure_closure(true).expect("initial closure");
+
+        let coord = DetachedSelfHealCoordinator::with_defaults();
+        let (_, ep66) = coord.on_commit_block(66, bh, &[], &[], false, false);
+        assert!(coord.record_single_leg_outcome(
+            &spec.edge_id,
+            ep66,
+            table.base_quote(&spec.edge_id),
+            outcome_3bps,
+        ));
+        let bound_out = coord.refresh_unified_enum_table_bounds(&table, ep66);
+        assert!(bound_out.refreshed);
+        assert_eq!(bound_out.downgraded_slot_count, 1);
+        let after_closure = table.load_closure().expect("refreshed closure");
+        assert!(
+            !Arc::ptr_eq(&before_closure, &after_closure),
+            "downgraded non-WETH 3bps drift must atomically update UnifiedEnumTable closure bounds"
+        );
+        assert!(coord
+            .force_refresh_snapshot()
+            .edge_ids
+            .contains(&spec.edge_id));
+    }
+
+    #[test]
+    fn c14_3_self_healer_preserves_principal_mismatch_guard_above_20pct() {
+        use alloy_primitives::address;
+        use mev_contracts::{ProbeProtocol, PropAmmR2ProbeSpec};
+
+        let pool = address!("7777777777777777777777777777777777777777");
+        let token_in = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let token_out = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
+        let owner = address!("b8578b6de173c8554ff0390db5a7effa567dda3c");
+
+        let spec = PropAmmR2ProbeSpec {
+            edge_id: "edge:principal-guard".into(),
+            protocol: ProbeProtocol::StartupPrefixBatchProbe,
+            from: format!("{owner:#x}"),
+            to: format!("{owner:#x}"),
+            data_hex: "0xba7c00001234".into(),
+            gas_limit: 500_000,
+            amount_in_raw: "2000".into(),
+            pool_address: format!("{pool:#x}"),
+            instance_key: format!("v3:{pool:#x}"),
+            token_in: format!("{token_in:#x}"),
+            token_out: format!("{token_out:#x}"),
+            recorder_address: None,
+            diagnostic_key_hex: None,
+            diagnostic_flow_hashes: Vec::new(),
+            is_standby: false,
+            slot_index: Some(0),
+            conflict_resources: Vec::new(),
+        };
+        let reg = RegisteredProbeEntry::from_spec(&spec).expect("valid reg");
+        let base_quote = Some((U256::from(1_000u64), U256::from(1_200u64)));
+
+        // > 20% principal deviations (2x, +21%, -21%) MUST stay InconclusiveOrHealthy("principal_mismatch:...").
+        for (probe_in, probe_out, label) in [
+            (2_000u64, 1_800u64, "2x"),
+            (1_210u64, 1_200u64, "+21%"),
+            (790u64, 800u64, "-21%"),
+        ] {
+            let decoded = BatchProbeOutcome::Quoted {
+                amount_in: U256::from(probe_in),
+                amount_out: U256::from(probe_out),
+                gas_used: 80_000,
+                receipts: Vec::new(),
+            };
+            let (outcome, needs_refresh) = classify_single_leg_probe_outcome(
+                &reg,
+                base_quote,
+                DEFAULT_SELF_HEAL_DRIFT_BPS,
+                &decoded,
+            );
+            assert!(
+                !needs_refresh,
+                "{label} principal jump must NOT trigger closure refresh"
+            );
+            assert!(
+                matches!(
+                    &outcome,
+                    SingleLegProbeOutcome::InconclusiveOrHealthy { reason }
+                        if reason.starts_with("principal_mismatch:")
+                ),
+                "{label} principal jump must classify as principal_mismatch, got {outcome:?}"
+            );
+        }
+
+        // Exact +/-20% boundaries with adverse unit-rate drift ARE within tolerance.
+        for (probe_in, probe_out, label) in [
+            (1_200u64, 1_300u64, "+20%"),
+            (800u64, 900u64, "-20%"),
+        ] {
+            let decoded = BatchProbeOutcome::Quoted {
+                amount_in: U256::from(probe_in),
+                amount_out: U256::from(probe_out),
+                gas_used: 80_000,
+                receipts: Vec::new(),
+            };
+            let (outcome, needs_refresh) = classify_single_leg_probe_outcome(
+                &reg,
+                base_quote,
+                DEFAULT_SELF_HEAL_DRIFT_BPS,
+                &decoded,
+            );
+            assert!(needs_refresh, "{label} boundary with adverse drift must refresh");
+            assert!(
+                matches!(outcome, SingleLegProbeOutcome::LiveDrifted { .. }),
+                "{label} boundary with adverse drift must classify as LiveDrifted, got {outcome:?}"
+            );
+        }
+
+        // Applying a 2x mismatch outcome must leave force_refresh and refreshed quotes empty.
+        let healer = SingleLegSelfHealer::with_defaults();
+        let (_, ep) = healer.on_commit_block(300, B256::repeat_byte(0xaa), &[], &[], false, false);
+        let decoded_2x = BatchProbeOutcome::Quoted {
+            amount_in: U256::from(2_000u64),
+            amount_out: U256::from(1_800u64),
+            gas_used: 80_000,
+            receipts: Vec::new(),
+        };
+        let (outcome_2x, _) = classify_single_leg_probe_outcome(
+            &reg,
+            base_quote,
+            DEFAULT_SELF_HEAL_DRIFT_BPS,
+            &decoded_2x,
+        );
+        assert!(healer.claim_probe_slot(&spec.edge_id, ep));
+        healer.apply_probe_outcome(&spec.edge_id, ep, outcome_2x);
+        assert!(healer.get_force_refresh_snapshot().edge_ids.is_empty());
+        assert!(healer.current_block_refreshed_quotes_for_epoch(ep).is_empty());
+        assert_eq!(healer.outcome_counters().amount_mismatch, 1);
+        assert_eq!(healer.outcome_counters().drifted, 0);
     }
 }
