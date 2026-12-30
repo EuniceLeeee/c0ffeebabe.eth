@@ -344,6 +344,8 @@ def normalize_maker_slot(raw_slot: Any, bundle_mode: str = "", replacement_uuid:
     if raw_slot is not None:
         s = str(raw_slot).strip()
         sl = s.lower()
+        if "scale" in sl:
+            return sl
         if sl in ("slot0", "0"):
             return "slot0"
         if sl in ("slot1", "1"):
@@ -362,6 +364,12 @@ def normalize_maker_slot(raw_slot: Any, bundle_mode: str = "", replacement_uuid:
             return s
     bm = (bundle_mode or "").lower()
     ru = (replacement_uuid or "").lower()
+    if "-scale" in bm or ":scale" in ru:
+        slot_base = "slot1" if ("slot1" in bm or ":slot1:" in ru) else "slot0"
+        m = re.search(r"scale(\d+)", ru) or re.search(r"scale(\d+)", bm)
+        if m:
+            return f"{slot_base}-scale{m.group(1)}"
+        return f"{slot_base}-scale"
     if "slot1" in bm or ":slot1:" in ru:
         return "slot1"
     if "passb" in bm or "overlay:" in ru:

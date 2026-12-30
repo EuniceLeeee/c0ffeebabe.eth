@@ -35,6 +35,13 @@ pub const BINARY_IDENTITY_LOG_PREFIX: &str = "[searcher/binary-identity] ";
 /// frames while preserving full per-slot observability!
 pub const STATE_STREAM_MAKER_SLOT_LOG_PREFIX: &str = "[searcher/state-stream-maker-slot] ";
 
+/// Canonical prefix for `C15.1` same-nonce scale-down safety rung summary lines in `live.log`.
+///
+/// Deliberately distinct from [`STATE_STREAM_LOG_PREFIX`] (`[searcher/state-stream] `) so
+/// single-line-per-frame parsers (`scripts/live-smoke-score.sh`, `latency.py`) NEVER double-count
+/// frames while preserving full per-rung observability identically in Live and Replay!
+pub const STATE_STREAM_SCALE_DOWN_LOG_PREFIX: &str = "[searcher/state-stream-scale-down] ";
+
 /// Canonical classified state-stream evaluation outcomes.
 ///
 /// Intentionally omits the legacy unclassified `"no_profitable_opportunity"` label so
@@ -467,6 +474,9 @@ impl StateStreamLogRecord {
         if let Some(v) = c.eval_records_len {
             out.push_str(&format!(" evalRecLen={v}"));
         }
+        if let Some(v) = c.chunk_count {
+            out.push_str(&format!(" chunkCount={v}"));
+        }
         Ok(out)
     }
 }
@@ -566,6 +576,72 @@ pub fn format_state_stream_maker_slot_line(rec: &StateStreamMakerSlotLogRecord) 
         rec.gas_limit,
         rec.hops,
         rec.packed_cycles,
+    )
+}
+
+/// Structured summary marker for a `C15.1` same-nonce scale-down safety rung (`slot0-scale3500`)
+/// emitted identically in Live and Replay (`live.log`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StateStreamScaleDownLogRecord {
+    pub stream_name: String,
+    pub connection_epoch: u64,
+    pub target_block: u64,
+    pub seq: u64,
+    pub maker_slot: String,
+    pub scale_down_bps: u16,
+    pub logical_replacement_uuid: String,
+    pub disposition: String,
+    pub primary_amount_in_raw: String,
+    pub scaled_amount_in_raw: String,
+    pub gross_profit_wei: String,
+    pub coinbase_bid_wei: String,
+    pub net_profit_wei: String,
+    pub gas_used: u64,
+    pub gas_limit: u64,
+    pub hops: u32,
+    pub fast_patch: bool,
+    pub eval_wall_us: u64,
+    pub signed_tx_hash: Option<String>,
+}
+
+/// Emits a structured single-line `[searcher/state-stream-scale-down] ...` marker line without
+/// disturbing `[searcher/state-stream]` single-line-per-frame parsers (`live-smoke-score.sh`,
+/// `latency.py`).
+pub fn format_state_stream_scale_down_line(rec: &StateStreamScaleDownLogRecord) -> String {
+    let clean_token = |raw: &str, fallback: &str| -> String {
+        let s = scrub_log_secrets(raw.trim()).replace(char::is_whitespace, "_");
+        if s.is_empty() {
+            fallback.to_string()
+        } else {
+            s
+        }
+    };
+    let stream = clean_token(&rec.stream_name, "unknown");
+    let maker_slot = clean_token(&rec.maker_slot, "slot0-scale");
+    let uuid = clean_token(&rec.logical_replacement_uuid, "none");
+    let disp = clean_token(&rec.disposition, "unknown");
+    let primary_amt = clean_token(&rec.primary_amount_in_raw, "0");
+    let scaled_amt = clean_token(&rec.scaled_amount_in_raw, "0");
+    let gross = clean_token(&rec.gross_profit_wei, "0");
+    let bid = clean_token(&rec.coinbase_bid_wei, "0");
+    let net = clean_token(&rec.net_profit_wei, "0");
+    let tx_hash = rec
+        .signed_tx_hash
+        .as_deref()
+        .map(|h| clean_token(h, "none"))
+        .unwrap_or_else(|| "none".to_string());
+    format!(
+        "{STATE_STREAM_SCALE_DOWN_LOG_PREFIX}stream={stream} connectionEpoch={} target={} seq={} makerSlot={maker_slot} scaleDownBps={} uuid={uuid} disposition={disp} primaryAmt={primary_amt} scaledAmt={scaled_amt} gross={gross} bid={bid} net={net} gasUsed={} gasLimit={} hops={} fastPatch={} evalWallUs={} txHash={tx_hash}",
+        rec.connection_epoch,
+        rec.target_block,
+        rec.seq,
+        rec.scale_down_bps,
+        rec.gas_used,
+        rec.gas_limit,
+        rec.hops,
+        u8::from(rec.fast_patch),
+        rec.eval_wall_us,
     )
 }
 
@@ -730,5 +806,50 @@ mod tests {
         assert_eq!(kv.get("disposition").map(String::as_str), Some("submitted"));
         assert_eq!(kv.get("gasUsed").map(String::as_str), Some("180000"));
         assert_eq!(kv.get("gasLimit").map(String::as_str), Some("260000"));
+    }
+
+    #[test]
+    fn c15_scale_down_and_chunk_count_live_log_formatting() {
+        let rec = sample_log_record();
+        let chunk_causal = CausalStageTelemetry {
+            chunk_count: Some(8),
+            packed_cycles: 1,
+            winner_kind: Some("single".to_string()),
+            ..CausalStageTelemetry::default()
+        };
+        let chunk_line = rec
+            .format_line_with_causal(Some(&chunk_causal))
+            .expect("format chunked line");
+        assert!(chunk_line.contains("chunkCount=8"));
+        let kv_c = parse_state_stream_log_kv(&chunk_line);
+        assert_eq!(kv_c.get("chunkCount").map(String::as_str), Some("8"));
+
+        let sd_line = format_state_stream_scale_down_line(&StateStreamScaleDownLogRecord {
+            stream_name: "titan-eu".to_string(),
+            connection_epoch: 1,
+            target_block: 26_740_500,
+            seq: 19,
+            maker_slot: "slot0-scale3500".to_string(),
+            scale_down_bps: 3_500,
+            logical_replacement_uuid: "state-stream:titan-eu:scale3500:26740500".to_string(),
+            disposition: "submitted".to_string(),
+            primary_amount_in_raw: "1000000000000000000".to_string(),
+            scaled_amount_in_raw: "350000000000000000".to_string(),
+            gross_profit_wei: "120000000000000".to_string(),
+            coinbase_bid_wei: "95000000000000".to_string(),
+            net_profit_wei: "5000000000000".to_string(),
+            gas_used: 180_000,
+            gas_limit: 260_000,
+            hops: 2,
+            fast_patch: true,
+            eval_wall_us: 420,
+            signed_tx_hash: Some(format!("0x{}", "cd".repeat(32))),
+        });
+        assert!(sd_line.starts_with(STATE_STREAM_SCALE_DOWN_LOG_PREFIX));
+        assert!(!sd_line.contains("[searcher/state-stream]"));
+        let kv_sd = parse_state_stream_log_kv(&sd_line);
+        assert_eq!(kv_sd.get("makerSlot").map(String::as_str), Some("slot0-scale3500"));
+        assert_eq!(kv_sd.get("scaleDownBps").map(String::as_str), Some("3500"));
+        assert_eq!(kv_sd.get("fastPatch").map(String::as_str), Some("1"));
     }
 }

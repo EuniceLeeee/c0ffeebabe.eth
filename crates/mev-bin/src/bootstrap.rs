@@ -13294,6 +13294,22 @@ fn build_production_opportunity_evaluator_with_shared_and_env(
 
     let base_r3a_for_claim = split_overrides.base_r3a_overrides.clone();
     let required_bundles_for_claim = split_overrides.r3a_required_code_bundle_ids.clone();
+    let blackbox_chunk_config =
+        mev_core::sizing::BlackBoxChunkConfig::from_env_lookup(|k| env.get(k));
+    let scale_down_config =
+        mev_core::settlement::ScaleDownLadderConfig::from_env_lookup(|k| env.get(k))?;
+    let _ = boot.telemetry.emit_live_log_line(&format!(
+        "[searcher/c15-config] blackboxChunkEnabled={} blackboxChunkMinGrossWei={} blackboxChunkMaxChunks={} blackboxChunkMaxGas={} blackboxChunkMinImprovementWei={} scaleDownEnabled={} scaleDownBps={} scaleDownMinGrossWei={}",
+        blackbox_chunk_config.enabled,
+        blackbox_chunk_config.min_primary_gross_wei,
+        blackbox_chunk_config.max_chunks,
+        blackbox_chunk_config.max_total_gas,
+        blackbox_chunk_config.min_improvement_wei,
+        scale_down_config.enabled,
+        scale_down_config.scale_bps,
+        scale_down_config.min_primary_gross_wei,
+    ));
+
     let eval_cfg = UnifiedEvaluatorConfig {
         chain_id: boot.chain_id,
         executor_address: boot.safety_config.executor_address,
@@ -13332,6 +13348,8 @@ fn build_production_opportunity_evaluator_with_shared_and_env(
         mev_blocker_ab_breaker: Some(Arc::new(MevBlockerAbCircuitBreaker::default())),
         pass_b_max_hops_cap: resolve_pass_b_max_hops_from_env(env, cfg.max_hops as usize),
         state_stream_max_maker_slots: cfg.state_stream_max_maker_slots.clamp(1, 2),
+        blackbox_chunk_config,
+        scale_down_config,
         ..UnifiedEvaluatorConfig::default()
     };
 
@@ -18047,6 +18065,7 @@ mod tests {
             requires_victim_context: true,
             overlay_builder_stream: None,
             ofa_fanout_authorized: false,
+            ..SubmissionContext::default()
         };
 
         let cand = WaveCandidate {
@@ -18147,6 +18166,7 @@ mod tests {
             requires_victim_context: true,
             overlay_builder_stream: None,
             ofa_fanout_authorized: false,
+            ..SubmissionContext::default()
         };
         let mut cand_missing = cand.clone();
         cand_missing.seq = 43;
@@ -18454,6 +18474,7 @@ mod tests {
             requires_victim_context: true,
             overlay_builder_stream: None,
             ofa_fanout_authorized: false,
+            ..SubmissionContext::default()
         };
 
         let cand1 = WaveCandidate {

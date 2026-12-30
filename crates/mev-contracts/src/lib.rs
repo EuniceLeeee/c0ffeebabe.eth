@@ -437,11 +437,17 @@ mod tests {
             requires_victim_context: true,
             overlay_builder_stream: None,
             ofa_fanout_authorized: false,
+            chunk_count: None,
+            scale_down_bps: None,
         };
         let ctx_json = serde_json::to_string(&ctx).expect("serialize SubmissionContext");
         assert!(
             !ctx_json.contains("overlayBuilderStream"),
             "None overlay_builder_stream should be omitted via skip_serializing_if"
+        );
+        assert!(
+            !ctx_json.contains("chunkCount") && !ctx_json.contains("scaleDownBps"),
+            "None chunk_count/scale_down_bps should be omitted via skip_serializing_if"
         );
         let ctx_back: SubmissionContext =
             serde_json::from_str(&ctx_json).expect("deserialize SubmissionContext");

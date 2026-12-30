@@ -66,6 +66,14 @@ pub struct SubmissionContext {
     /// and the A/B landing-rate circuit breaker is not tripped (`Wave 2`).
     #[serde(default)]
     pub ofa_fanout_authorized: bool,
+    /// C15.2: Optional black-box multi-chunk count (`N >= 2`) stamped onto `CP-5` submit/receipt
+    /// checkpoints in `mev-submitter::wave_sink` (`None` for unchunked waves).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_count: Option<u8>,
+    /// C15.1: Optional same-nonce scale-down basis points (e.g. `3500` for 35%) stamped onto
+    /// `CP-5` submit/receipt checkpoints in `mev-submitter::wave_sink` (`None` for primary waves).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_down_bps: Option<u16>,
 }
 
 /// Default minimum profit boost (`+20%` = `2_000 bps`, i.e. `Pass B >= 1.20 * Pass A`) enforced

@@ -185,12 +185,23 @@ def detect_shadow_maker_slot(obj: dict) -> str:
     ms = obj.get("makerSlot")
     if ms is not None:
         s = str(ms).strip().lower()
+        if "scale" in s:
+            return s
         if s in ("1", "slot1") or "slot1" in s:
             return "slot1"
         if s in ("0", "slot0"):
             return "slot0"
+    sbps = parse_int(obj.get("scaleDownBps") or obj.get("scale_down_bps"))
     bm = str(obj.get("bundleMode") or "").lower()
     ru = str(obj.get("replacementUuid") or "").lower()
+    if sbps is not None or "-scale" in bm or ":scale" in ru:
+        slot_base = "slot1" if ("slot1" in bm or ":slot1:" in ru) else "slot0"
+        if sbps is not None:
+            return f"{slot_base}-scale{sbps}"
+        m = re.search(r"scale(\d+)", ru) or re.search(r"scale(\d+)", bm)
+        if m:
+            return f"{slot_base}-scale{m.group(1)}"
+        return f"{slot_base}-scale"
     if "slot1" in bm or ":slot1:" in ru:
         return "slot1"
     return "slot0"
@@ -291,7 +302,9 @@ def compute_packing_0x16_summary(
     slot_counters = {
         "slot0": {"waves": 0, "single": 0, "packed": 0, "net_wei": 0, "packed_net_wei": 0},
         "slot1": {"waves": 0, "single": 0, "packed": 0, "net_wei": 0, "packed_net_wei": 0},
+        "scale_down": {"waves": 0, "single": 0, "packed": 0, "net_wei": 0, "packed_net_wei": 0},
     }
+    chunked_waves = 0
 
     if os.path.isfile(shadow_path):
         with open(shadow_path, "r", encoding="utf-8", errors="replace") as fh:
@@ -309,8 +322,13 @@ def compute_packing_0x16_summary(
                 tb = parse_int(obj.get("targetBlock")) or 0
                 seq = parse_int(obj.get("snapshotSeq")) or 0
                 slot = detect_shadow_maker_slot(obj)
+                slot_bucket = "scale_down" if "scale" in slot else slot
                 shadow_streams.add(stream_norm)
-                frame_slots[(stream_norm, tb, seq)].add(slot)
+                if slot_bucket in ("slot0", "slot1"):
+                    frame_slots[(stream_norm, tb, seq)].add(slot_bucket)
+                cc = parse_int(obj.get("chunkCount") or obj.get("chunk_count"))
+                if cc is not None and cc >= 2:
+                    chunked_waves += 1
                 gu = parse_int(obj.get("gasUsed"))
                 gl = parse_int(obj.get("gasLimit"))
                 if gu is not None:
@@ -330,7 +348,7 @@ def compute_packing_0x16_summary(
                         "packedCycles": pc,
                         "winnerKind": wk,
                         "netProfitWei": net_wei,
-                        "slot": slot,
+                        "slot": slot_bucket,
                     }
                 )
 
@@ -432,6 +450,8 @@ def compute_packing_0x16_summary(
         "shadowTotalWaves": len(shadow_rows),
         "shadowSlot0Waves": slot_counters["slot0"]["waves"],
         "shadowSlot1Waves": slot_counters["slot1"]["waves"],
+        "shadowScaleDownWaves": slot_counters["scale_down"]["waves"],
+        "shadowChunkedWaves": chunked_waves,
         "shadowStreams": sorted(shadow_streams),
         "multiSlotFramesCount": multi_slot_frames,
         "multiSlotWavesCount": multi_slot_waves,
@@ -732,6 +752,7 @@ def score_run_dir(run_dir: str, reth_rpc: str | None) -> dict:
     live_packing_by_key = {}
     live_packing_by_slot_key = {}
     live_log_maker_slot1_lines = 0
+    live_log_scale_down_lines = 0
     r3a_entered_frames_count = 0
     r3a_trials_gt0_frames_count = 0
     builder_receipts_total = 0
@@ -757,6 +778,10 @@ def score_run_dir(run_dir: str, reth_rpc: str | None) -> dict:
             for raw_line in fh:
                 line = raw_line.strip()
                 if not line:
+                    continue
+
+                if "[searcher/state-stream-scale-down]" in line:
+                    live_log_scale_down_lines += 1
                     continue
 
                 if "[searcher/state-stream-maker-slot]" in line:
@@ -1280,9 +1305,12 @@ def score_run_dir(run_dir: str, reth_rpc: str | None) -> dict:
             "shadowTotalWaves": slot_meta["shadowTotalWaves"],
             "shadowSlot0Waves": slot_meta["shadowSlot0Waves"],
             "shadowSlot1Waves": slot_meta["shadowSlot1Waves"],
+            "shadowScaleDownWaves": slot_meta["shadowScaleDownWaves"],
+            "shadowChunkedWaves": slot_meta["shadowChunkedWaves"],
             "multiSlotFramesCount": slot_meta["multiSlotFramesCount"],
             "multiSlotWavesCount": slot_meta["multiSlotWavesCount"],
             "liveLogMakerSlot1Lines": live_log_maker_slot1_lines,
+            "liveLogScaleDownLines": live_log_scale_down_lines,
             "causalTotalWaves": causal_total_waves,
             "causalStateStreamWaves": causal_state_stream_waves,
             "d14DivergenceWaves": d14_divergence_waves,

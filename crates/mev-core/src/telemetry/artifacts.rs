@@ -305,6 +305,45 @@ pub fn format_state_stream_shadow_signal_id(
     }
 }
 
+/// Formats `StateStreamShadowRecord::bundle_mode` for a `C15.1` scale-down safety rung:
+/// - `maker_slot == 0`: `"state-stream-atomic-scale{scale_bps}"`.
+/// - `maker_slot >= 1`: `"state-stream-atomic-slot{maker_slot}-scale{scale_bps}"`.
+pub fn format_state_stream_bundle_mode_for_scale_down(
+    maker_slot: usize,
+    scale_bps: u16,
+) -> String {
+    if maker_slot == 0 {
+        format!("{STATE_STREAM_ATOMIC_BUNDLE_MODE}-scale{scale_bps}")
+    } else {
+        format!("{STATE_STREAM_ATOMIC_BUNDLE_MODE}-slot{maker_slot}-scale{scale_bps}")
+    }
+}
+
+/// Computes a deterministic `StateStreamShadowRecord::signal_id` for a `C15.1` scale-down rung:
+/// - `maker_slot == 0`: `keccak256("{stream_name}:scale{scale_bps}:{seq}:{target_block}")`.
+/// - `maker_slot >= 1`: `keccak256("{stream_name}:slot{maker_slot}:scale{scale_bps}:{seq}:{target_block}")`.
+pub fn format_state_stream_shadow_signal_id_for_scale_down(
+    stream_name: &str,
+    seq: u64,
+    target_block: u64,
+    maker_slot: usize,
+    scale_bps: u16,
+) -> String {
+    if maker_slot == 0 {
+        format!(
+            "{:#x}",
+            keccak256(format!("{stream_name}:scale{scale_bps}:{seq}:{target_block}"))
+        )
+    } else {
+        format!(
+            "{:#x}",
+            keccak256(format!(
+                "{stream_name}:slot{maker_slot}:scale{scale_bps}:{seq}:{target_block}"
+            ))
+        )
+    }
+}
+
 /// Exact schema matching `package-b-dryrun/state-stream-shadow.jsonl`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -343,9 +382,10 @@ pub struct StateStreamShadowRecord {
     pub eval_ms: f64,
 }
 
-/// Additive `C13-2` shadow metadata fields (`0x16` multi-cycle packing + explicit `gasLimit`
-/// separation from `gasUsed`) flattened onto `state-stream-shadow.jsonl` lines without modifying
-/// existing [`StateStreamShadowRecord`] struct literals.
+/// Additive `C13-2` + `C15` shadow metadata fields (`0x16` multi-cycle packing, explicit
+/// `gasLimit` separation from `gasUsed`, `C15.2` `chunkCount`, and `C15.1` `scaleDownBps`)
+/// flattened onto `state-stream-shadow.jsonl` lines without modifying existing
+/// [`StateStreamShadowRecord`] struct literals.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StateStreamShadowExtras {
@@ -355,12 +395,20 @@ pub struct StateStreamShadowExtras {
     pub winner_kind: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gas_limit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_count: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_down_bps: Option<u16>,
 }
 
 impl StateStreamShadowExtras {
     /// Returns `true` when all optional extra fields are `None`.
     pub fn is_empty(&self) -> bool {
-        self.packed_cycles.is_none() && self.winner_kind.is_none() && self.gas_limit.is_none()
+        self.packed_cycles.is_none()
+            && self.winner_kind.is_none()
+            && self.gas_limit.is_none()
+            && self.chunk_count.is_none()
+            && self.scale_down_bps.is_none()
     }
 }
 

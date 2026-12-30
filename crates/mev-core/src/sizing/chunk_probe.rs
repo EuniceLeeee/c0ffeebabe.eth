@@ -85,8 +85,8 @@ impl Default for BlackBoxChunkConfig {
     }
 }
 
-fn parse_env_bool(key: &str, default: bool) -> bool {
-    let Ok(raw) = std::env::var(key) else {
+fn parse_bool_opt(raw: Option<String>, default: bool) -> bool {
+    let Some(raw) = raw else {
         return default;
     };
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -96,43 +96,49 @@ fn parse_env_bool(key: &str, default: bool) -> bool {
     }
 }
 
-fn parse_env_u128(key: &str, default: u128) -> u128 {
-    std::env::var(key)
-        .ok()
-        .and_then(|s| s.trim().parse::<u128>().ok())
+fn parse_u128_opt(raw: Option<String>, default: u128) -> u128 {
+    raw.and_then(|s| s.trim().parse::<u128>().ok())
         .unwrap_or(default)
 }
 
-fn parse_env_u64(key: &str, default: u64) -> u64 {
-    std::env::var(key)
-        .ok()
-        .and_then(|s| s.trim().parse::<u64>().ok())
+fn parse_u64_opt(raw: Option<String>, default: u64) -> u64 {
+    raw.and_then(|s| s.trim().parse::<u64>().ok())
         .unwrap_or(default)
 }
 
-fn parse_env_usize(key: &str, default: usize) -> usize {
-    std::env::var(key)
-        .ok()
-        .and_then(|s| s.trim().parse::<usize>().ok())
+fn parse_usize_opt(raw: Option<String>, default: usize) -> usize {
+    raw.and_then(|s| s.trim().parse::<usize>().ok())
         .unwrap_or(default)
 }
 
 impl BlackBoxChunkConfig {
     /// Loads configuration from `SEARCHER_BLACKBOX_CHUNK_*` environment variables with safe defaults.
     pub fn from_env() -> Self {
+        Self::from_env_lookup(|k| std::env::var(k).ok())
+    }
+
+    /// Deterministic environment parser accepting an injected lookup closure (testable without
+    /// mutating global process environment).
+    pub fn from_env_lookup<F>(lookup: F) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
         let def = Self::default();
         let raw_max_chunks =
-            parse_env_usize("SEARCHER_BLACKBOX_CHUNK_MAX_CHUNKS", def.max_chunks);
+            parse_usize_opt(lookup("SEARCHER_BLACKBOX_CHUNK_MAX_CHUNKS"), def.max_chunks);
         Self {
-            enabled: parse_env_bool("SEARCHER_BLACKBOX_CHUNK_ENABLED", def.enabled),
-            min_primary_gross_wei: parse_env_u128(
-                "SEARCHER_BLACKBOX_CHUNK_MIN_GROSS_WEI",
+            enabled: parse_bool_opt(lookup("SEARCHER_BLACKBOX_CHUNK_ENABLED"), def.enabled),
+            min_primary_gross_wei: parse_u128_opt(
+                lookup("SEARCHER_BLACKBOX_CHUNK_MIN_GROSS_WEI"),
                 def.min_primary_gross_wei,
             ),
             max_chunks: raw_max_chunks.clamp(MIN_BLACKBOX_CHUNKS, MAX_BLACKBOX_CHUNKS),
-            max_total_gas: parse_env_u64("SEARCHER_BLACKBOX_CHUNK_MAX_GAS", def.max_total_gas),
-            min_improvement_wei: parse_env_u128(
-                "SEARCHER_BLACKBOX_CHUNK_MIN_IMPROVEMENT_WEI",
+            max_total_gas: parse_u64_opt(
+                lookup("SEARCHER_BLACKBOX_CHUNK_MAX_GAS"),
+                def.max_total_gas,
+            ),
+            min_improvement_wei: parse_u128_opt(
+                lookup("SEARCHER_BLACKBOX_CHUNK_MIN_IMPROVEMENT_WEI"),
                 def.min_improvement_wei,
             ),
         }

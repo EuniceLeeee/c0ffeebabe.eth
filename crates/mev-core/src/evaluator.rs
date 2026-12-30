@@ -46,15 +46,16 @@ use mev_botvm::types::BribePaymentMode as BotVmBribeMode;
 use mev_botvm::{BackrunRouteCompiler, CompileCycleTemplateInput, FundingChoice, RouteEdgeDescriptor};
 use mev_contracts::{
     format_logical_replacement_uuid, format_logical_replacement_uuid_for_maker_slot,
-    plan_overlay_dispatch, BlockSnapshot, CausalStageTelemetry, CheckpointKind, CheckpointSource,
-    ComputePoolKind, ComputePriorityTier, ComputeStage, EntryMode, FeeRecipientSpec,
-    FrameEdgeOwnership, HotPoolTier, MevBlockerAbCircuitBreaker, OpportunitySource,
-    OpportunityTask, OrderflowPayload, OverlayDispatchPolicy, RecordedAmountExecutionStatus, RecordedAmountPhase, RecordedCycleAmountFact,
-    RecordedCycleExecutionFact, RecordedCycleMode, RecordedEnumCandidateFact,
-    RecordedEvaluationFacts, RecordedR2QuoteFact, RuntimeClock, SourceExecutionProfile,
-    SourceExecutionProfileTable, StreamFrameSnapshot, StreamWeightConfig, SubmissionContext,
-    WaveChannelKind, WaveDisposition, WaveDispositionKind, DEFAULT_STREAM_WEIGHT,
-    EXEC_LANE_DEEP_TAIL, EXEC_LANE_FAST_PATH,
+    format_logical_replacement_uuid_for_scale_down, plan_overlay_dispatch, BlockSnapshot,
+    CausalStageTelemetry, CheckpointKind, CheckpointSource, ComputePoolKind, ComputePriorityTier,
+    ComputeStage, EntryMode, FeeRecipientSpec, FrameEdgeOwnership, HotPoolTier,
+    MevBlockerAbCircuitBreaker, OpportunitySource, OpportunityTask, OrderflowPayload,
+    OverlayDispatchPolicy, RecordedAmountExecutionStatus, RecordedAmountPhase,
+    RecordedCycleAmountFact, RecordedCycleExecutionFact, RecordedCycleMode,
+    RecordedEnumCandidateFact, RecordedEvaluationFacts, RecordedR2QuoteFact, RuntimeClock,
+    SourceExecutionProfile, SourceExecutionProfileTable, StreamFrameSnapshot, StreamWeightConfig,
+    SubmissionContext, WaveChannelKind, WaveDisposition, WaveDispositionKind,
+    DEFAULT_STREAM_WEIGHT, EXEC_LANE_DEEP_TAIL, EXEC_LANE_FAST_PATH,
 };
 use mev_graph_enum::closure::{default_pure_three_hop_floor, default_pure_two_hop_floor};
 use mev_graph_enum::econ_rules::{
@@ -126,25 +127,33 @@ use crate::searcher_core::{
     OpportunityEvalContext, OpportunityEvalOutcome, OpportunityEvaluator,
 };
 use crate::settlement::{
-    bigint_to_u256_checked, u256_to_bigint, SettlementAndPacker, SettlementCandidateInput,
-    SettlementComputeContext, SettlementConfig, SettlementExecutionContext, SettledWaveResult,
-    WaveDependencyVersions, WaveSettlementOutcome, WaveSettlementWinnerKind,
+    bigint_to_u256_checked, evaluate_scale_down_fallback_wave_detailed,
+    should_emit_scale_down_rung, u256_to_bigint, ScaleDownEvalInput, ScaleDownLadderConfig,
+    ScaleDownRungEvaluation, ScaleDownRungOutcome, ScaleDownTemplateSource, SettlementAndPacker,
+    SettlementCandidateInput, SettlementComputeContext, SettlementConfig,
+    SettlementExecutionContext, SettledWaveResult, WaveDependencyVersions, WaveSettlementOutcome,
+    WaveSettlementWinnerKind,
 };
 #[cfg(test)]
 use crate::settlement::resolve_wave_dependencies_from_frame;
 use crate::sizing::r3a::{R3aCoarseGridPolicy, R3aExecutionContext, R3aPerHopSeatCache};
 use crate::sizing::{
     evaluate_claim_opportunity_verified, extract_revm_actual_claimed_delta,
-    merge_r3a_overrides_with_state_diff_r12, verify_three_way_claim_conservation,
-    ClaimOpportunityInput, ClaimProofVerificationInput, SizedCycleReport, SizingCycleInput,
-    SizingCycleSource, SizingEngine, SizingEngineConfig, SizingRequest, SizingTrialPhase,
-    VerifiedThreeWayClaimProof, COARSE_WETH_AMOUNTS_WEI,
+    merge_r3a_overrides_with_state_diff_r12, optimize_blackbox_chunked_cycle,
+    simulate_chunked_calldata_on_revm, verify_three_way_claim_conservation, BlackBoxChunkConfig,
+    BlackBoxChunkProbeInput, ClaimOpportunityInput, ClaimProofVerificationInput,
+    RevmChunkSimContext, SizedCycleReport, SizingCycleInput, SizingCycleSource, SizingEngine,
+    SizingEngineConfig, SizingRequest, SizingTrialPhase, VerifiedThreeWayClaimProof,
+    COARSE_WETH_AMOUNTS_WEI,
 };
 use crate::telemetry::artifacts::{
-    format_state_stream_bundle_mode_for_maker_slot, format_state_stream_shadow_signal_id,
+    format_state_stream_bundle_mode_for_maker_slot,
+    format_state_stream_bundle_mode_for_scale_down, format_state_stream_shadow_signal_id,
+    format_state_stream_shadow_signal_id_for_scale_down,
 };
 use crate::telemetry::live_log::{
-    format_state_stream_maker_slot_line, StateStreamMakerSlotLogRecord,
+    format_state_stream_maker_slot_line, format_state_stream_scale_down_line,
+    StateStreamMakerSlotLogRecord, StateStreamScaleDownLogRecord,
 };
 use crate::telemetry::{
     format_utc_iso8601_ms, new_run_uuid, FrameCompletionRecord, PendingProfitableFrame,
@@ -3624,6 +3633,10 @@ pub struct UnifiedEvaluatorConfig {
     /// Maximum independent PropAMM maker slots submitted per `StateStream` frame sharing the
     /// same EOA nonce (`C14.1 ②b`; default `2`, clamped to `1..=2`; `1` = legacy single-slot).
     pub state_stream_max_maker_slots: usize,
+    /// `C15.2`: 100% black-box non-additivity detector & multi-chunk execution leg optimizer.
+    pub blackbox_chunk_config: BlackBoxChunkConfig,
+    /// `C15.1`: Protocol-agnostic same-nonce scale-down safety rung ladder configuration.
+    pub scale_down_config: ScaleDownLadderConfig,
 }
 
 impl Default for UnifiedEvaluatorConfig {
@@ -3671,6 +3684,8 @@ impl Default for UnifiedEvaluatorConfig {
             pass_b_overlay_max_age_ms: 1_500,
             pass_b_max_hops_cap: DEFAULT_UNIFIED_MAX_HOPS,
             state_stream_max_maker_slots: 2,
+            blackbox_chunk_config: BlackBoxChunkConfig::default(),
+            scale_down_config: ScaleDownLadderConfig::default(),
         }
     }
 }
@@ -4461,6 +4476,7 @@ impl SettlementInputsSig {
 
 struct EmittedWaveSnapshot {
     winner: SettledWaveResult,
+    primary_candidate: Option<SettlementCandidateInput>,
     disposition: WaveDisposition,
     optimal_amount_in_raw: U256,
     enum_cycles_found: usize,
@@ -4789,6 +4805,7 @@ fn populate_winner_packing_causal(c: &mut CausalStageTelemetry, winner: &Settled
     } else {
         None
     };
+    c.chunk_count = winner.chunk_count;
 }
 
 fn winner_actual_evm_gas_used(winner: &SettledWaveResult) -> u64 {
@@ -4824,6 +4841,8 @@ fn winner_shadow_extras(winner: &SettledWaveResult) -> StateStreamShadowExtras {
         packed_cycles: Some(packed_cycles),
         winner_kind,
         gas_limit: Some(winner.wave_candidate.gas_limit.to_string()),
+        chunk_count: winner.chunk_count,
+        scale_down_bps: winner.scale_down_bps,
     }
 }
 
@@ -7417,6 +7436,8 @@ impl UnifiedOpportunityEvaluator {
         if !packed_makers.is_empty() {
             rec.packed_makers = Some(packed_makers);
         }
+        rec.chunk_count = winner.chunk_count;
+        rec.scale_down_bps = winner.scale_down_bps;
         rec.fail_or_revert_reason = fail_or_revert_reason;
         sink.record_checkpoint(rec);
     }
@@ -9720,9 +9741,18 @@ impl UnifiedOpportunityEvaluator {
         // 1. Submit wave through unified `WaveSink` with explicit `SubmissionContext` (`P0-14`):
         //    pre-sign `< 1 µs` validator -> real `fast_sign` stamping `first_wave_ready_at_ms`
         //    strictly POST-SIGN -> post-sign check -> Stage 6.5 safety + multi-channel dispatch!
-        let disp =
-            ctx.wave_sink
-                .submit_wave_with_context(&winner.wave_candidate, submission_ctx, ctx.clock);
+        let mut effective_sub_ctx = submission_ctx.clone();
+        if effective_sub_ctx.chunk_count.is_none() {
+            effective_sub_ctx.chunk_count = winner.chunk_count;
+        }
+        if effective_sub_ctx.scale_down_bps.is_none() {
+            effective_sub_ctx.scale_down_bps = winner.scale_down_bps;
+        }
+        let disp = ctx.wave_sink.submit_wave_with_context(
+            &winner.wave_candidate,
+            &effective_sub_ctx,
+            ctx.clock,
+        );
         if let Some(tx_hash) = disp.signed_tx_hash {
             self.metrics.record_signed_tx_hash(task_id, tx_hash);
         }
@@ -9854,6 +9884,8 @@ impl UnifiedOpportunityEvaluator {
             disp.kind,
             WaveDispositionKind::Submitted | WaveDispositionKind::DryRunSignedReady
         ) && winner.kind == WaveSettlementWinnerKind::SingleCycle
+            && winner.chunk_count.is_none()
+            && winner.scale_down_bps.is_none()
         {
             // `C13.1`: NEVER store flattened multi-cycle `PackedMultiCycle0x16` `edge_ids` in
             // `incumbent_routes`, which feeds Seat #1 (`cyc=0`) single-cycle warm-start.
@@ -9928,9 +9960,16 @@ impl UnifiedOpportunityEvaluator {
         {
             return Err("empty_pinned_venue_versions".to_string());
         }
+        let mut effective_sub_ctx = submission_ctx.clone();
+        if effective_sub_ctx.chunk_count.is_none() {
+            effective_sub_ctx.chunk_count = winner.chunk_count;
+        }
+        if effective_sub_ctx.scale_down_bps.is_none() {
+            effective_sub_ctx.scale_down_bps = winner.scale_down_bps;
+        }
         let disp = ctx.wave_sink.submit_wave_with_context(
             &winner.wave_candidate,
-            submission_ctx,
+            &effective_sub_ctx,
             ctx.clock,
         );
         if let Some(tx_hash) = disp.signed_tx_hash {
@@ -9942,9 +9981,13 @@ impl UnifiedOpportunityEvaluator {
         ) {
             // `C13.1`: NEVER store flattened multi-cycle `PackedMultiCycle0x16` `edge_ids` in
             // `incumbent_routes`, which feeds Seat #1 (`cyc=0`) single-cycle warm-start.
-            // `C14.1 ②b`: Secondary maker-slot waves (`record_as_incumbent == false`) also leave
-            // `slot0` undisturbed as the primary warm-start incumbent.
-            if record_as_incumbent && winner.kind == WaveSettlementWinnerKind::SingleCycle {
+            // `C14.1 ②b` / `C15.1` / `C15.2`: Secondary maker-slot, scale-down, and multi-chunk
+            // waves also leave `incumbent_routes` unpolluted.
+            if record_as_incumbent
+                && winner.kind == WaveSettlementWinnerKind::SingleCycle
+                && winner.chunk_count.is_none()
+                && winner.scale_down_bps.is_none()
+            {
                 self.record_incumbent_route(
                     parent_block,
                     parent_block_hash,
@@ -10128,6 +10171,330 @@ impl UnifiedOpportunityEvaluator {
         });
         let _ = ctx.telemetry.emit_live_log_line(&marker_line);
         let _ = ctx.telemetry.record_wave_disposition(disp);
+    }
+
+    /// `C15.1`: Stages and finalizes telemetry for a same-nonce scale-down safety rung
+    /// (`slot0-scale{bps}`) across `live.log` (`[searcher/state-stream-scale-down]`),
+    /// `state-stream-shadow.jsonl` (with `scaleDownBps`), `causal-telemetry-summary.json`, and
+    /// SQLite `S9_SIGN_WIRE` under its strictly disjoint `(stream, epoch, seq, "slot0-scale{bps}")`
+    /// disposition key, keeping `D14` 4-artifact parity 1:1 exact in BOTH Live and Replay!
+    #[allow(clippy::too_many_arguments)]
+    fn record_scale_down_telemetry(
+        &self,
+        ctx: &OpportunityEvalContext<'_>,
+        scale_eval: &ScaleDownRungEvaluation,
+        disp: &WaveDisposition,
+        trace_id: i64,
+        parent_block: u64,
+        parent_block_hash: B256,
+        stream_name: &str,
+        connection_epoch: u64,
+        seq: u64,
+        received_at_ms: u64,
+        eval_started_at_ms: u64,
+    ) {
+        let winner = &scale_eval.settled;
+        let summary = &scale_eval.summary;
+        let maker_slot_label = if summary.maker_slot == 0 {
+            format!("slot0-scale{}", summary.scale_bps)
+        } else {
+            format!("slot{}-scale{}", summary.maker_slot, summary.scale_bps)
+        };
+        let total_ms = ctx
+            .clock
+            .now_unix_ms()
+            .saturating_sub(eval_started_at_ms)
+            .max(1) as f64;
+        let accepted = matches!(
+            disp.kind,
+            WaveDispositionKind::Submitted | WaveDispositionKind::DryRunSignedReady
+        );
+        let disp_label = match disp.kind {
+            WaveDispositionKind::Submitted => "submitted",
+            WaveDispositionKind::DryRunSignedReady => "dry_run_logged",
+            WaveDispositionKind::RemoteOrderUnknown => "remote_order_unknown",
+            WaveDispositionKind::RejectedStaleQuote => "rejected_stale_quote",
+            WaveDispositionKind::RejectedSafetyGuard => "rejected_safety_guard",
+            WaveDispositionKind::RejectedExpired => "rejected_expired",
+            WaveDispositionKind::ChannelError => "channel_error",
+        };
+        let actual_gas_used = winner_actual_evm_gas_used(winner);
+        let mut shadow_extras = winner_shadow_extras(winner);
+        shadow_extras.scale_down_bps = Some(summary.scale_bps);
+        let signed_tx_hash_hex = disp.signed_tx_hash.map(|h| format!("{h:#x}"));
+        let arb_tx_hash = signed_tx_hash_hex
+            .clone()
+            .unwrap_or_else(|| format!("0x{}", "00".repeat(32)));
+        let hops = u32::try_from(winner.wave_candidate.edge_ids.len()).unwrap_or(u32::MAX);
+
+        if let Some(ref sink) = self.telemetry_sink {
+            let shadow = StateStreamShadowRecord {
+                ts: format_utc_iso8601_ms(ctx.clock.now_unix_ms() as i64),
+                stream_name: stream_name.to_string(),
+                snapshot_seq: seq,
+                disposition: disp_label.to_string(),
+                accepted,
+                channel: format!("{:?}", disp.channel).to_ascii_lowercase(),
+                bundle_mode: format_state_stream_bundle_mode_for_scale_down(
+                    summary.maker_slot,
+                    summary.scale_bps,
+                ),
+                mode: if disp.kind == WaveDispositionKind::Submitted {
+                    "live".to_string()
+                } else {
+                    "dry-run".to_string()
+                },
+                submission_id: disp.submission_id.clone().unwrap_or_default(),
+                arb_tx_hash: arb_tx_hash.clone(),
+                revision: winner.wave_candidate.revision,
+                signal_id: format_state_stream_shadow_signal_id_for_scale_down(
+                    stream_name,
+                    seq,
+                    winner.wave_candidate.target_block,
+                    summary.maker_slot,
+                    summary.scale_bps,
+                ),
+                target_block: winner.wave_candidate.target_block,
+                replacement_uuid: winner.wave_candidate.logical_replacement_uuid.clone(),
+                wire_replacement_uuid: new_run_uuid(),
+                wave: winner.wave_candidate.wave_index,
+                bundle_order: vec![arb_tx_hash],
+                tx_count: 1,
+                reverting_tx_hashes: Vec::new(),
+                builders: vec![stream_name.to_string()],
+                profit_token: format!("{:#x}", winner.wave_candidate.profit_token),
+                bribe_mode: format!("{:?}", winner.bribe_mode).to_ascii_lowercase(),
+                amount_in_weth: winner.optimal_amount_in_raw.to_string(),
+                gross_profit_raw: winner.wave_candidate.gross_profit_wei.to_string(),
+                gross_profit_weth: winner.wave_candidate.gross_profit_wei.to_string(),
+                base_gas_cost_wei: winner.economics.base_gas_cost_wei.to_string(),
+                coinbase_bid_wei: winner.wave_candidate.coinbase_bid_wei.to_string(),
+                net_profit_wei: winner.wave_candidate.net_profit_wei.to_string(),
+                gas_used: actual_gas_used.to_string(),
+                hops,
+                edge_ids: winner.wave_candidate.edge_ids.clone(),
+                eval_ms: total_ms,
+            };
+            let log_rec = StateStreamLogRecord {
+                stream_name: stream_name.to_string(),
+                connection_epoch,
+                target_block: winner.wave_candidate.target_block,
+                seq,
+                outcome: StateStreamEvalOutcome::ProfitableOpportunity,
+                venues: 1,
+                slots: 1,
+                probed: 0,
+                cycles: 1,
+                r2_cap: 0,
+                r2_ms: 0.0,
+                enum_ms: 0.0,
+                r3a_ms: 0.0,
+                r3a_build_ms: 0.0,
+                r3a_rust_ms: 0.0,
+                total_ms,
+                closure_fallback: false,
+                received_at_ms,
+                queued_at_ms: received_at_ms.min(eval_started_at_ms),
+                eval_started_at_ms,
+                first_wave_ready_at_ms: disp.first_wave_ready_at_ms,
+                r2_cache_hit: None,
+                r2_wit_hit: None,
+                r2_dirty: None,
+                r2_loc_hit: None,
+                r2_loc_ms: None,
+                r3a_trials: None,
+                best_gross_wei: Some(winner.wave_candidate.gross_profit_wei.to_string()),
+                gas_used: Some(actual_gas_used),
+                reason: None,
+            };
+            let _ = sink.stage_profitable_frame_for_disposition_with_causal_and_shadow_extras(
+                PendingProfitableFrame {
+                    trace_id,
+                    stream_name: stream_name.to_string(),
+                    connection_epoch,
+                    seq,
+                    target_block: winner.wave_candidate.target_block,
+                    parent_block,
+                    parent_block_hash: format!("{parent_block_hash:#x}"),
+                    is_hot_frame: true,
+                    used_frozen_closure: true,
+                    log_record: log_rec,
+                    recording_facts: empty_recording_facts(),
+                    callback_emit_to_ts_enter_ms: Some(0),
+                    shadow_record: Some(shadow),
+                },
+                None,
+                Some(&shadow_extras),
+            );
+        }
+
+        let marker_line = format_state_stream_scale_down_line(&StateStreamScaleDownLogRecord {
+            stream_name: stream_name.to_string(),
+            connection_epoch,
+            target_block: winner.wave_candidate.target_block,
+            seq,
+            maker_slot: maker_slot_label,
+            scale_down_bps: summary.scale_bps,
+            logical_replacement_uuid: winner.wave_candidate.logical_replacement_uuid.clone(),
+            disposition: disp_label.to_string(),
+            primary_amount_in_raw: summary.primary_amount_in_raw.to_string(),
+            scaled_amount_in_raw: summary.scaled_amount_in_raw.to_string(),
+            gross_profit_wei: winner.wave_candidate.gross_profit_wei.to_string(),
+            coinbase_bid_wei: winner.wave_candidate.coinbase_bid_wei.to_string(),
+            net_profit_wei: winner.wave_candidate.net_profit_wei.to_string(),
+            gas_used: actual_gas_used,
+            gas_limit: winner.wave_candidate.gas_limit,
+            hops,
+            fast_patch: summary.patch_used_template_fast_path,
+            eval_wall_us: summary.eval_wall_us,
+            signed_tx_hash: signed_tx_hash_hex,
+        });
+        let _ = ctx.telemetry.emit_live_log_line(&marker_line);
+        let _ = ctx.telemetry.record_wave_disposition(disp);
+    }
+
+    /// `C15.2`: Runs the 100% black-box non-additivity probe & multi-chunk optimizer on the top
+    /// qualifying WETH single-cycle candidate (`cfg.enabled && single_gross >= min_primary_gross_wei
+    /// && edge_ids.len() <= 3`) using the warm `R3aFrameSession`, settling any strict post-gas winner
+    /// through `settle_and_verify_chunked_cycle_winner` (`V5Dynamic0x17`).
+    #[allow(clippy::too_many_arguments)]
+    fn try_probe_and_settle_blackbox_chunked_winner(
+        &self,
+        settle_inputs: &[SettlementCandidateInput],
+        settlement_ctx: &SettlementExecutionContext,
+        settle_compute_ctx: SettlementComputeContext,
+        r3a_session: Option<&R3aFrameSession>,
+        compiled_seat_cache: &HashMap<String, CachedSeatCompileOutcome>,
+        chunk_probe_cache: &mut HashMap<(String, U256, U256), Option<SettledWaveResult>>,
+        cancel_token: &Arc<AtomicBool>,
+        clock: &dyn RuntimeClock,
+    ) -> Result<Option<SettledWaveResult>, String> {
+        let cfg = &self.config.blackbox_chunk_config;
+        if !cfg.enabled
+            || cancel_token.load(Ordering::Acquire)
+            || (settlement_ctx.frame_deadline_ms > 0
+                && clock.now_unix_ms() >= settlement_ctx.frame_deadline_ms)
+        {
+            return Ok(None);
+        }
+        let Some(compiler) = self.route_compiler.as_ref() else {
+            return Ok(None);
+        };
+
+        // Pick top qualifying WETH single-cycle candidate (`edge_ids.len() <= 3`,
+        // `gross_profit_weth >= cfg.min_primary_gross_wei`).
+        let base_fee_u256 = U256::from(settlement_ctx.next_base_fee_wei);
+        let top_cand = settle_inputs
+            .iter()
+            .filter(|c| {
+                c.profit_token == self.config.weth_address
+                    && (2..=3).contains(&c.edge_ids.len())
+                    && !c.amount_in_raw.is_zero()
+                    && u128::try_from(c.gross_profit_weth)
+                        .is_ok_and(|g| g >= cfg.min_primary_gross_wei)
+            })
+            .max_by(|a, b| {
+                let est_net = |c: &SettlementCandidateInput| {
+                    c.gross_profit_weth
+                        .saturating_sub(U256::from(c.raw_swap_gas_used).saturating_mul(base_fee_u256))
+                };
+                est_net(a)
+                    .cmp(&est_net(b))
+                    .then_with(|| a.gross_profit_weth.cmp(&b.gross_profit_weth))
+                    .then_with(|| b.cycle_index.cmp(&a.cycle_index))
+            });
+        let Some(top_cand) = top_cand else {
+            return Ok(None);
+        };
+        let Ok(single_gross_wei) = u128::try_from(top_cand.gross_profit_weth) else {
+            return Ok(None);
+        };
+
+        let rk = canonical_cycle_route_key(&top_cand.edge_ids);
+        let cache_key = (rk.clone(), top_cand.amount_in_raw, top_cand.gross_profit_weth);
+        if let Some(cached) = chunk_probe_cache.get(&cache_key) {
+            return Ok(cached.clone());
+        }
+
+        let profit_tail_edge_id = match compiled_seat_cache.get(&rk) {
+            Some(CachedSeatCompileOutcome::Ready(entry)) => entry
+                .dep_plan
+                .as_ref()
+                .and_then(|p| p.tail_conversion_edge_id.clone())
+                .or_else(|| entry.template.tail_conversion_edge_id.clone()),
+            _ => None,
+        };
+        let probe_input = BlackBoxChunkProbeInput {
+            edge_ids: top_cand.edge_ids.clone(),
+            single_optimal_amount_in: top_cand.amount_in_raw,
+            single_gross_wei,
+            single_gas_used: top_cand.raw_swap_gas_used,
+            base_fee_wei: settlement_ctx.next_base_fee_wei,
+            profit_tail_edge_id,
+            max_total_amount_in: None,
+        };
+        let sim_ctx = RevmChunkSimContext {
+            revm_core: self.revm_core.as_ref(),
+            session: r3a_session,
+            chain_id: settlement_ctx.chain_id,
+            parent_hash: settlement_ctx.head_hash,
+            target_env: &settlement_ctx.target_env,
+            blob_base_fee: settlement_ctx.blob_base_fee,
+            executor_address: settlement_ctx.executor_address,
+            owner_address: settlement_ctx.owner_address,
+            profit_token: top_cand.profit_token,
+            pre_balance_slot: top_cand.pre_balance_slot,
+            base_r3a_overrides: &settlement_ctx.base_r3a_overrides,
+            required_code_bundle_ids: &settlement_ctx.required_code_bundle_ids,
+            gas_limit: cfg.max_total_gas.saturating_add(400_000).max(2_000_000),
+            deadline_ms: settlement_ctx.frame_deadline_ms,
+            cancel_flag: settlement_ctx.cancel_flag.as_deref(),
+            priority_tier: settle_compute_ctx.priority_tier,
+            stream_weight: settle_compute_ctx.stream_weight,
+        };
+
+        let probe_res = optimize_blackbox_chunked_cycle(
+            cfg,
+            compiler.as_ref(),
+            &probe_input,
+            |compiled| {
+                if cancel_token.load(Ordering::Acquire)
+                    || (settlement_ctx.frame_deadline_ms > 0
+                        && clock.now_unix_ms() >= settlement_ctx.frame_deadline_ms)
+                {
+                    return Err("cancelled_or_deadline_expired".to_string());
+                }
+                simulate_chunked_calldata_on_revm(&sim_ctx, compiled, clock)
+            },
+        );
+        let chunk_winner = match probe_res {
+            Ok(Some(w)) => w,
+            Ok(None) => {
+                chunk_probe_cache.insert(cache_key, None);
+                return Ok(None);
+            }
+            Err(e) if e == "cancelled_or_deadline_expired" => return Ok(None),
+            Err(e) if is_fatal_infra_error(&e) => return Err(e),
+            Err(_) => {
+                chunk_probe_cache.insert(cache_key, None);
+                return Ok(None);
+            }
+        };
+
+        let settled_opt = self
+            .sizing_engine
+            .settlement_packer()
+            .settle_and_verify_chunked_cycle_winner(
+                Some(self.revm_core.as_ref()),
+                r3a_session,
+                settlement_ctx,
+                settle_compute_ctx,
+                top_cand,
+                &chunk_winner,
+                clock,
+            )?;
+        chunk_probe_cache.insert(cache_key, settled_opt.clone());
+        Ok(settled_opt)
     }
 
     /// `C12.3C-2`: Single-owner per-frame terminal telemetry finalizer paired with
@@ -13664,6 +14031,8 @@ impl UnifiedOpportunityEvaluator {
             first_signed_at_ms: Option<u64>,
             best_emitted: Option<EmittedWaveSnapshot>,
             slot1_emitted: Option<(SettledWaveResult, WaveDisposition)>,
+            scale_down_emitted: Option<(ScaleDownRungEvaluation, WaveDisposition)>,
+            chunk_probe_cache: HashMap<(String, U256, U256), Option<SettledWaveResult>>,
             last_rejected_attempt: Option<EmittedWaveSnapshot>,
             preempted_after_emit: bool,
             enum_max_hop_done: u8,
@@ -13703,6 +14072,8 @@ impl UnifiedOpportunityEvaluator {
             first_signed_at_ms: None,
             best_emitted: None,
             slot1_emitted: None,
+            scale_down_emitted: None,
+            chunk_probe_cache: HashMap::new(),
             last_rejected_attempt: None,
             preempted_after_emit: false,
             enum_max_hop_done: 0,
@@ -13911,7 +14282,7 @@ impl UnifiedOpportunityEvaluator {
                     .r3a_per_hop_settlement_calls_total
                     .fetch_add(1, Ordering::Relaxed);
                 let s_t0 = Instant::now();
-                let out = if let Some((ref reliable_inputs, ref demoted_inputs)) =
+                let mut out = if let Some((ref reliable_inputs, ref demoted_inputs)) =
                     demoted_slot0_partition
                 {
                     let reliable_out = self
@@ -13951,6 +14322,53 @@ impl UnifiedOpportunityEvaluator {
                             ctx.clock,
                         )?
                 };
+                // C15.2: Black-box multi-chunk probe on top qualifying single-cycle candidate
+                // (`cfg.enabled && single_gross_wei >= min_primary_gross_wei && edge_ids.len() <= 3`),
+                // comparing cleanly against BOTH unchunked single-cycle & `packed_0x16`!
+                if !out.cancelled && self.config.blackbox_chunk_config.enabled {
+                    let chunk_candidate_pool: &[SettlementCandidateInput] =
+                        if let Some((ref reliable_inputs, _)) = demoted_slot0_partition {
+                            reliable_inputs.as_slice()
+                        } else {
+                            settle_inputs
+                        };
+                    if let Some(chunk_settled) = self.try_probe_and_settle_blackbox_chunked_winner(
+                        chunk_candidate_pool,
+                        &settlement_ctx,
+                        settle_compute_ctx,
+                        st.r3a_session.as_ref(),
+                        &st.compiled_seat_cache,
+                        &mut st.chunk_probe_cache,
+                        &task.cancel_token,
+                        ctx.clock,
+                    )? {
+                        let chunk_wins = match out.winner.as_ref() {
+                            None => true,
+                            Some(existing) => {
+                                let chunk_surplus = chunk_settled
+                                    .economics
+                                    .coinbase_bid_wei
+                                    .saturating_add(chunk_settled.economics.expected_net_profit_wei);
+                                let existing_surplus = existing
+                                    .economics
+                                    .coinbase_bid_wei
+                                    .saturating_add(existing.economics.expected_net_profit_wei);
+                                chunk_surplus > existing_surplus
+                                    && (
+                                        chunk_settled.economics.coinbase_bid_wei,
+                                        chunk_settled.economics.expected_net_profit_wei,
+                                    ) > (
+                                        existing.economics.coinbase_bid_wei,
+                                        existing.economics.expected_net_profit_wei,
+                                    )
+                            }
+                        };
+                        if chunk_wins {
+                            out.winner = Some(chunk_settled);
+                            out.rejected_reason = None;
+                        }
+                    }
+                }
                 st.settle_wall_us_total = st
                     .settle_wall_us_total
                     .saturating_add(u64::try_from(s_t0.elapsed().as_micros()).unwrap_or(u64::MAX));
@@ -13987,11 +14405,32 @@ impl UnifiedOpportunityEvaluator {
                         is_state_stream,
                         has_active_or_venue_provenance,
                     )?;
-                    let best_opt_amt = winner
-                        .selected_cycle_indices
-                        .first()
-                        .and_then(|ci| opt_amts_by_ci.get(ci).copied())
-                        .unwrap_or(winner.optimal_amount_in_raw);
+                    let best_opt_amt = if winner.chunk_count.is_some() {
+                        winner.optimal_amount_in_raw
+                    } else {
+                        winner
+                            .selected_cycle_indices
+                            .first()
+                            .and_then(|ci| opt_amts_by_ci.get(ci).copied())
+                            .unwrap_or(winner.optimal_amount_in_raw)
+                    };
+                    let primary_candidate = if winner.kind == WaveSettlementWinnerKind::SingleCycle
+                        && winner.chunk_count.is_none()
+                    {
+                        let win_rk = canonical_cycle_route_key(&winner.wave_candidate.edge_ids);
+                        winner
+                            .selected_cycle_indices
+                            .first()
+                            .and_then(|&ci| settle_inputs.iter().find(|s| s.cycle_index == ci))
+                            .or_else(|| {
+                                settle_inputs.iter().find(|s| {
+                                    canonical_cycle_route_key(&s.edge_ids) == win_rk
+                                })
+                            })
+                            .cloned()
+                    } else {
+                        None
+                    };
                     let signed_ms = disp
                         .first_wave_ready_at_ms
                         .unwrap_or_else(|| ctx.clock.now_unix_ms());
@@ -14001,6 +14440,7 @@ impl UnifiedOpportunityEvaluator {
                     }
                     let snap = EmittedWaveSnapshot {
                         winner,
+                        primary_candidate,
                         disposition: disp_with_ts,
                         optimal_amount_in_raw: best_opt_amt,
                         enum_cycles_found: enum_cycles_cnt,
@@ -14753,6 +15193,52 @@ impl UnifiedOpportunityEvaluator {
                     slot1_fail,
                 );
             }
+            if let Some((ref scale_eval, ref scale_disp)) = st.scale_down_emitted {
+                let scale_winner = &scale_eval.settled;
+                let scale_slot_label = if scale_eval.summary.maker_slot == 0 {
+                    format!("slot0-scale{}", scale_eval.summary.scale_bps)
+                } else {
+                    format!(
+                        "slot{}-scale{}",
+                        scale_eval.summary.maker_slot, scale_eval.summary.scale_bps
+                    )
+                };
+                let scale_gas = if bundle.snapshot.next_base_fee_wei > 0 {
+                    u64::try_from(
+                        scale_winner.economics.base_gas_cost_wei
+                            / U256::from(bundle.snapshot.next_base_fee_wei),
+                    )
+                    .unwrap_or(scale_winner.wave_candidate.gas_limit)
+                } else {
+                    scale_winner.wave_candidate.gas_limit
+                };
+                let scale_fail = (!matches!(
+                    scale_disp.kind,
+                    WaveDispositionKind::Submitted | WaveDispositionKind::DryRunSignedReady
+                ))
+                .then(|| {
+                    scale_disp
+                        .reason
+                        .clone()
+                        .unwrap_or_else(|| format!("{:?}", scale_disp.kind))
+                });
+                self.emit_cp4_winner(
+                    task.source,
+                    &stream_name,
+                    target_block,
+                    bundle.snapshot.timestamp_sec,
+                    seq,
+                    cp_ts_ms,
+                    &scale_slot_label,
+                    scale_winner,
+                    scale_winner.optimal_amount_in_raw,
+                    scale_gas,
+                    bundle.snapshot.static_topology.as_ref(),
+                    Some(&r2_bundle.ownership.venue_keys_by_edge),
+                    frame_opt,
+                    scale_fail,
+                );
+            }
             let recording_facts = RecordedEvaluationFacts {
                 r2_quotes: r2_quote_facts,
                 enum_table: None,
@@ -14840,6 +15326,30 @@ impl UnifiedOpportunityEvaluator {
                     WaveDispositionKind::Submitted | WaveDispositionKind::DryRunSignedReady
                 );
             }
+            let mut scale_down_accepted = false;
+            if let Some((ref scale_eval, ref scale_disp)) = st.scale_down_emitted {
+                if is_state_stream {
+                    let scale_trace_id =
+                        self.next_trace_id.fetch_add(1, Ordering::Relaxed) as i64;
+                    self.record_scale_down_telemetry(
+                        ctx,
+                        scale_eval,
+                        scale_disp,
+                        scale_trace_id,
+                        bundle.snapshot.block_number,
+                        bundle.snapshot.block_hash,
+                        &stream_name,
+                        connection_epoch,
+                        seq,
+                        received_at_ms,
+                        eval_started_at_ms,
+                    );
+                }
+                scale_down_accepted = matches!(
+                    scale_disp.kind,
+                    WaveDispositionKind::Submitted | WaveDispositionKind::DryRunSignedReady
+                );
+            }
             let measured_total_gas = if bundle.snapshot.next_base_fee_wei > 0 {
                 u64::try_from(
                     best.winner.economics.base_gas_cost_wei
@@ -14849,8 +15359,9 @@ impl UnifiedOpportunityEvaluator {
             } else {
                 best.winner.wave_candidate.gas_limit
             };
-            let mut waves_emitted =
-                u64::from(st.emitted_wave_count.max(1)).saturating_add(u64::from(slot1_accepted));
+            let mut waves_emitted = u64::from(st.emitted_wave_count.max(1))
+                .saturating_add(u64::from(slot1_accepted))
+                .saturating_add(u64::from(scale_down_accepted));
             let _ = st.r3a_session.take();
             let pass_a_accepted = matches!(
                 best.disposition.kind,
@@ -15842,6 +16353,147 @@ impl UnifiedOpportunityEvaluator {
                         Err(_) => {
                             // Never jeopardize an already-submitted `slot0` winner on non-fatal
                             // secondary `slot1` settlement errors.
+                        }
+                    }
+                }
+            }
+        }
+
+        // C15.1 (Path 1): Protocol-Agnostic Same-Nonce Scale-Down Safety Rung (`slot0-scale{bps}`).
+        // Runs STRICTLY AFTER `slot0` primary wave is settled & emitted (0.00 ms extra primary
+        // `firstE2eUs` latency!), reusing the warm `R3aFrameSession` and precompiled `CachedCycleTemplate`.
+        if is_state_stream
+            && self.config.scale_down_config.enabled
+            && !sizing_cancelled
+            && !final_sizing.cancelled
+            && !final_sizing.stale_tip
+            && !task.cancel_token.load(Ordering::Acquire)
+            && (frame_deadline_ms == 0 || ctx.clock.now_unix_ms() < frame_deadline_ms)
+            && (quote_expiry_ms == 0 || ctx.clock.now_unix_ms() < quote_expiry_ms)
+        {
+            if let (Some(slot0_snap), Some(ovs_scale), Some(compiler)) = (
+                per_hop_state.best_emitted.as_ref(),
+                per_hop_state.r3a_overrides.clone(),
+                self.route_compiler.as_ref(),
+            ) {
+                if should_emit_scale_down_rung(
+                    &self.config.scale_down_config,
+                    task.source,
+                    &slot0_snap.winner,
+                ) {
+                    if let Some(ref primary_cand) = slot0_snap.primary_candidate {
+                        let slot0_rk =
+                            canonical_cycle_route_key(&slot0_snap.winner.wave_candidate.edge_ids);
+                        let seat_entry = match per_hop_state.compiled_seat_cache.get(&slot0_rk) {
+                            Some(CachedSeatCompileOutcome::Ready(entry)) => Some(entry.as_ref()),
+                            _ => None,
+                        };
+                        let template_src = match seat_entry {
+                            Some(entry) => ScaleDownTemplateSource::Cached(&entry.template),
+                            None => ScaleDownTemplateSource::None,
+                        };
+                        let profit_tail_edge_id = seat_entry.and_then(|entry| {
+                            entry
+                                .dep_plan
+                                .as_ref()
+                                .and_then(|p| p.tail_conversion_edge_id.as_deref())
+                                .or(entry.template.tail_conversion_edge_id.as_deref())
+                        });
+                        let route_cap = seat_entry.and_then(|entry| {
+                            (!entry.template.max_flash_amount.is_zero())
+                                .then_some(entry.template.max_flash_amount)
+                        });
+                        let scale_cancel_gen = slot0_snap.winner.wave_candidate.cancel_gen;
+                        let scale_uuid = format_logical_replacement_uuid_for_scale_down(
+                            &stream_name,
+                            target_block,
+                            u64::from(scale_cancel_gen),
+                            0,
+                            self.config.scale_down_config.scale_bps,
+                        );
+                        let scale_base_ctx = SettlementExecutionContext {
+                            chain_id: self.config.chain_id,
+                            stream_name: stream_name.clone(),
+                            connection_epoch,
+                            seq,
+                            target_block,
+                            parent_block: bundle.snapshot.block_number,
+                            head_hash: bundle.snapshot.block_hash,
+                            graph_generation: bundle.snapshot.graph_generation,
+                            execution_epoch: bundle.execution_epoch,
+                            logical_replacement_uuid: scale_uuid,
+                            cancel_gen: scale_cancel_gen,
+                            revision: 0,
+                            wave_index: 1,
+                            executor_address: self.config.executor_address,
+                            owner_address: self.config.owner_address,
+                            nonce: 0,
+                            next_base_fee_wei: bundle.snapshot.next_base_fee_wei,
+                            wallet_balance_wei: self.config.wallet_balance_wei,
+                            target_env: target_env.clone(),
+                            blob_base_fee: None,
+                            base_r3a_overrides: ovs_scale,
+                            forbidden_r2_harness_addresses: self
+                                .config
+                                .forbidden_r2_harness_addresses
+                                .clone(),
+                            required_code_bundle_ids: self.config.required_code_bundle_ids.clone(),
+                            quote_expiry_ms,
+                            frame_deadline_ms,
+                            received_at_ms,
+                            eval_started_at_ms,
+                            cancel_flag: Some(Arc::clone(&task.cancel_token)),
+                        };
+                        let scale_compute_ctx =
+                            SettlementComputeContext::new(task_priority_tier, task_stream_weight);
+                        let scale_input = ScaleDownEvalInput {
+                            config: &self.config.scale_down_config,
+                            source: task.source,
+                            maker_slot: 0,
+                            primary_winner: &slot0_snap.winner,
+                            primary_candidate: primary_cand,
+                            profit_tail_edge_id,
+                            template: template_src,
+                            route_cap,
+                            compiler: compiler.as_ref(),
+                            packer: self.sizing_engine.settlement_packer(),
+                            revm_core: self.revm_core.as_ref(),
+                            session: per_hop_state.r3a_session.as_ref(),
+                            base_ctx: &scale_base_ctx,
+                            compute_ctx: scale_compute_ctx,
+                            clock: ctx.clock,
+                        };
+                        match evaluate_scale_down_fallback_wave_detailed(&scale_input) {
+                            Ok(ScaleDownRungOutcome::Emitted(mut eval_box)) => {
+                                let rev_sd = self.next_revision.fetch_add(1, Ordering::Relaxed);
+                                eval_box.settled.wave_candidate.revision = rev_sd;
+                                eval_box.settled.scale_down_bps = Some(eval_box.summary.scale_bps);
+                                let mut scale_sub_ctx = sub_ctx.clone();
+                                scale_sub_ctx.scale_down_bps = Some(eval_box.summary.scale_bps);
+                                scale_sub_ctx.chunk_count = None;
+                                if let Ok(scale_disp) = self.submit_settled_wave_wire_with_incumbent(
+                                    ctx,
+                                    &eval_box.settled,
+                                    &scale_sub_ctx,
+                                    task.task_id,
+                                    bundle.snapshot.block_number,
+                                    bundle.snapshot.block_hash,
+                                    &stream_name,
+                                    seq,
+                                    is_state_stream,
+                                    has_active_or_venue_provenance,
+                                    false,
+                                ) {
+                                    per_hop_state.scale_down_emitted =
+                                        Some((*eval_box, scale_disp));
+                                }
+                            }
+                            Ok(ScaleDownRungOutcome::Skipped(_)) => {}
+                            Err(err) if is_fatal_infra_error(&err) => return Err(err),
+                            Err(_) => {
+                                // Never jeopardize an already-submitted primary `slot0` wave on
+                                // non-fatal scale-down evaluation errors.
+                            }
                         }
                     }
                 }
@@ -21061,6 +21713,8 @@ mod tests {
             on_chain_floor_payout_wei: None,
             packed_safe_raw_swap_gas: None,
             secondary_evaporable_refund: None,
+            chunk_count: None,
+            scale_down_bps: None,
         };
         let sub_ctx = SubmissionContext::default();
         let _disp = eval.submit_and_record_settled_wave(
@@ -21714,6 +22368,8 @@ mod tests {
             on_chain_floor_payout_wei: None,
             packed_safe_raw_swap_gas: None,
             secondary_evaporable_refund: None,
+            chunk_count: None,
+            scale_down_bps: None,
         };
         let _ = eval.submit_and_record_settled_wave(
             &ctx,
@@ -22930,6 +23586,8 @@ mod tests {
             on_chain_floor_payout_wei: None,
             packed_safe_raw_swap_gas: None,
             secondary_evaporable_refund: None,
+            chunk_count: None,
+            scale_down_bps: None,
         };
 
         // Explicit `RecordingWaveSink::submit_wave_with_context` smoke check.
@@ -24903,6 +25561,8 @@ mod tests {
             on_chain_floor_payout_wei: None,
             packed_safe_raw_swap_gas: None,
             secondary_evaporable_refund: None,
+            chunk_count: None,
+            scale_down_bps: None,
         };
         let disp = evaluator.submit_and_record_settled_wave(
             &ctx,
@@ -28009,10 +28669,11 @@ mod tests {
     ///   and calls `WETH_ADDRESS` with `delta` to credit `balanceOf[executor]`.
     fn build_c12_3c_mock_tag_executor_code(weth: Address) -> Vec<u8> {
         let mut code = Vec::with_capacity(140);
-        // mem[0x00] = 0 (total_delta), mem[0x20] = 0 (found_flag), stack: [i = 0]
+        // mem[0x00] = 0 (total_delta), mem[0x20] = 0 (found_flag), mem[0x60] = 0 (seen_tags bitmask), stack: [i = 0]
         code.extend_from_slice(&[
             0x60, 0x00, 0x60, 0x00, 0x52, // MSTORE(0x00, 0)
             0x60, 0x00, 0x60, 0x20, 0x52, // MSTORE(0x20, 0)
+            0x60, 0x00, 0x60, 0x60, 0x52, // MSTORE(0x60, 0)
             0x60, 0x00, // PUSH1 0 (i)
         ]);
         let loop_pc = code.len() as u16;
@@ -28042,9 +28703,25 @@ mod tests {
         let j_next = code.len();
         code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]); // PUSH2 next_pc; JUMPI
 
-        // Matched: tag = w & 0xff; d = SLOAD(tag); if d == 0 -> revert
+        // Matched: tag = w & 0xff; credit each distinct tag at most once per tx (integral AMM
+        // semantics while still summing distinct packed `0x16` tags!).
         code.extend_from_slice(&[
             0x60, 0xff, 0x16, // PUSH1 0xff; AND -> [i, tag]
+            0x60, 0x01, // [i, tag, 1]
+            0x81, // DUP2 -> [i, tag, 1, tag]
+            0x1b, // SHL(tag, 1) -> [i, tag, bit]
+            0x80, // DUP1 -> [i, tag, bit, bit]
+            0x60, 0x60, 0x51, // MLOAD(0x60) -> [i, tag, bit, bit, mask]
+            0x16, // AND -> [i, tag, bit, seen]
+        ]);
+        let j_dup_tag = code.len();
+        code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]); // PUSH2 dup_tag_pc; JUMPI
+
+        // Mark tag seen: mem[0x60] |= bit, then d = SLOAD(tag); if d == 0 -> revert
+        code.extend_from_slice(&[
+            0x60, 0x60, 0x51, // MLOAD(0x60) -> [i, tag, bit, mask]
+            0x17, // OR -> [i, tag, mask|bit]
+            0x60, 0x60, 0x52, // MSTORE(0x60, mask|bit) -> [i, tag]
             0x54, // SLOAD -> [i, d]
             0x80, 0x15, // DUP1; ISZERO -> [i, d, d==0]
         ]);
@@ -28060,6 +28737,15 @@ mod tests {
             0x60, 0x04, 0x01, // i += 4
         ]);
         let j_loop_after_hit = code.len();
+        code.extend_from_slice(&[0x61, 0x00, 0x00, 0x56]); // PUSH2 loop_pc; JUMP
+
+        let dup_tag_pc = code.len() as u16;
+        code.extend_from_slice(&[
+            0x5b, // JUMPDEST (dup_tag_pc) [i, tag, bit]
+            0x50, 0x50, // POP bit; POP tag -> [i]
+            0x60, 0x04, 0x01, // i += 4
+        ]);
+        let j_loop_after_dup = code.len();
         code.extend_from_slice(&[0x61, 0x00, 0x00, 0x56]); // PUSH2 loop_pc; JUMP
 
         let next_pc = code.len() as u16;
@@ -28109,8 +28795,10 @@ mod tests {
         };
         patch(&mut code, j_done, done_pc);
         patch(&mut code, j_next, next_pc);
+        patch(&mut code, j_dup_tag, dup_tag_pc);
         patch(&mut code, j_rev_zero, rev_pc);
         patch(&mut code, j_loop_after_hit, loop_pc);
+        patch(&mut code, j_loop_after_dup, loop_pc);
         patch(&mut code, j_loop_next, loop_pc);
         patch(&mut code, j_rev_none, rev_pc);
         patch(&mut code, j_rev_call, rev_pc);
@@ -28563,6 +29251,11 @@ mod tests {
                 enable_whale_extrapolation: false,
                 require_trusted_metadata_for_wave: false,
                 verify_final_sweep_on_revm: false,
+                state_stream_max_maker_slots: 1,
+                scale_down_config: ScaleDownLadderConfig {
+                    enabled: false,
+                    ..ScaleDownLadderConfig::default()
+                },
                 ..UnifiedEvaluatorConfig::default()
             },
             Arc::clone(&harness.revm),
@@ -29714,6 +30407,10 @@ mod tests {
                 enable_whale_extrapolation: false,
                 require_trusted_metadata_for_wave: false,
                 verify_final_sweep_on_revm: false,
+                scale_down_config: ScaleDownLadderConfig {
+                    enabled: false,
+                    ..ScaleDownLadderConfig::default()
+                },
                 ..UnifiedEvaluatorConfig::default()
             },
             Arc::clone(&harness.revm),
@@ -29920,6 +30617,8 @@ mod tests {
             on_chain_floor_payout_wei: None,
             packed_safe_raw_swap_gas: None,
             secondary_evaporable_refund: None,
+            chunk_count: None,
+            scale_down_bps: None,
         };
         populate_winner_packing_causal(
             &mut c_none,
@@ -30640,6 +31339,8 @@ mod tests {
                 on_chain_floor_payout_wei: None,
                 packed_safe_raw_swap_gas: None,
                 secondary_evaporable_refund: None,
+                chunk_count: None,
+                scale_down_bps: None,
             }
         };
 
@@ -31019,11 +31720,12 @@ mod tests {
     /// `STATICCALL(oracle, abi.encode(tag))` (so R-12 protects `BOTVM_EXECUTOR` while pool/oracle
     /// `stateDiff` slots drive realized profits!), and crediting `WETH_ADDRESS` with total `delta`.
     fn build_c13_3_mock_oracle_tag_executor_code(weth: Address, oracle: Address) -> Vec<u8> {
-        let mut code = Vec::with_capacity(200);
-        // mem[0x00] = 0 (total_delta), mem[0x20] = 0 (found_flag), stack: [i = 0]
+        let mut code = Vec::with_capacity(240);
+        // mem[0x00] = 0 (total_delta), mem[0x20] = 0 (found_flag), mem[0x60] = 0 (seen_tags bitmask), stack: [i = 0]
         code.extend_from_slice(&[
             0x60, 0x00, 0x60, 0x00, 0x52, // MSTORE(0x00, 0)
             0x60, 0x00, 0x60, 0x20, 0x52, // MSTORE(0x20, 0)
+            0x60, 0x00, 0x60, 0x60, 0x52, // MSTORE(0x60, 0)
             0x60, 0x00, // PUSH1 0 (i)
         ]);
         let loop_pc = code.len() as u16;
@@ -31041,9 +31743,25 @@ mod tests {
         let j_next = code.len();
         code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
 
-        // Matched: tag = w & 0xff; MSTORE(0x40, tag); STATICCALL(gas, oracle, 0x40, 0x20, 0x40, 0x20)
+        // Matched: tag = w & 0xff; credit each distinct tag at most once per tx (integral AMM
+        // semantics while still summing distinct packed `0x16` tags!).
         code.extend_from_slice(&[
             0x60, 0xff, 0x16, // [i, tag]
+            0x60, 0x01, // [i, tag, 1]
+            0x81, // DUP2 -> [i, tag, 1, tag]
+            0x1b, // SHL(tag, 1) -> [i, tag, bit]
+            0x80, // DUP1 -> [i, tag, bit, bit]
+            0x60, 0x60, 0x51, // MLOAD(0x60) -> [i, tag, bit, bit, mask]
+            0x16, // AND -> [i, tag, bit, seen]
+        ]);
+        let j_dup_tag = code.len();
+        code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+
+        // Mark tag seen: mem[0x60] |= bit; MSTORE(0x40, tag); STATICCALL(gas, oracle, 0x40, 0x20, 0x40, 0x20)
+        code.extend_from_slice(&[
+            0x60, 0x60, 0x51, // [i, tag, bit, mask]
+            0x17, // OR -> [i, tag, mask|bit]
+            0x60, 0x60, 0x52, // MSTORE(0x60, mask|bit) -> [i, tag]
             0x60, 0x40, 0x52, // MSTORE(0x40, tag) -> [i]
             0x60, 0x20, // retSize = 32
             0x60, 0x40, // retOffset = 0x40
@@ -31076,6 +31794,15 @@ mod tests {
         let j_loop_after_hit = code.len();
         code.extend_from_slice(&[0x61, 0x00, 0x00, 0x56]);
 
+        let dup_tag_pc = code.len() as u16;
+        code.extend_from_slice(&[
+            0x5b, // JUMPDEST (dup_tag_pc) [i, tag, bit]
+            0x50, 0x50, // POP bit; POP tag -> [i]
+            0x60, 0x04, 0x01, // i += 4
+        ]);
+        let j_loop_after_dup = code.len();
+        code.extend_from_slice(&[0x61, 0x00, 0x00, 0x56]);
+
         let next_pc = code.len() as u16;
         code.extend_from_slice(&[0x5b, 0x50, 0x60, 0x01, 0x01]);
         let j_loop_next = code.len();
@@ -31106,9 +31833,11 @@ mod tests {
         };
         patch(&mut code, j_done, done_pc);
         patch(&mut code, j_next, next_pc);
+        patch(&mut code, j_dup_tag, dup_tag_pc);
         patch(&mut code, j_rev_oracle, rev_pc);
         patch(&mut code, j_rev_zero, rev_pc);
         patch(&mut code, j_loop_after_hit, loop_pc);
+        patch(&mut code, j_loop_after_dup, loop_pc);
         patch(&mut code, j_loop_next, loop_pc);
         patch(&mut code, j_rev_none, rev_pc);
         patch(&mut code, j_rev_call, rev_pc);
@@ -32328,11 +33057,14 @@ mod tests {
         }
 
         // 4. Legacy R3a oracle-tag profit credit loop (`0xde 0xad 0xbe <tag>`).
+        //    Deduplicates each distinct tag via a 256-bit bitmask at `mem[0x60]` (integral AMM
+        //    semantics while still summing distinct packed `0x16` tags!).
         let legacy_pc = code.len() as u16;
         code.extend_from_slice(&[
             0x5b, 0x50, // JUMPDEST; POP [i]
             0x60, 0x00, 0x60, 0x00, 0x52, // mem[0x00] = 0
             0x60, 0x00, 0x60, 0x20, 0x52, // mem[0x20] = 0
+            0x60, 0x00, 0x60, 0x60, 0x52, // mem[0x60] = 0 (seen_tags bitmask)
             0x60, 0x00, // [j = 0]
         ]);
         let r3a_loop_pc = code.len() as u16;
@@ -32348,8 +33080,16 @@ mod tests {
         code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
 
         code.extend_from_slice(&[
-            0x60, 0xff, 0x16, 0x60, 0x40, 0x52, 0x60, 0x20, 0x60, 0x40, 0x60, 0x20, 0x60, 0x40,
-            0x73,
+            0x60, 0xff, 0x16, // [j, tag]
+            0x60, 0x01, 0x81, 0x1b, // [j, tag, bit = 1 << tag]
+            0x80, 0x60, 0x60, 0x51, 0x16, // [j, tag, bit, bit & mask]
+        ]);
+        let j_r3a_dup_tag = code.len();
+        code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+
+        code.extend_from_slice(&[
+            0x60, 0x60, 0x51, 0x17, 0x60, 0x60, 0x52, // mem[0x60] |= bit -> [j, tag]
+            0x60, 0x40, 0x52, 0x60, 0x20, 0x60, 0x40, 0x60, 0x20, 0x60, 0x40, 0x73,
         ]);
         code.extend_from_slice(oracle.as_slice());
         code.extend_from_slice(&[0x5a, 0xfa, 0x15]);
@@ -32360,6 +33100,11 @@ mod tests {
             0x60, 0x00, 0x51, 0x01, 0x60, 0x00, 0x52, 0x60, 0x01, 0x60, 0x20, 0x52, 0x60, 0x04,
             0x01, 0x61,
         ]);
+        code.extend_from_slice(&r3a_loop_pc.to_be_bytes());
+        code.push(0x56);
+
+        let r3a_dup_tag_pc = code.len() as u16;
+        code.extend_from_slice(&[0x5b, 0x50, 0x50, 0x60, 0x04, 0x01, 0x61]);
         code.extend_from_slice(&r3a_loop_pc.to_be_bytes());
         code.push(0x56);
 
@@ -32397,6 +33142,7 @@ mod tests {
         patch(&mut code, j_mode_eth, mode_eth_pc);
         patch(&mut code, j_r3a_done, r3a_done_pc);
         patch(&mut code, j_r3a_next, r3a_next_pc);
+        patch(&mut code, j_r3a_dup_tag, r3a_dup_tag_pc);
         for pos in emit_jumps {
             patch(&mut code, pos, emit_direct_pc);
         }
@@ -36499,6 +37245,10 @@ mod tests {
                 owner_address: BOTVM_OWNER,
                 weth_address: WETH_ADDRESS,
                 funding_tokens: vec![WETH_ADDRESS],
+                scale_down_config: ScaleDownLadderConfig {
+                    enabled: false,
+                    ..ScaleDownLadderConfig::default()
+                },
                 ..UnifiedEvaluatorConfig::default()
             },
             Arc::clone(&h_dual.revm),
@@ -36669,6 +37419,10 @@ mod tests {
                 owner_address: BOTVM_OWNER,
                 weth_address: WETH_ADDRESS,
                 funding_tokens: vec![WETH_ADDRESS],
+                scale_down_config: ScaleDownLadderConfig {
+                    enabled: false,
+                    ..ScaleDownLadderConfig::default()
+                },
                 ..UnifiedEvaluatorConfig::default()
             },
             Arc::clone(&h_same.revm),
@@ -36736,6 +37490,10 @@ mod tests {
                 weth_address: WETH_ADDRESS,
                 funding_tokens: vec![WETH_ADDRESS],
                 state_stream_max_maker_slots: 1,
+                scale_down_config: ScaleDownLadderConfig {
+                    enabled: false,
+                    ..ScaleDownLadderConfig::default()
+                },
                 ..UnifiedEvaluatorConfig::default()
             },
             Arc::clone(&h_dual.revm),
@@ -37301,6 +38059,10 @@ mod tests {
                     weth_address: WETH_ADDRESS,
                     funding_tokens: vec![WETH_ADDRESS],
                     multi_cycle_packing_enabled: false,
+                    scale_down_config: ScaleDownLadderConfig {
+                        enabled: false,
+                        ..ScaleDownLadderConfig::default()
+                    },
                     ..UnifiedEvaluatorConfig::default()
                 },
                 Arc::clone(&revm),
@@ -37723,6 +38485,10 @@ mod tests {
                 weth_address: WETH_ADDRESS,
                 funding_tokens: vec![WETH_ADDRESS],
                 multi_cycle_packing_enabled: false,
+                scale_down_config: ScaleDownLadderConfig {
+                    enabled: false,
+                    ..ScaleDownLadderConfig::default()
+                },
                 ..UnifiedEvaluatorConfig::default()
             },
             Arc::clone(&revm),
@@ -38648,6 +39414,10 @@ mod tests {
                 weth_address: WETH_ADDRESS,
                 funding_tokens: vec![WETH_ADDRESS],
                 multi_cycle_packing_enabled: false,
+                scale_down_config: ScaleDownLadderConfig {
+                    enabled: false,
+                    ..ScaleDownLadderConfig::default()
+                },
                 ..UnifiedEvaluatorConfig::default()
             },
             Arc::clone(&revm),
@@ -40262,6 +41032,10 @@ mod tests {
                 weth_address: WETH_ADDRESS,
                 funding_tokens: vec![WETH_ADDRESS],
                 multi_cycle_packing_enabled: false,
+                scale_down_config: ScaleDownLadderConfig {
+                    enabled: false,
+                    ..ScaleDownLadderConfig::default()
+                },
                 ..UnifiedEvaluatorConfig::default()
             },
             Arc::clone(&revm),

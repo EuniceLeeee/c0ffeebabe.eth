@@ -324,6 +324,12 @@ pub struct CheckpointRecordV1 {
     pub packed_cycles: Option<u8>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub packed_makers: Option<Vec<String>>,
+    /// C15.2: Black-box multi-chunk count (`Some(N)` when `N >= 2` beat single-call execution).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_count: Option<u8>,
+    /// C15.1: Same-nonce scale-down safety rung basis points (e.g. `Some(3500)` for 35%).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale_down_bps: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fail_or_revert_reason: Option<String>,
 
@@ -403,6 +409,8 @@ impl CheckpointRecordV1 {
             winner_kind: None,
             packed_cycles: None,
             packed_makers: None,
+            chunk_count: None,
+            scale_down_bps: None,
             fail_or_revert_reason: None,
             submitted: None,
             channel: None,
@@ -544,6 +552,18 @@ impl CheckpointRecordV1 {
     #[inline]
     pub fn with_drop_reason(mut self, drop_reason: impl Into<String>) -> Self {
         self.drop_reason = Some(drop_reason.into());
+        self
+    }
+
+    #[inline]
+    pub fn with_chunk_count(mut self, chunk_count: u8) -> Self {
+        self.chunk_count = Some(chunk_count);
+        self
+    }
+
+    #[inline]
+    pub fn with_scale_down_bps(mut self, scale_down_bps: u16) -> Self {
+        self.scale_down_bps = Some(scale_down_bps);
         self
     }
 }
@@ -776,6 +796,8 @@ mod tests {
         cp4.winner_kind = Some("packed_0x16".to_string());
         cp4.packed_cycles = Some(2);
         cp4.packed_makers = Some(vec!["Goliath".to_string(), "Metric".to_string()]);
+        cp4.chunk_count = Some(6);
+        cp4.scale_down_bps = Some(3500);
         cp4.fail_or_revert_reason = None;
 
         let mut cp5 = CheckpointRecordV1::cp5_submit_receipt(
@@ -836,6 +858,8 @@ mod tests {
         assert!(!min_json.contains("sim_coinbase_bid_wei"));
         assert!(!min_json.contains("builder_accepted"));
         assert!(!min_json.contains("all_rev_seats"));
+        assert!(!min_json.contains("chunk_count"));
+        assert!(!min_json.contains("scale_down_bps"));
 
         // Verify BlockScan roundtrip as well so all 7 sources are exercised inside CheckpointRecordV1.
         let block_scan = CheckpointRecordV1::cp4_settle_bid(

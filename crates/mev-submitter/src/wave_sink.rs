@@ -671,6 +671,7 @@ impl DryRunWaveSink {
             emit_cp5_disposition_checkpoint(
                 self.checkpoint_emitter.as_deref(),
                 candidate,
+                ctx,
                 &disp,
                 pre_sign_ms,
                 None,
@@ -708,6 +709,7 @@ impl DryRunWaveSink {
             emit_cp5_disposition_checkpoint(
                 self.checkpoint_emitter.as_deref(),
                 candidate,
+                ctx,
                 &disp,
                 pre_sign_ms,
                 None,
@@ -744,6 +746,7 @@ impl DryRunWaveSink {
                 emit_cp5_disposition_checkpoint(
                     self.checkpoint_emitter.as_deref(),
                     candidate,
+                    ctx,
                     &disp,
                     pre_sign_ms,
                     None,
@@ -783,6 +786,7 @@ impl DryRunWaveSink {
                 emit_cp5_disposition_checkpoint(
                     self.checkpoint_emitter.as_deref(),
                     candidate,
+                    ctx,
                     &disp,
                     clock.now_unix_ms(),
                     Some(nonce),
@@ -826,6 +830,7 @@ impl DryRunWaveSink {
             emit_cp5_disposition_checkpoint(
                 self.checkpoint_emitter.as_deref(),
                 candidate,
+                ctx,
                 &disp,
                 signed.first_wave_ready_at_ms,
                 Some(signed.nonce),
@@ -885,6 +890,7 @@ impl DryRunWaveSink {
         emit_cp5_disposition_checkpoint(
             self.checkpoint_emitter.as_deref(),
             candidate,
+            ctx,
             &disp,
             signed.first_wave_ready_at_ms,
             Some(signed.nonce),
@@ -2952,6 +2958,7 @@ impl LiveMultiChannelWaveSink {
                 emit_cp5_disposition_checkpoint(
                     self.checkpoint_emitter.as_deref(),
                     candidate,
+                    ctx,
                     &disp,
                     clock.now_unix_ms(),
                     (candidate.nonce > 0).then_some(candidate.nonce),
@@ -3008,6 +3015,7 @@ impl LiveMultiChannelWaveSink {
                 emit_cp5_disposition_checkpoint(
                     self.checkpoint_emitter.as_deref(),
                     candidate,
+                    ctx,
                     &disp,
                     clock.now_unix_ms(),
                     Some(prep.signed.nonce),
@@ -3066,6 +3074,7 @@ impl LiveMultiChannelWaveSink {
             emit_cp5_disposition_checkpoint(
                 self.checkpoint_emitter.as_deref(),
                 &candidate,
+                &ctx,
                 &disp,
                 clock.now_unix_ms(),
                 (candidate.nonce > 0).then_some(candidate.nonce),
@@ -3093,6 +3102,7 @@ impl LiveMultiChannelWaveSink {
                 emit_cp5_disposition_checkpoint(
                     self.checkpoint_emitter.as_deref(),
                     &candidate,
+                    &ctx,
                     &disp,
                     clock.now_unix_ms(),
                     (candidate.nonce > 0).then_some(candidate.nonce),
@@ -3564,6 +3574,7 @@ impl LiveMultiChannelWaveSink {
             emit_cp5_disposition_checkpoint(
                 self.checkpoint_emitter.as_deref(),
                 candidate,
+                ctx,
                 &disp,
                 clock.now_unix_ms(),
                 (candidate.nonce > 0).then_some(candidate.nonce),
@@ -3591,6 +3602,7 @@ impl LiveMultiChannelWaveSink {
                 emit_cp5_disposition_checkpoint(
                     self.checkpoint_emitter.as_deref(),
                     candidate,
+                    ctx,
                     &disp,
                     clock.now_unix_ms(),
                     (candidate.nonce > 0).then_some(candidate.nonce),
@@ -3608,6 +3620,7 @@ impl LiveMultiChannelWaveSink {
                 emit_cp5_disposition_checkpoint(
                     self.checkpoint_emitter.as_deref(),
                     candidate,
+                    ctx,
                     &disp,
                     clock.now_unix_ms(),
                     (candidate.nonce > 0).then_some(candidate.nonce),
@@ -3665,6 +3678,7 @@ impl LiveMultiChannelWaveSink {
                 emit_cp5_disposition_checkpoint(
                     self.checkpoint_emitter.as_deref(),
                     candidate,
+                    ctx,
                     &disp,
                     clock.now_unix_ms(),
                     Some(prep.signed.nonce),
@@ -3758,6 +3772,7 @@ impl LiveMultiChannelWaveSink {
                 emit_cp5_disposition_checkpoint(
                     self.checkpoint_emitter.as_deref(),
                     candidate,
+                    ctx,
                     &disp,
                     clock.now_unix_ms(),
                     (candidate.nonce > 0).then_some(candidate.nonce),
@@ -3814,6 +3829,7 @@ impl LiveMultiChannelWaveSink {
                 emit_cp5_disposition_checkpoint(
                     self.checkpoint_emitter.as_deref(),
                     candidate,
+                    ctx,
                     &disp,
                     clock.now_unix_ms(),
                     Some(prep.signed.nonce),
@@ -3896,6 +3912,7 @@ impl LiveMultiChannelWaveSink {
                 emit_cp5_disposition_checkpoint(
                     self.checkpoint_emitter.as_deref(),
                     candidate,
+                    ctx,
                     &disp,
                     clock.now_unix_ms(),
                     Some(prep.signed.nonce),
@@ -4340,16 +4357,52 @@ fn infer_checkpoint_source_for_wave(
     }
 }
 
+fn infer_scale_down_bps_from_uuid(logical_replacement_uuid: &str) -> Option<u16> {
+    let lower = logical_replacement_uuid.trim().to_ascii_lowercase();
+    for seg in lower.split(':') {
+        let base = seg.split('#').next().unwrap_or(seg);
+        if let Some(rest) = base.strip_prefix("scale") {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(bps) = rest.parse::<u16>() {
+                    if bps > 0 {
+                        return Some(bps);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn infer_maker_slot_from_uuid(
     logical_replacement_uuid: &str,
     source: CheckpointSource,
 ) -> String {
-    let lower = logical_replacement_uuid.to_ascii_lowercase();
-    if lower.contains(":slot1:") || lower.ends_with(":slot1") {
-        return "slot1".to_string();
+    let lower = logical_replacement_uuid.trim().to_ascii_lowercase();
+    let mut slot_tag: Option<String> = None;
+    let mut scale_tag: Option<String> = None;
+    for seg in lower.split(':') {
+        let base = seg.split('#').next().unwrap_or(seg);
+        if let Some(rest) = base.strip_prefix("slot") {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                slot_tag = Some(if rest == "0" {
+                    "slot0".to_string()
+                } else {
+                    format!("slot{rest}")
+                });
+            }
+        } else if let Some(rest) = base.strip_prefix("scale") {
+            if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                scale_tag = Some(format!("scale{rest}"));
+            }
+        }
     }
-    if lower.contains(":slot0:") || lower.ends_with(":slot0") {
-        return "slot0".to_string();
+    if let Some(scale) = scale_tag {
+        let base_slot = slot_tag.unwrap_or_else(|| "slot0".to_string());
+        return format!("{base_slot}-{scale}");
+    }
+    if let Some(slot) = slot_tag {
+        return slot;
     }
     if lower.contains(":overlay:") || lower.contains("passb") {
         return "passB".to_string();
@@ -4370,9 +4423,14 @@ fn infer_maker_slot_from_uuid(
 
 /// Emits one non-blocking `CP-5` checkpoint record for a wave disposition (dry-run, early reject,
 /// or runtime channel error).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "emits structured CP-5 wave disposition checkpoint with C15 metadata"
+)]
 fn emit_cp5_disposition_checkpoint(
     emitter: Option<&dyn CheckpointAuditEmitter>,
     candidate: &WaveCandidate,
+    ctx: &SubmissionContext,
     disp: &WaveDisposition,
     ts_ms: u64,
     nonce: Option<u64>,
@@ -4399,6 +4457,10 @@ fn emit_cp5_disposition_checkpoint(
     )
     .with_seq(candidate.seq)
     .with_maker_slot(maker_slot);
+    rec.chunk_count = ctx.chunk_count;
+    rec.scale_down_bps = ctx
+        .scale_down_bps
+        .or_else(|| infer_scale_down_bps_from_uuid(&candidate.logical_replacement_uuid));
     rec.submitted = Some(submitted);
     rec.channel = Some(channel_log_label(disp.channel).to_string());
     rec.target_builders = target_builders;
@@ -4419,6 +4481,7 @@ fn emit_cp5_disposition_checkpoint(
 fn emit_cp5_endpoint_receipts(
     emitter: Option<&dyn CheckpointAuditEmitter>,
     candidate: &WaveCandidate,
+    ctx: &SubmissionContext,
     nonce: u64,
     fallback_channel: WaveChannelKind,
     fallback_rep_seq: u64,
@@ -4429,6 +4492,9 @@ fn emit_cp5_endpoint_receipts(
     let Some(em) = emitter else {
         return;
     };
+    let resolved_scale_bps = ctx
+        .scale_down_bps
+        .or_else(|| infer_scale_down_bps_from_uuid(&candidate.logical_replacement_uuid));
     if outcomes.is_empty() {
         let source = infer_checkpoint_source_for_wave(&candidate.stream_name, fallback_channel);
         let maker_slot = infer_maker_slot_from_uuid(&candidate.logical_replacement_uuid, source);
@@ -4442,6 +4508,8 @@ fn emit_cp5_endpoint_receipts(
         )
         .with_seq(candidate.seq)
         .with_maker_slot(maker_slot);
+        rec.chunk_count = ctx.chunk_count;
+        rec.scale_down_bps = resolved_scale_bps;
         rec.submitted = Some(false);
         rec.channel = Some(channel_log_label(fallback_channel).to_string());
         rec.nonce = Some(nonce);
@@ -4467,6 +4535,8 @@ fn emit_cp5_endpoint_receipts(
         )
         .with_seq(candidate.seq)
         .with_maker_slot(maker_slot);
+        rec.chunk_count = ctx.chunk_count;
+        rec.scale_down_bps = resolved_scale_bps;
         rec.submitted = Some(outcome.accepted || outcome.post_send_unknown || outcome.timed_out);
         rec.channel = Some(channel_log_label(outcome.channel).to_string());
         rec.target_builders = Some(vec![outcome.endpoint_name.clone()]);
@@ -4516,6 +4586,7 @@ fn emit_cp5_revoke_or_replace_single(
         req.stream_name.clone(),
     )
     .with_maker_slot(maker_slot);
+    rec.scale_down_bps = infer_scale_down_bps_from_uuid(&req.logical_replacement_uuid);
     rec.submitted = Some(submitted);
     rec.channel = Some(channel_label.to_string());
     rec.target_builders = Some(vec![builder_name.to_string()]);
@@ -4577,6 +4648,7 @@ fn emit_cp5_revoke_or_replace_outcomes(
             req.stream_name.clone(),
         )
         .with_maker_slot(maker_slot);
+        rec.scale_down_bps = infer_scale_down_bps_from_uuid(&req.logical_replacement_uuid);
         rec.submitted = Some(
             is_replacement && (outcome.accepted || outcome.post_send_unknown || outcome.timed_out),
         );
@@ -4624,6 +4696,7 @@ fn finalize_dispatch_outcomes_shared(
     emit_cp5_endpoint_receipts(
         checkpoint_emitter,
         candidate,
+        &prep.submission_context,
         prep.signed.nonce,
         prep.primary_channel,
         prep.replacement_seq_number,
@@ -5322,6 +5395,7 @@ mod tests {
             requires_victim_context: true,
             overlay_builder_stream: None,
             ofa_fanout_authorized: false,
+            ..SubmissionContext::default()
         };
 
         let cand1 = sample_candidate("dryrun:p0-6:w1", 1, now_ms);
@@ -5690,6 +5764,7 @@ mod tests {
             requires_victim_context: true,
             overlay_builder_stream: None,
             ofa_fanout_authorized: false,
+            ..SubmissionContext::default()
         };
 
         let started = Instant::now();
@@ -6666,6 +6741,7 @@ mod tests {
             requires_victim_context: true,
             overlay_builder_stream: None,
             ofa_fanout_authorized: false,
+            ..SubmissionContext::default()
         };
         let cost_05 = U256::from(50_000_000_000_000_000u128);
 
@@ -6688,6 +6764,7 @@ mod tests {
             requires_victim_context: true,
             overlay_builder_stream: Some("titan-eu".to_string()),
             ofa_fanout_authorized: false,
+            ..SubmissionContext::default()
         };
 
         assert_eq!(sink.submit_wave(&w_ss, &clock).kind, WaveDispositionKind::Submitted);
@@ -6823,6 +6900,7 @@ mod tests {
             requires_victim_context: true,
             overlay_builder_stream: None,
             ofa_fanout_authorized: false,
+            ..SubmissionContext::default()
         };
         assert_eq!(
             sink.submit_wave_with_context(&cand_a, &ctx_a, &clock).kind,
@@ -6849,6 +6927,7 @@ mod tests {
             requires_victim_context: true,
             overlay_builder_stream: Some("titan-eu".to_string()),
             ofa_fanout_authorized: false,
+            ..SubmissionContext::default()
         };
         assert_eq!(
             sink.submit_wave_with_context(&cand_b, &ctx_b, &clock).kind,
@@ -6887,6 +6966,7 @@ mod tests {
             requires_victim_context: true,
             overlay_builder_stream: Some("bombora".to_string()),
             ofa_fanout_authorized: false,
+            ..SubmissionContext::default()
         };
         let disp_c = sink.submit_wave_with_context(&cand_c, &ctx_c, &clock);
         assert_eq!(disp_c.kind, WaveDispositionKind::RejectedSafetyGuard);
@@ -6990,6 +7070,7 @@ mod tests {
             requires_victim_context: true,
             overlay_builder_stream: None,
             ofa_fanout_authorized: false,
+            ..SubmissionContext::default()
         };
         let disp_a = sink.submit_wave_with_context(&cand_a, &ctx_a, &clock);
         assert_eq!(
@@ -7032,6 +7113,7 @@ mod tests {
             requires_victim_context: true,
             overlay_builder_stream: Some("titan-eu".to_string()),
             ofa_fanout_authorized: false,
+            ..SubmissionContext::default()
         };
         let disp_b = sink.submit_wave_with_context(&cand_b, &ctx_b, &clock);
         assert_eq!(
@@ -7099,6 +7181,7 @@ mod tests {
                 requires_victim_context: true,
                 overlay_builder_stream: Some((*unmapped).to_string()),
                 ofa_fanout_authorized: false,
+                ..SubmissionContext::default()
             };
             let disp_bad = sink.submit_wave_with_context(&cand_bad, &ctx_bad, &clock);
             assert_eq!(
@@ -7157,6 +7240,7 @@ mod tests {
             requires_victim_context: true,
             overlay_builder_stream: Some("bombora".to_string()),
             ofa_fanout_authorized: false,
+            ..SubmissionContext::default()
         };
         assert_eq!(
             custom_sink
@@ -7272,6 +7356,7 @@ mod tests {
             requires_victim_context: true,
             overlay_builder_stream: Some("titan-eu".to_string()),
             ofa_fanout_authorized: false,
+            ..SubmissionContext::default()
         };
         let d_unauth = sink.submit_wave_with_context(&cand_unauth, &ctx_unauth, &clock);
         assert_eq!(d_unauth.kind, WaveDispositionKind::RejectedSafetyGuard);
@@ -7298,6 +7383,7 @@ mod tests {
             requires_victim_context: true,
             overlay_builder_stream: Some("titan-eu".to_string()),
             ofa_fanout_authorized: true,
+            ..SubmissionContext::default()
         };
         let d_servo = sink.submit_wave_with_context(&cand_servo, &ctx_servo, &clock);
         assert_eq!(d_servo.kind, WaveDispositionKind::RejectedSafetyGuard);
@@ -7732,6 +7818,49 @@ mod tests {
         assert_eq!(dry_cps[1].channel.as_deref(), Some("dry_run_cancel"));
         assert_eq!(dry_cps[1].submitted, Some(false));
         assert_eq!(dry_cps[1].builder_accepted, Some(true));
+
+        // 4. C15.1 scale-down & C15.2 chunk_count CP-5 metadata roundtrip on DryRunWaveSink
+        let scale_uuid = mev_contracts::format_logical_replacement_uuid_for_scale_down(
+            "titan-eu", tb, 0, 0, 3_500,
+        );
+        let mut w_scale = sample_candidate(&scale_uuid, 5770, now_ms);
+        w_scale.stream_name = "titan-eu".to_string();
+        w_scale.target_block = tb;
+        let scale_ctx = SubmissionContext {
+            scale_down_bps: Some(3_500),
+            ..SubmissionContext::default()
+        };
+        assert_eq!(
+            dry_sink
+                .submit_wave_with_context(&w_scale, &scale_ctx, &clock)
+                .kind,
+            WaveDispositionKind::DryRunSignedReady
+        );
+        let mut w_chunk = sample_candidate(
+            &mev_contracts::format_logical_replacement_uuid_for_maker_slot("titan-eu", tb + 1, 0, 0),
+            5771,
+            now_ms,
+        );
+        w_chunk.stream_name = "titan-eu".to_string();
+        w_chunk.target_block = tb + 1;
+        let chunk_ctx = SubmissionContext {
+            chunk_count: Some(8),
+            ..SubmissionContext::default()
+        };
+        assert_eq!(
+            dry_sink
+                .submit_wave_with_context(&w_chunk, &chunk_ctx, &clock)
+                .kind,
+            WaveDispositionKind::DryRunSignedReady
+        );
+        let c15_cps = dry_emitter.take();
+        assert_eq!(c15_cps.len(), 2);
+        assert_eq!(c15_cps[0].maker_slot.as_deref(), Some("slot0-scale3500"));
+        assert_eq!(c15_cps[0].scale_down_bps, Some(3_500));
+        assert_eq!(c15_cps[0].chunk_count, None);
+        assert_eq!(c15_cps[1].maker_slot.as_deref(), Some("slot0"));
+        assert_eq!(c15_cps[1].chunk_count, Some(8));
+        assert_eq!(c15_cps[1].scale_down_bps, None);
     }
 
     #[test]

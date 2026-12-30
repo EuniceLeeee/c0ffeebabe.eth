@@ -245,6 +245,7 @@ pub enum ScaleDownSkipReason {
     InvalidConfig,
     UnsupportedSource,
     PackedMultiCycleWinner,
+    ChunkedMultiCallWinner,
     NonV5DynamicSweep,
     PrimaryGrossBelowMin,
     InvalidScaledAmount,
@@ -290,6 +291,9 @@ pub fn check_scale_down_eligibility(
     }
     if winner.kind != WaveSettlementWinnerKind::SingleCycle {
         return Err(ScaleDownSkipReason::PackedMultiCycleWinner);
+    }
+    if winner.chunk_count.is_some_and(|c| c > 1) {
+        return Err(ScaleDownSkipReason::ChunkedMultiCallWinner);
     }
     if winner.sweep_mode != Some(WethSweepEncodingMode::V5Dynamic0x17) {
         return Err(ScaleDownSkipReason::NonV5DynamicSweep);
@@ -903,6 +907,8 @@ pub fn evaluate_scale_down_fallback_wave_detailed(
         on_chain_floor_payout_wei,
         packed_safe_raw_swap_gas: None,
         secondary_evaporable_refund: None,
+        chunk_count: None,
+        scale_down_bps: Some(input.config.scale_bps),
     };
 
     Ok(ScaleDownRungOutcome::Emitted(Box::new(
@@ -1196,6 +1202,8 @@ mod tests {
             on_chain_floor_payout_wei: None,
             packed_safe_raw_swap_gas: None,
             secondary_evaporable_refund: None,
+            chunk_count: None,
+            scale_down_bps: None,
         }
     }
 

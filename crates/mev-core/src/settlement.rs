@@ -514,6 +514,10 @@ pub struct SettledWaveResult {
     pub on_chain_floor_payout_wei: Option<U256>,
     pub packed_safe_raw_swap_gas: Option<u64>,
     pub secondary_evaporable_refund: Option<u64>,
+    /// C15.2: Black-box multi-chunk count (`Some(N)` when `N >= 2` beat single-call execution).
+    pub chunk_count: Option<u8>,
+    /// C15.1: Same-nonce scale-down safety rung basis points (`Some(3500)` for 35% fallback rung).
+    pub scale_down_bps: Option<u16>,
 }
 
 /// Top-level outcome returned by [`SettlementAndPacker::settle_and_pack_wave`].
@@ -2215,6 +2219,8 @@ impl SettlementAndPacker {
                         secondary_evaporable_refund: bigint_to_u64_checked(
                             &packed_res.secondary_evaporable_refund,
                         ),
+                        chunk_count: None,
+                        scale_down_bps: None,
                     });
                 }
 
@@ -2349,6 +2355,8 @@ impl SettlementAndPacker {
                     on_chain_floor_payout_wei: settled_single.on_chain_floor_payout_wei,
                     packed_safe_raw_swap_gas: None,
                     secondary_evaporable_refund: None,
+                    chunk_count: None,
+                    scale_down_bps: None,
                 }),
                 cancelled: false,
                 rejected_reason: None,
@@ -2369,6 +2377,185 @@ impl SettlementAndPacker {
             packed_revm_verified,
             packed_rejected_reason,
         })
+    }
+
+    /// Settles and P0-11 REVM-verifies a `C15.2` [`crate::sizing::ChunkedCycleWinner`] through
+    /// `settle_chunked_cycle_winner` (`V5Dynamic0x17`), returning a complete [`SettledWaveResult`]
+    /// stamped with `chunk_count = Some(chunk_winner.chunk_count as u8)`.
+    ///
+    /// Fails closed (`Ok(None)`) on cancellation, missing wallet balance, non-positive/below-floor
+    /// net profit, or P0-11 final REVM verification rejection so the unchunked winner is NEVER
+    /// jeopardized; propagates `Err` only on R-12 safety or fatal REVM infrastructure errors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn settle_and_verify_chunked_cycle_winner(
+        &self,
+        revm_core: Option<&RevmCoreInner>,
+        session: Option<&R3aFrameSession>,
+        ctx: &SettlementExecutionContext,
+        compute_ctx: SettlementComputeContext,
+        primary_candidate: &SettlementCandidateInput,
+        chunk_winner: &crate::sizing::ChunkedCycleWinner,
+        clock: &dyn RuntimeClock,
+    ) -> Result<Option<SettledWaveResult>, String> {
+        if ctx.is_cancelled_or_expired(clock) {
+            return Ok(None);
+        }
+        assert_r3a_overrides_clean(
+            &ctx.base_r3a_overrides,
+            ctx.owner_address,
+            &ctx.forbidden_r2_harness_addresses,
+        )?;
+        if chunk_winner.chunk_count < 2 {
+            return Ok(None);
+        }
+        let Some(wallet_balance) = self.resolve_wallet_balance_with_session_and_compute(
+            revm_core,
+            session,
+            ctx,
+            compute_ctx,
+        ) else {
+            return Ok(None);
+        };
+        let Some(wallet_u256) = bigint_to_u256_checked(&wallet_balance) else {
+            return Ok(None);
+        };
+        let min_net_u128 = u128::try_from(self.config.min_net_profit_wei).unwrap_or(u128::MAX);
+        let executor_hex = format!("{:#x}", ctx.executor_address);
+        let owner_hex = format!("{:#x}", ctx.owner_address);
+        let settled_chunk = match crate::sizing::settle_chunked_cycle_winner(
+            chunk_winner,
+            &executor_hex,
+            &owner_hex,
+            ctx.next_base_fee_wei,
+            self.config.bribe_bps,
+            min_net_u128,
+            wallet_u256,
+            Some(chunk_winner.pre_balance),
+        ) {
+            Ok(Some(s)) => s,
+            Ok(None) | Err(_) => return Ok(None),
+        };
+        let Some(narrowed) = narrow_settlement_decision_economics(
+            &settled_chunk.decision,
+            ctx.next_base_fee_wei,
+        ) else {
+            return Ok(None);
+        };
+        if narrowed.expected_net_profit_wei < self.config.min_net_profit_wei {
+            return Ok(None);
+        }
+        if let Some(floor) = self.config.wallet_floor_wei {
+            let Some(worst_gas) =
+                U256::from(narrowed.gas_limit).checked_mul(U256::from(narrowed.max_fee_per_gas_wei))
+            else {
+                return Ok(None);
+            };
+            let Some(needed) = worst_gas.checked_add(floor) else {
+                return Ok(None);
+            };
+            if wallet_u256 < needed {
+                return Ok(None);
+            }
+        }
+
+        let (final_sweep_verification, measured_net, resolved_gas_limit) = match self
+            .verify_final_tx_with_gas_limit_headroom_checked(
+                revm_core,
+                session,
+                ctx,
+                compute_ctx,
+                &settled_chunk.sweep_calldata_hex,
+                primary_candidate.profit_token,
+                primary_candidate.pre_balance_slot,
+                Some(settled_chunk.sweep_mode),
+                narrowed.gas_limit,
+                narrowed.max_fee_per_gas_wei,
+                narrowed.max_priority_fee_per_gas_wei,
+                Some(&wallet_balance),
+                clock,
+                true,
+            ) {
+            Ok(Ok(triple)) => triple,
+            Ok(Err(_)) => return Ok(None),
+            Err(e) if e == "cancelled_or_deadline_expired" => return Ok(None),
+            Err(e) => return Err(e),
+        };
+
+        let verified_net_wei = measured_net
+            .map(|m| narrowed.expected_net_profit_wei.min(m))
+            .unwrap_or(narrowed.expected_net_profit_wei);
+        if verified_net_wei < self.config.min_net_profit_wei {
+            return Ok(None);
+        }
+        let Ok(calldata) = decode_hex_calldata(&settled_chunk.sweep_calldata_hex) else {
+            return Ok(None);
+        };
+        let expected_inner = chunk_winner
+            .pre_refund_inner_gas_used
+            .unwrap_or(chunk_winner.gas_used);
+        let on_chain_floor_payout_wei = evaluate_0x17_floor_payout(
+            settled_chunk.decision.weth_payment.as_ref(),
+            U256::from(chunk_winner.gross_profit_wei),
+            expected_inner,
+            ctx.next_base_fee_wei,
+        );
+        let (pinned_venue_versions, shared_state_versions) =
+            primary_candidate.dependencies.to_sorted_vecs();
+        let economics = SettledWaveEconomics {
+            gross_profit_wei: U256::from(chunk_winner.gross_profit_wei),
+            base_gas_cost_wei: narrowed.base_gas_cost_wei,
+            coinbase_bid_wei: narrowed.coinbase_bid_wei,
+            expected_net_profit_wei: verified_net_wei,
+        };
+        let wave_candidate = WaveCandidate {
+            stream_name: ctx.stream_name.clone(),
+            connection_epoch: ctx.connection_epoch,
+            seq: ctx.seq,
+            target_block: ctx.target_block,
+            parent_block: ctx.parent_block,
+            head_hash: ctx.head_hash,
+            graph_generation: ctx.graph_generation,
+            execution_epoch: ctx.execution_epoch,
+            logical_replacement_uuid: ctx.logical_replacement_uuid.clone(),
+            cancel_gen: ctx.cancel_gen,
+            revision: ctx.revision,
+            wave_index: ctx.wave_index,
+            edge_ids: primary_candidate.edge_ids.clone(),
+            executor_address: ctx.executor_address,
+            profit_token: primary_candidate.profit_token,
+            gross_profit_wei: economics.gross_profit_wei,
+            net_profit_wei: verified_net_wei,
+            coinbase_bid_wei: economics.coinbase_bid_wei,
+            gas_limit: resolved_gas_limit,
+            max_fee_per_gas_wei: narrowed.max_fee_per_gas_wei,
+            max_priority_fee_per_gas_wei: narrowed.max_priority_fee_per_gas_wei,
+            nonce: ctx.nonce,
+            calldata,
+            pinned_venue_versions,
+            shared_state_versions,
+            quote_expiry_ms: ctx.quote_expiry_ms,
+            frame_deadline_ms: ctx.frame_deadline_ms,
+            received_at_ms: ctx.received_at_ms,
+            eval_started_at_ms: ctx.eval_started_at_ms,
+        };
+        let chunk_count_u8 = u8::try_from(chunk_winner.chunk_count).unwrap_or(u8::MAX);
+        Ok(Some(SettledWaveResult {
+            kind: WaveSettlementWinnerKind::SingleCycle,
+            economics,
+            optimal_amount_in_raw: chunk_winner.total_amount_in,
+            wave_candidate,
+            bribe_mode: settled_chunk.decision.bribe_mode,
+            sweep_mode: Some(settled_chunk.sweep_mode),
+            selected_cycle_indices: vec![primary_candidate.cycle_index],
+            packed_cycle_count: 1,
+            packed_verification: None,
+            final_sweep_verification,
+            on_chain_floor_payout_wei,
+            packed_safe_raw_swap_gas: None,
+            secondary_evaporable_refund: None,
+            chunk_count: Some(chunk_count_u8),
+            scale_down_bps: None,
+        }))
     }
 }
 

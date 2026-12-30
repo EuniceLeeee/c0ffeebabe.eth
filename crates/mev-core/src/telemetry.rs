@@ -55,17 +55,18 @@ use crate::state_stream_journal::disk_writer::{
 };
 
 pub use artifacts::{
-    assert_not_harness_owned, serialize_shadow_record_with_extras, write_effective_mid_progress,
-    BackrunSourceSlice, CausalTelemetrySummaryArtifact, DirectionLegDiagnostics,
-    EffectiveMidProgress, EntrySourceSlice, GapActiveFilters, GapReportV2, GapRpcCallCounts,
-    GapSummary, GapVerdictSlice, OrderflowChannelFunnelRow, OrderflowFunnelSummary,
-    OrderflowLandingDistribution, PipelineStageSlice, RouteLockOwner, RouteTelemetryRecord,
-    RoutesJsonlWriter, ShadowJsonlWriter, StateStreamShadowExtras, StateStreamShadowRecord,
-    StrategyKindSlice, WideCap2000RecallReport, WideCapMatchedFrame, WideCapNonAdaptedEntry,
-    WideCapRecallOpportunity, WideCapRecallTotals, CAUSAL_TELEMETRY_SUMMARY_FILENAME,
-    CAUSAL_TELEMETRY_SUMMARY_SCHEMA, DEFAULT_LIVE_CAP_MAX_CANDIDATES, DEFAULT_LIVE_SEAT_CAP,
-    DEFAULT_WIDE_CAP_MAX_CANDIDATES, DEFAULT_WIDE_CAP_MODE, GAP_REPORT_V2_SCHEMA,
-    WIDE_CAP_2000_RECALL_SCHEMA,
+    assert_not_harness_owned, format_state_stream_bundle_mode_for_scale_down,
+    format_state_stream_shadow_signal_id_for_scale_down, serialize_shadow_record_with_extras,
+    write_effective_mid_progress, BackrunSourceSlice, CausalTelemetrySummaryArtifact,
+    DirectionLegDiagnostics, EffectiveMidProgress, EntrySourceSlice, GapActiveFilters, GapReportV2,
+    GapRpcCallCounts, GapSummary, GapVerdictSlice, OrderflowChannelFunnelRow,
+    OrderflowFunnelSummary, OrderflowLandingDistribution, PipelineStageSlice, RouteLockOwner,
+    RouteTelemetryRecord, RoutesJsonlWriter, ShadowJsonlWriter, StateStreamShadowExtras,
+    StateStreamShadowRecord, StrategyKindSlice, WideCap2000RecallReport, WideCapMatchedFrame,
+    WideCapNonAdaptedEntry, WideCapRecallOpportunity, WideCapRecallTotals,
+    CAUSAL_TELEMETRY_SUMMARY_FILENAME, CAUSAL_TELEMETRY_SUMMARY_SCHEMA,
+    DEFAULT_LIVE_CAP_MAX_CANDIDATES, DEFAULT_LIVE_SEAT_CAP, DEFAULT_WIDE_CAP_MAX_CANDIDATES,
+    DEFAULT_WIDE_CAP_MODE, GAP_REPORT_V2_SCHEMA, WIDE_CAP_2000_RECALL_SCHEMA,
 };
 pub use checkpoint_sink::{
     read_checkpoints_jsonl, CheckpointAuditSink, CHECKPOINT_SINK_CHANNEL_CAPACITY,
@@ -80,9 +81,10 @@ pub use flight_sqlite::{
 };
 pub use live_log::{
     format_block_timing_line, format_bootstrap_mode_line, format_cutover_segments_line,
-    format_startup_identity_line, parse_state_stream_log_kv, redact_ws_url, scrub_log_secrets,
-    validate_rpc_error_reason, StateStreamEvalOutcome, StateStreamLogRecord,
-    BINARY_IDENTITY_LOG_PREFIX, CUTOVER_SEGMENTS_LOG_PREFIX, STATE_STREAM_LOG_PREFIX,
+    format_startup_identity_line, format_state_stream_scale_down_line, parse_state_stream_log_kv,
+    redact_ws_url, scrub_log_secrets, validate_rpc_error_reason, StateStreamEvalOutcome,
+    StateStreamLogRecord, StateStreamScaleDownLogRecord, BINARY_IDENTITY_LOG_PREFIX,
+    CUTOVER_SEGMENTS_LOG_PREFIX, STATE_STREAM_LOG_PREFIX, STATE_STREAM_SCALE_DOWN_LOG_PREFIX,
 };
 pub use manifest::{
     build_run_artifacts_manifest, discover_orderflow_segments_strict,
@@ -405,24 +407,40 @@ impl PendingProfitableFrame {
 type DispositionKey = (String, u64, u64, String);
 
 /// Derives a canonical maker-slot / wave-slot dedup tag from `logical_replacement_uuid`
-/// (`C14.3 D14`):
+/// (`C14.3 D14` + `C15.1`):
 /// - Primary `slot0` UUIDs (`state-stream:<stream>:<target_block>[#cN]`, empty, or victim Pass A) -> `"slot0"`.
 /// - Secondary maker-slot UUIDs (`state-stream:<stream>:slot<k>:<target_block>[#cN]`, `k >= 1`) -> `"slot<k>"` (e.g. `"slot1"`).
+/// - `C15.1` scale-down safety rung UUIDs (`state-stream:<stream>:scale<bps>:<target_block>[#cN]` or
+///   `state-stream:<stream>:slot<k>:scale<bps>:<target_block>[#cN]`) -> `"slot0-scale<bps>"` / `"slot<k>-scale<bps>"`.
 /// - Victim Pass-B overlay boost UUIDs (`...:overlay:<stream>:...`) -> distinct overlay slot tag so Pass B never collides with Pass A.
 #[inline]
 fn canonical_maker_slot_tag(logical_replacement_uuid: &str) -> String {
     let trimmed = logical_replacement_uuid.trim();
     if !trimmed.is_empty() {
+        let mut slot_tag: Option<String> = None;
+        let mut scale_tag: Option<String> = None;
         for seg in trimmed.split(':') {
-            if let Some(rest) = seg.strip_prefix("slot") {
+            let base = seg.split('#').next().unwrap_or(seg);
+            if let Some(rest) = base.strip_prefix("slot") {
                 if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
-                    return if rest == "0" {
+                    slot_tag = Some(if rest == "0" {
                         "slot0".to_string()
                     } else {
                         format!("slot{rest}")
-                    };
+                    });
+                }
+            } else if let Some(rest) = base.strip_prefix("scale") {
+                if !rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit()) {
+                    scale_tag = Some(format!("scale{rest}"));
                 }
             }
+        }
+        if let Some(scale) = scale_tag {
+            let base_slot = slot_tag.unwrap_or_else(|| "slot0".to_string());
+            return format!("{base_slot}-{scale}");
+        }
+        if let Some(slot) = slot_tag {
+            return slot;
         }
         if let Some(idx) = trimmed.find(":overlay:") {
             let rest = &trimmed[idx + 1..];
@@ -473,6 +491,9 @@ fn merge_shadow_extras_with_causal(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
+        }
+        if extras.chunk_count.is_none() {
+            extras.chunk_count = c.chunk_count;
         }
     }
     extras
@@ -5376,6 +5397,7 @@ mod tests {
             packed_cycles: Some(2),
             winner_kind: Some("packed_0x16".to_string()),
             gas_limit: Some("650000".to_string()),
+            ..StateStreamShadowExtras::default()
         };
         let flat_json = serialize_shadow_record_with_extras(&shadow_packed, &extras_packed)
             .expect("serialize flat shadow with extras");
@@ -5437,6 +5459,7 @@ mod tests {
             packed_cycles: Some(1),
             winner_kind: Some("single".to_string()),
             gas_limit: Some("300000".to_string()),
+            ..StateStreamShadowExtras::default()
         };
         sink.stage_profitable_frame_for_disposition_with_causal_and_shadow_extras(
             PendingProfitableFrame {
@@ -5537,6 +5560,7 @@ mod tests {
             packed_cycles: Some(3),
             winner_kind: Some("packed_0x16".to_string()),
             gas_limit: Some("800000".to_string()),
+            ..StateStreamShadowExtras::default()
         };
         sink.append_state_stream_shadow_with_extras(&shadow_3cyc, &extras_3cyc)
             .expect("append 3-cycle shadow directly");
@@ -5761,6 +5785,7 @@ mod tests {
                 packed_cycles: Some(1),
                 winner_kind: Some("single".to_string()),
                 gas_limit: Some("300000".to_string()),
+                ..StateStreamShadowExtras::default()
             }),
         )
         .expect("stage seq=42 slot0");
@@ -5816,6 +5841,7 @@ mod tests {
                 packed_cycles: Some(1),
                 winner_kind: Some("single".to_string()),
                 gas_limit: Some("300000".to_string()),
+                ..StateStreamShadowExtras::default()
             }),
         )
         .expect("stage seq=42 slot1 must NOT collide with slot0");
@@ -6246,5 +6272,274 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&dir_disabled);
         let _ = fs::remove_dir_all(&dir_drop);
+    }
+
+    #[test]
+    fn c15_telemetry_canonical_maker_slot_and_d14_parity_for_slot0_slot1_scale_down_and_chunk_count(
+    ) {
+        assert_eq!(
+            canonical_maker_slot_tag("state-stream:titan-eu:26739100"),
+            "slot0"
+        );
+        assert_eq!(
+            canonical_maker_slot_tag("state-stream:titan-eu:slot1:26739100"),
+            "slot1"
+        );
+        assert_eq!(
+            canonical_maker_slot_tag("state-stream:titan-eu:scale3500:26739100"),
+            "slot0-scale3500"
+        );
+        assert_eq!(
+            canonical_maker_slot_tag("state-stream:titan-eu:scale3500:26739100#c2"),
+            "slot0-scale3500"
+        );
+        assert_eq!(
+            canonical_maker_slot_tag("state-stream:titan-eu:slot1:scale3500:26739100"),
+            "slot1-scale3500"
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "mev_c15_telemetry_d14_parity_{}_{}",
+            std::process::id(),
+            SystemClock.now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let base_ms: u64 = 1_798_998_000_000;
+        let clock = Arc::new(mev_contracts::VirtualClock::new(base_ms));
+        let sink = UnifiedTelemetrySink::open_with_config(
+            UnifiedTelemetryConfig::full_for_entry_mode(
+                EntryMode::Live,
+                RunDirContract::from_run_dir(&dir),
+                Arc::clone(&clock) as Arc<dyn RuntimeClock>,
+                "run-c15-d14".to_string(),
+                1,
+            ),
+        )
+        .expect("open telemetry sink");
+
+        let target_block = 26_739_150u64;
+        let parent_block = 26_739_149u64;
+        let parent_hash = format!("0x{}", "cd".repeat(32));
+        let seq = 77u64;
+
+        let mk_log = || StateStreamLogRecord {
+            stream_name: "titan-eu".to_string(),
+            connection_epoch: 1,
+            target_block,
+            seq,
+            outcome: StateStreamEvalOutcome::ProfitableOpportunity,
+            venues: 2,
+            slots: 4,
+            probed: 2,
+            cycles: 2,
+            r2_cap: 0,
+            r2_ms: 1.0,
+            enum_ms: 0.3,
+            r3a_ms: 2.0,
+            r3a_build_ms: 0.1,
+            r3a_rust_ms: 1.9,
+            total_ms: 3.5,
+            closure_fallback: false,
+            received_at_ms: base_ms,
+            queued_at_ms: base_ms,
+            eval_started_at_ms: base_ms + 1,
+            first_wave_ready_at_ms: Some(base_ms + 5),
+            r2_cache_hit: Some(1),
+            r2_wit_hit: Some(1),
+            r2_dirty: Some(1),
+            r2_loc_hit: None,
+            r2_loc_ms: None,
+            r3a_trials: Some(4),
+            best_gross_wei: Some("8000000000000000".to_string()),
+            gas_used: Some(210_000),
+            reason: None,
+        };
+        let mk_shadow = |uuid: &str, mode: &str, salt: u64, edges: Vec<&str>| {
+            StateStreamShadowRecord {
+                ts: "2026-12-30T04:00:00.000Z".to_string(),
+                stream_name: "titan-eu".to_string(),
+                snapshot_seq: seq,
+                disposition: "submitted".to_string(),
+                accepted: true,
+                channel: "builderbundle".to_string(),
+                bundle_mode: mode.to_string(),
+                mode: "live".to_string(),
+                submission_id: format!("sub-{seq}-{salt}"),
+                arb_tx_hash: format!("0x{:064x}", salt),
+                revision: salt,
+                signal_id: format!("0x{:064x}", salt * 10),
+                target_block,
+                replacement_uuid: uuid.to_string(),
+                wire_replacement_uuid: format!("wire-{salt}"),
+                wave: 1,
+                bundle_order: vec![format!("0x{:064x}", salt)],
+                tx_count: 1,
+                reverting_tx_hashes: Vec::new(),
+                builders: vec!["titan-eu".to_string()],
+                profit_token: format!("0x{}", "ee".repeat(20)),
+                bribe_mode: "direct".to_string(),
+                amount_in_weth: "1000000000000000000".to_string(),
+                gross_profit_raw: "8000000000000000".to_string(),
+                gross_profit_weth: "8000000000000000".to_string(),
+                base_gas_cost_wei: "500000000000000".to_string(),
+                coinbase_bid_wei: "7000000000000000".to_string(),
+                net_profit_wei: "500000000000000".to_string(),
+                gas_used: "210000".to_string(),
+                hops: edges.len() as u32,
+                edge_ids: edges.into_iter().map(str::to_string).collect(),
+                eval_ms: 3.5,
+            }
+        };
+        let empty_facts = || RecordedEvaluationFacts {
+            r2_quotes: Vec::new(),
+            enum_table: None,
+            enum_candidates: Vec::new(),
+            cycle_executions: Vec::new(),
+            compilation: None,
+            self_heal: None,
+        };
+
+        let s0_uuid = format!("state-stream:titan-eu:{target_block}");
+        let s1_uuid = format!("state-stream:titan-eu:slot1:{target_block}");
+        let sd_uuid = format!("state-stream:titan-eu:scale3500:{target_block}");
+
+        let causal_s0 = CausalStageTelemetry {
+            chunk_count: Some(4),
+            ..CausalStageTelemetry::default()
+        };
+        let extras_s0 = StateStreamShadowExtras {
+            chunk_count: Some(4),
+            ..StateStreamShadowExtras::default()
+        };
+        let extras_sd = StateStreamShadowExtras {
+            scale_down_bps: Some(3500),
+            ..StateStreamShadowExtras::default()
+        };
+
+        for (trace_id, uuid, mode, salt, edges, causal, extras) in [
+            (
+                7700,
+                s0_uuid.as_str(),
+                "state-stream-atomic",
+                1u64,
+                vec!["e_pub", "e_a"],
+                Some(&causal_s0),
+                Some(&extras_s0),
+            ),
+            (
+                7701,
+                s1_uuid.as_str(),
+                "state-stream-atomic-slot1",
+                2u64,
+                vec!["e_pub", "e_b"],
+                None,
+                None,
+            ),
+            (
+                7702,
+                sd_uuid.as_str(),
+                "state-stream-atomic-scale3500",
+                3u64,
+                vec!["e_pub", "e_a"],
+                None,
+                Some(&extras_sd),
+            ),
+        ] {
+            sink.stage_profitable_frame_for_disposition_with_causal_and_shadow_extras(
+                PendingProfitableFrame {
+                    trace_id,
+                    stream_name: "titan-eu".to_string(),
+                    connection_epoch: 1,
+                    seq,
+                    target_block,
+                    parent_block,
+                    parent_block_hash: parent_hash.clone(),
+                    is_hot_frame: true,
+                    used_frozen_closure: true,
+                    log_record: mk_log(),
+                    recording_facts: empty_facts(),
+                    callback_emit_to_ts_enter_ms: Some(1),
+                    shadow_record: Some(mk_shadow(uuid, mode, salt, edges)),
+                },
+                causal,
+                extras,
+            )
+            .expect("stage wave");
+            sink.record_wave_disposition(&WaveDisposition {
+                kind: WaveDispositionKind::Submitted,
+                channel: mev_contracts::WaveChannelKind::BuilderBundle,
+                stream_name: "titan-eu".to_string(),
+                connection_epoch: 1,
+                seq,
+                target_block,
+                logical_replacement_uuid: uuid.to_string(),
+                cancel_gen: 0,
+                wave_index: 1,
+                revision: salt,
+                submission_id: Some(format!("sub-{salt}")),
+                signed_tx_hash: Some(alloy_primitives::B256::repeat_byte(salt as u8)),
+                first_wave_ready_at_ms: Some(base_ms + 5),
+                remote_order_unknown: false,
+                reason: None,
+            })
+            .expect("record disposition");
+        }
+
+        sink.execute_ordered_shutdown(false)
+            .expect("ordered shutdown");
+
+        let live_log = fs::read_to_string(dir.join("live.log")).expect("read live.log");
+        let ss_lines: Vec<&str> = live_log
+            .lines()
+            .filter(|l| l.contains("[searcher/state-stream] "))
+            .collect();
+        assert_eq!(ss_lines.len(), 1, "strictly 1 frame line across slot0+slot1+scale3500");
+        assert!(
+            ss_lines[0].contains("chunkCount=4"),
+            "slot0 line must stamp chunkCount=4: {}",
+            ss_lines[0]
+        );
+
+        let shadow_raw = fs::read_to_string(dir.join("state-stream-shadow.jsonl"))
+            .expect("read shadow");
+        let shadow_rows: Vec<serde_json::Value> = shadow_raw
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(|l| serde_json::from_str(l).expect("parse shadow"))
+            .collect();
+        assert_eq!(shadow_rows.len(), 3, "all 3 waves must appear in shadow.jsonl");
+        assert_eq!(
+            shadow_rows[0].get("chunkCount").and_then(|v| v.as_u64()),
+            Some(4)
+        );
+        assert_eq!(
+            shadow_rows[2].get("scaleDownBps").and_then(|v| v.as_u64()),
+            Some(3500)
+        );
+
+        let causal_raw = fs::read_to_string(dir.join("causal-telemetry-summary.json"))
+            .expect("read causal summary");
+        let causal_json: serde_json::Value =
+            serde_json::from_str(&causal_raw).expect("parse causal");
+        assert_eq!(
+            causal_json
+                .pointer("/profitabilityFourDim/profitableWaves")
+                .and_then(|v| v.as_u64()),
+            Some(3),
+            "causal summary must count all 3 waves (slot0 + slot1 + slot0-scale3500)"
+        );
+
+        let conn = rusqlite::Connection::open(dir.join("flight-recorder").join("index.sqlite"))
+            .expect("open sqlite");
+        let s9_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM trace_events WHERE stage_name = 'S9_SIGN_WIRE'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("query S9");
+        assert_eq!(s9_count, 3, "SQLite S9_SIGN_WIRE must match 1:1 with shadow and causal");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -545,6 +545,10 @@ pub struct CausalStageTelemetry {
     pub packed_cycles: u16,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub winner_kind: Option<String>,
+
+    // C15.2: Black-box multi-chunk execution leg count (`Some(N)` when `N >= 2` beat single-call)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_count: Option<u8>,
 }
 
 /// Point 1 (`C12.1`): 7-segment block cutover timing record.
