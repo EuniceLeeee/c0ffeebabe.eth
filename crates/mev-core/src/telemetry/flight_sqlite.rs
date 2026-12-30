@@ -52,8 +52,6 @@ CREATE TABLE IF NOT EXISTS trace_events (
     outcome TEXT,
     gross_wei TEXT,
     net_wei TEXT,
-    onchain_winner_tx TEXT,
-    postmortem_verdict TEXT,
     payload_json TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_te_victim_tx ON trace_events(victim_tx_hash);
@@ -127,7 +125,7 @@ pub fn stall_name_by_code(code: u16) -> String {
     }
 }
 
-/// Gzip-compresses bytes (`zlib.gzipSync` parity for flight-recorder & gap-report archives).
+/// Gzip-compresses bytes (`zlib.gzipSync` parity for flight-recorder archives).
 pub fn gzip_compress(bytes: &[u8]) -> Result<Vec<u8>, String> {
     let mut enc = GzEncoder::new(Vec::new(), Compression::default());
     enc.write_all(bytes)
@@ -300,8 +298,6 @@ pub fn flight_event_to_sql_row(ev: &FlightEvent) -> SqlTraceEventRow {
     let mut outcome = None;
     let mut gross_wei = None;
     let mut net_wei = None;
-    let mut onchain_winner_tx = None;
-    let mut postmortem_verdict = None;
     let mut payload_json = None;
 
     if (ev.flags & FLAG_PAYLOAD_JSON) != 0 && !ev.payload.is_empty() {
@@ -335,14 +331,6 @@ pub fn flight_event_to_sql_row(ev: &FlightEvent) -> SqlTraceEventRow {
                 .and_then(Value::as_str)
                 .or_else(|| map.get("expectedNetProfitWei").and_then(Value::as_str))
                 .map(str::to_string);
-            onchain_winner_tx = map
-                .get("onchainWinnerTx")
-                .and_then(Value::as_str)
-                .map(str::to_string);
-            postmortem_verdict = map
-                .get("postmortemVerdict")
-                .and_then(Value::as_str)
-                .map(str::to_string);
             payload_json = serde_json::to_string(&Value::Object(map)).ok();
         }
     }
@@ -366,8 +354,6 @@ pub fn flight_event_to_sql_row(ev: &FlightEvent) -> SqlTraceEventRow {
         outcome,
         gross_wei,
         net_wei,
-        onchain_winner_tx,
-        postmortem_verdict,
         payload_json,
     }
 }
@@ -419,8 +405,6 @@ pub fn make_state_stream_priced_addresses_row(
         outcome: None,
         gross_wei: None,
         net_wei: None,
-        onchain_winner_tx: None,
-        postmortem_verdict: None,
         payload_json: Some(payload_str),
     })
 }
@@ -476,8 +460,8 @@ impl FlightRecorderSqlite {
                 trace_id, timestamp_ns, elapsed_us, target_block, stage_id, stage_name,
                 source_kind, source_name, stall_code, stall_name, is_terminal, victim_key,
                 victim_tx_hash, stream_name, stream_seq, outcome, gross_wei, net_wei,
-                onchain_winner_tx, postmortem_verdict, payload_json
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                payload_json
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
             params![
                 row.trace_id,
                 row.timestamp_ns,
@@ -497,8 +481,6 @@ impl FlightRecorderSqlite {
                 row.outcome,
                 row.gross_wei,
                 row.net_wei,
-                row.onchain_winner_tx,
-                row.postmortem_verdict,
                 row.payload_json,
             ],
         )
@@ -522,8 +504,8 @@ impl FlightRecorderSqlite {
                         trace_id, timestamp_ns, elapsed_us, target_block, stage_id, stage_name,
                         source_kind, source_name, stall_code, stall_name, is_terminal, victim_key,
                         victim_tx_hash, stream_name, stream_seq, outcome, gross_wei, net_wei,
-                        onchain_winner_tx, postmortem_verdict, payload_json
-                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                        payload_json
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
                 )
                 .map_err(|e| format!("sqlite prepare insert failed: {e}"))?;
             for row in rows {
@@ -546,8 +528,6 @@ impl FlightRecorderSqlite {
                     row.outcome,
                     row.gross_wei,
                     row.net_wei,
-                    row.onchain_winner_tx,
-                    row.postmortem_verdict,
                     row.payload_json,
                 ])
                 .map_err(|e| format!("sqlite batch insert failed: {e}"))?;
@@ -760,7 +740,7 @@ impl LatencyQuantilesMs {
     }
 }
 
-/// Stage 0 `gap-report-v2.json` `flightRecorderStalls.latencyMs` schema
+/// Flight-recorder stream latency quantile schema
 /// (`stateStreamP50`, `stateStreamP90`, `backrunP50`, `backrunP90`).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

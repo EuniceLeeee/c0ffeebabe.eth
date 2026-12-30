@@ -1,24 +1,32 @@
 #!/usr/bin/env python3
 """
-Architecture-Independent 7-Checkpoint (CP-0..CP-6) Offline Auditor (Master Plan Section 5.2 & 5.3).
+Architecture-Independent 7-Checkpoint (CP-0..CP-6) Offline Auditor.
 
-Pure Python 3 standard library ONLY (0 pip dependencies), ZERO Alchemy CU,
-strictly sequential local Reth JSON-RPC (concurrency = 1).
+Pure Python 3 standard library ONLY (reusing `scripts/reth_exporter.py` and
+`scripts/competitor_classifier.py`), ZERO Alchemy CU, strictly sequential local
+Reth JSON-RPC (concurrency = 1).
 
-Audits BOTH:
-  - C14.4+ runs with `<run_dir>/checkpoints.jsonl` (`schema_version == "cp-audit-v1"`), AND
-  - Pre-C14.4 legacy runs (e.g. `live-20261229-160646-09c9cb61`, `dryrun-c14-3`) via graceful
-    synthesis of CP-1..CP-5 from `orderflow-journal/payloads.jsonl`, `state-stream-shadow.jsonl`,
-    `live.log`, `causal-telemetry-summary.json`, `flight-recorder/index.sqlite`, and
-    `state-stream-frames*.jsonl`.
+Rules (Cut-2 single-path architecture):
+  - Reads ONLY new-format `<run_dir>/checkpoints.jsonl` (`cp-audit-v1`).
+    If missing or empty, FAILS FAST (zero legacy log synthesis!).
+  - Delegates CP-0 on-chain competitor scanning to
+    `competitor_classifier.get_or_build_block_competitors(...)` with per-block
+    disk caching (`competitor-block/v1`) so repeated audits never rescan blocks.
+  - ZERO hardcoded maker pool list, ZERO hardcoded ETH/WBTC ref price fallbacks.
+  - Exposes `evaluate_cp6_for_claimed_wins(...)` so `compare_runs.py` invokes the
+    exact same deployed BotVM v5 witness engine without code duplication.
 
 Usage:
   scripts/checkpoint-audit.py <run_dir> \\
     [--reth-rpc http://127.0.0.1:8545] \\
+    [--competitor-cache <dir>] \\
+    [--venues-root <dir>] \\
+    [--release-dir <dir>] \\
     [--blocks <start>..<end>] \\
     [--out-dir <dir>] \\
     [--with-cp6-botvm] \\
     [--botvm-address 0xC02FC3e648d963F146f60bcEb3C5A5488EB333e9] \\
+    [--botvm-owner 0xb8578B6de173C8554FF0390dB5a7effA567DDA3c] \\
     [--max-cp6-cases 25]
 """
 
@@ -28,123 +36,26 @@ import json
 import math
 import os
 import re
-import sqlite3
 import sys
 import time
-import urllib.error
-import urllib.request
 from collections import Counter, defaultdict
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
+from typing import Any, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple
+
+SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPTS_DIR not in sys.path:
+    sys.path.insert(0, SCRIPTS_DIR)
+
+import competitor_classifier  # noqa: E402
+import reth_exporter  # noqa: E402
 
 # ---------------------------------------------------------------------------
-# Protocol-level Ethereum mainnet constants (100% independent of searcher)
+# Protocol-level Ethereum mainnet constants (zero hardcoded maker lists / prices)
 # ---------------------------------------------------------------------------
-WETH = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"
-USDC = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
-USDT = "0xdac17f958d2ee523a2206206994597c13d831ec7"
-DAI = "0x6b175474e89094c44da98b954eedeac495271d0f"
-USDS = "0xdc035d45d973e3ec169d2276ddab16f1e407384f"
-USDE = "0x4c9edd5852cd905f086c759e8383e09bff1e68b3"
-FRXUSD = "0xcacd6fd266af91b8aed52accc382b4e165586e29"
-PYUSD = "0x6c3ea9036406852006290770bedfcaba0e23a0e8"
-WBTC = "0x2260fac5e5542a773aa44fbcfedf7c193bc2c599"
-CBBTC = "0xcbb7c0000ab88b473b1f5afd9ef808440eed33bf"
 ZERO_ADDR = "0x0000000000000000000000000000000000000000"
-V4_PM = "0x000000000004444c5dc75cb358380d2e3de08a90"
-BALANCER_VAULT = "0xba12222222228d8ba445958a75a0704d566bf2c8"
-UNIV3_WETH_USDC_500 = "0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640"
-UNIV3_WBTC_WETH_3000 = "0xcbcdf9626bc03e24f779434178a73a0b4bad62ed"
 
 DEFAULT_BOTVM_ADDRESS = "0xC02FC3e648d963F146f60bcEb3C5A5488EB333e9"
 DEFAULT_BOTVM_OWNER = "0xb8578B6de173C8554FF0390dB5a7effA567DDA3c"
-
-TOPIC_TRANSFER = "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
-TOPIC_WETH_DEPOSIT = "0xe1fffcc4923d04b559f4d29a8bfc6cda04eb5b0d3c460751c2402c5c5cc9109c"
-TOPIC_WETH_WITHDRAW = "0x7fcf532c15f0a6db0bd6d0e038bea71d30d808c7d98cb3bf7268a95bf5081b65"
-
-SWAP_TOPICS: Dict[str, str] = {
-    "0xd78ad95fa46c994b6551d0da85fc275fe613ce37657fb8d5e3d130840159d822": "UniswapV2_Fork",
-    "0xc42079f94a6350d7e6235f29174924f928cc2ac818eb64fed8004e115fbcca67": "UniswapV3_Fork",
-    "0x19b47279256b2a23a1665c810c8d55a1758940ee09377d4f8d26497a3577dc83": "PancakeSwapV3",
-    "0x40e9cecb9f5f1f1c5b9c97dec2917b7ee92e57ba5563708daca94dd84ad7112f": "UniswapV4",
-    "0x8b3e96f2b889fa771c53c981b40daf005f63f637f1869f707052d15a3dd97140": "Curve",
-    "0xd013ca23e77a65003c2c659c5442c00c805371b7fc1ebd4c206c41d1536bd90b": "Curve",
-    "0xb2e76ae99761dc136e598d4a629bb347eccb9532a5f8bbd72c18467c3c34cc98": "Curve_Crypto",
-    "0x143f1f8e861fbdeddd5b46e844b7d3ac7b86a122f36e8c463859ee6811b1f29c": "Curve_Tricrypto",
-    "0x2170c741c41531aec20e7c107c24eecfdd15e69c9bb0a8dd37b1840b9e0b207b": "BalancerV2",
-    "0xc2c0245e056d5fb095f04cd6373bc770802ebd1e6c918eb78fdef843cdb37b0f": "DODO",
-    "0x066402325f89c3b8e4f97b044f796b215a021b552645a7308c54463743510346": "FluidDEX",
-    "0x4d43295966a35e9d9b17b433b3b9f7561f61f107475e4cc979fb0905d2c7a495": "FluidDEX",
-    "0x5b6a0c8d71a79d15235c9c4300c8c8b6826be2f43c32eb9d18be25c39c67dfcf": "EulerSwap",
-}
-
-# Standard routers / settlement / AA / bridge contracts (excluded from pool classification & CC FPs)
-INFRA_ADDRS: Set[str] = {
-    WETH,
-    ZERO_ADDR,
-    "0x000000000000000000000000000000000000dead",
-    "0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad",  # UniversalRouter
-    "0x66a9893cc07d91d95644aedd05d03f95e1dba8af",  # UniversalRouter v4
-    "0xef1c6e67703c7bd7107eed8303fbe6ec2554bf6b",  # UniversalRouter old
-    "0x68b3465833fb72a70ecdf485e0e4c7bd8665fc45",  # SwapRouter02
-    "0xe592427a0aece92de3edee1f18e0157c05861564",  # SwapRouter
-    "0x7a250d5630b4cf539739df2c5dacb4c659f2488d",  # UniV2 Router
-    "0x111111125421ca6dc452d289314280a0f8842a65",  # 1inch v6
-    "0x1111111254eeb25477b68fb85ed929f73a960582",  # 1inch v5
-    "0x9008d19f58aabd9ed0d60971565aa8510560ab41",  # CoW Settlement
-    "0x000000000022d473030f116ddee9f6b43ac78ba3",  # Permit2
-    "0x87870bca3f3fd6335c3f4ce8392d69350b4fa4e2",  # Aave V3 Pool
-    "0xbbbbbbbbbb9cc5e90e3b3af64bdaf62c37eeffcb",  # Morpho Blue
-    "0x6131b5fae19ea4f9d964eac0408e4408b66337b5",  # Kyber MetaRouter
-    "0xdef1c0ded9bec7f1a1670819833240f027b25eff",  # 0x ExchangeProxy
-    "0x0000000000001ff3684f28c67538d4d072c22734",  # 0x Settler
-    "0x6352a56caadc4f1e25cd6c75970fa768a3304e64",  # OpenOcean
-    "0x1231deb6f5749ef6ce6943a275a1d3e7486f4eae",  # LiFi Diamond
-    "0x6a000f20005980200259b80c5102003040001068",  # ParaSwap Augustus
-}
-
-NON_ARB_TX_TO: Dict[str, str] = {
-    "0x9008d19f58aabd9ed0d60971565aa8510560ab41": "CoW_Settlement",
-    "0x0000000071727de22e5e9d8baf0edac6f37da032": "ERC4337_EntryPoint_v07",
-    "0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789": "ERC4337_EntryPoint_v06",
-    "0x111111125421ca6dc452d289314280a0f8842a65": "Intent_LimitOrder_1inch_v6",
-    "0x1111111254eeb25477b68fb85ed929f73a960582": "Intent_LimitOrder_1inch_v5",
-}
-
-PROPAMM_SELECTORS: Dict[str, str] = {
-    "0x9908fc8b": "PropAMM_0x9908fc8b",
-    "0xe24f0884": "PropAMM_MetricOMM",
-}
-
-# Well-known public mainnet PropAMM contracts / maker labels (purely observational on-chain labels)
-KNOWN_PROPAMM_POOL_TO_MAKER: Dict[str, str] = {
-    "0x4367985a63063fc970b009c6e599e9225181f551": "Goliath",
-    "0x79d282a9e14a9ed1f30f458f9529822448d09b01": "ElZorro",
-    "0x1b3c6a93eb517a34bdba9ead799080c989e52cae": "ElZorro",
-    "0x45662fd79d7216faccfd59a6d274719a75ee1135": "ElZorro",
-    "0xc96f780a5d0e16aed2f83b5a7fd043c5edf07ce0": "Blockzen",
-    "0x5f4ae506d1ae7531544d7f6c6548ad598176c685": "Wilbrr",
-    "0x00000003f1ec2379e79f58e12ec6c4f51ee92149": "Tempest",
-    "0x9e1aeed31832656c379b0029bfbf41f1e4be2888": "Tempest",
-    "0xb09aaa8933626d7e4c48d65dad2d77021cfbca9a": "Bebop",
-    "0xb405eff42177073ec145515e67e1adca8144c44c": "Blazar",
-    "0xc72f21e158b62658fdcb745d786a43a205030f3c": "Jolt",
-    "0xb8d4e06e3038b07b4376ba3020eabce69f673463": "Kaliber",
-    "0xf639cf213b63f7e77d699ff686d591c0ba55fc63": "Kaliber",
-    "0xc9a956b5196dfe110debe8781857bc8b97d32091": "Kipseli",
-    "0x5cdbe59400cc2efdcc2b54acca4a99fe00dd588c": "Kipseli",
-    "0x77047af6cd8f7f84d96a020a2833d24916b75fde": "Stelaxis",
-    "0x7a8edc21bb5222e7a72905e86d48baa8baaf949f": "Stelaxis",
-    "0x20861433d9119b866eeb398cb1ad46652a3cf953": "TaurusFi",
-    "0x7b5e145257ecb84aa35c748b9941df564750a1d0": "Efficient",
-    "0x0cc977ac7f1b8c688eef0cd9ef30bb42ecd708e4": "Efficient",
-    "0xbb19377f3481b3c47ac946f9ecb339a60895d2c6": "Efficient",
-    "0xe844701934d9c6085b292e428f41b911cc0b3872": "Metric",
-    "0x30a88bf894d1b806125a23ebf23d715496fd7102": "Metric",
-    "0xd255021e507d8678791df1d18a91a400a675db48": "Metric",
-    "0x57806ffd46d8707aa87f242c6293d3f3d4455d1c": "Metric",
-}
 
 ALL_SOURCES: Tuple[str, ...] = (
     "state-stream",
@@ -292,20 +203,38 @@ def normalize_source(raw_source: Any, raw_stream: Any = "") -> str:
         if not s:
             continue
         s_clean = s.replace("_", "-")
-        if s_clean in ("mev-share", "mevshare", "flashbots-mev-share") or "mev-share" in s_clean or "mevshare" in s_clean:
+        if (
+            s_clean in ("mev-share", "mevshare", "flashbots-mev-share")
+            or "mev-share" in s_clean
+            or "mevshare" in s_clean
+        ):
             return "mev-share"
         if s_clean in ("mev-blocker", "mevblocker") or "mev-blocker" in s_clean or "mevblocker" in s_clean:
             return "mev-blocker"
         if s_clean in ("servo", "titan-servo", "servo-ofa") or "servo" in s_clean:
             return "servo"
-        if s_clean in ("public-mempool", "publicmempool", "mempool", "txpool", "simulated-call") or "mempool" in s_clean:
+        if (
+            s_clean in ("public-mempool", "publicmempool", "mempool", "txpool", "simulated-call")
+            or "mempool" in s_clean
+        ):
             return "public-mempool"
         if s_clean in ("claim", "claims", "claim-scan") or "claim" in s_clean:
             return "claim"
         if s_clean in ("block-scan", "blockscan", "tob", "block-scan-tob") or "block-scan" in s_clean or "blockscan" in s_clean:
             return "block-scan"
         if s_clean in ("state-stream", "statestream", "propamm", "prop-amm") or any(
-            tok in s_clean for tok in ("titan", "bombora", "beaver", "quasar", "eureka", "buildernet", "state-stream", "statestream", "public-atomic")
+            tok in s_clean
+            for tok in (
+                "titan",
+                "bombora",
+                "beaver",
+                "quasar",
+                "eureka",
+                "buildernet",
+                "state-stream",
+                "statestream",
+                "public-atomic",
+            )
         ):
             return "state-stream"
     return "block-scan"
@@ -379,38 +308,65 @@ def normalize_maker_slot(raw_slot: Any, bundle_mode: str = "", replacement_uuid:
     return "slot0"
 
 
-def classify_builder(miner: str, extra_hex: str) -> str:
-    m = (miner or "").lower()
-    ed = ""
-    if extra_hex and extra_hex.startswith("0x") and len(extra_hex) > 2:
-        try:
-            ed = bytes.fromhex(extra_hex[2:]).decode("utf-8", errors="replace")
-        except ValueError:
-            ed = ""
-    ed_l = ed.lower()
-    if m == "0x4838b106fce9647bdf1e7877bf73ce8b0bad5f97" or "titan" in ed_l:
-        return "Titan"
-    if m == "0x396343362be2a4da1ce0c1c210945346fb82aa49" or "quasar" in ed_l:
-        return "Quasar"
-    if m == "0xdadb0d80178819f2319190d340ce9a924f783711" or "buildernet" in ed_l:
-        return "BuilderNet"
-    if m == "0xfb74767c1ce1aada0a0e114441173b57f8c1571b" or "eureka" in ed_l:
-        return "Eureka"
-    if m == "0x85c2e985a4fb5c3ff25ee27ee424abd851e4cb33" or "bombora" in ed_l:
-        return "Bombora"
-    if m == "0x7122182f93c5a15f8a578874fc326ffaf26a7dde" or "btcs" in ed_l:
-        return "BTCS_BuilderPlus"
-    if m == "0x95222290dd7278aa3ddd389cc1e1d165cc4bafe5" or "beaver" in ed_l:
-        return "Beaverbuild"
-    if m == "0x1f9090aae28b8a3dceadf281b0f12828e676c326" or "rsync" in ed_l:
-        return "rsync"
-    clean_ed = "".join(ch for ch in ed if 32 <= ord(ch) < 127).strip()
-    if clean_ed:
-        return f"Other_Vanilla({clean_ed[:30]})"
-    return f"Other_Vanilla({m[:10]})"
+def normalize_pool_id(raw: Any) -> Optional[str]:
+    """
+    Canonicalizes a pool identifier while strictly preserving `<pool_address>:<pool_id>`
+    for singleton contracts (UniV4 PoolManager, Balancer V2 Vault, etc.) so two distinct
+    pools on the same singleton NEVER collide.
+    """
+    if raw is None:
+        return None
+    s = str(raw).strip().lower()
+    if not s:
+        return None
+    if ":" in s:
+        addr, pid = s.split(":", 1)
+        addr = addr.strip()
+        pid = pid.strip()
+        if not addr:
+            return None
+        return f"{addr}:{pid}" if pid else addr
+    return s
 
 
-def builder_matches_targets(block_builder: str, target_builders: List[str]) -> bool:
+def normalize_pool_set(pools: Iterable[Any]) -> FrozenSet[str]:
+    out: Set[str] = set()
+    for p in pools or ():
+        norm = normalize_pool_id(p)
+        if norm:
+            out.add(norm)
+    return frozenset(out)
+
+
+def pools_match_arb(
+    wave_pools: FrozenSet[str],
+    arb_pools: FrozenSet[str],
+    is_packed: bool = False,
+) -> Optional[str]:
+    """
+    Order-independent canonical pool-set matcher that NEVER strips `:pool_id` on
+    singleton pool managers (UniV4 / Balancer V2).
+
+    Returns:
+      - `"pool_set"` when `wave_pools == arb_pools` (exact order-independent match)
+      - `"packed_pool_superset"` when `is_packed` and `len(arb_pools) >= 2` and
+        `arb_pools.issubset(wave_pools)` (a packed `0x16` wave containing the full cycle)
+      - `None` otherwise
+    """
+    if not wave_pools or not arb_pools:
+        return None
+    if wave_pools == arb_pools:
+        return "pool_set"
+    if is_packed and len(arb_pools) >= 2 and arb_pools.issubset(wave_pools):
+        return "packed_pool_superset"
+    return None
+
+
+def classify_builder(miner: str, extra_hex: str = "0x") -> str:
+    return competitor_classifier.classify_builder(miner, extra_hex)
+
+
+def builder_matches_targets(block_builder: str, target_builders: Sequence[str]) -> bool:
     if not target_builders:
         return True
     bb = (block_builder or "").lower()
@@ -433,12 +389,13 @@ def builder_matches_targets(block_builder: str, target_builders: List[str]) -> b
         if "rsync" in t and "rsync" in bb:
             return True
         if "mev-blocker" in t or "mevblocker" in t or "mev-share" in t or "servo" in t:
-            # Multi-builder OFA relays forward to major builders
             return True
     return False
 
 
-def classify_builder_receipt(accepted: Optional[bool], http_status: Optional[int], error_raw: Optional[str]) -> str:
+def classify_builder_receipt(
+    accepted: Optional[bool], http_status: Optional[int], error_raw: Optional[str]
+) -> str:
     if accepted is True:
         return "accepted"
     err_str = (error_raw or "").strip()
@@ -485,119 +442,37 @@ def decode_revert(output_hex: Optional[str]) -> Optional[str]:
 
 
 # ---------------------------------------------------------------------------
-# Strict Sequential Local Reth JSON-RPC Client (concurrency = 1, 0 Alchemy CU)
+# Reth RPC Helper (delegates strictly to `reth_exporter.LoopbackRethRpc`)
 # ---------------------------------------------------------------------------
-class SequentialRethClient:
-    def __init__(self, rpc_url: str, timeout: float = 60.0):
-        self.rpc_url = rpc_url.strip()
-        self.timeout = timeout
-        self.rpc_calls = 0
-        self._req_id = 0
-        self._block_cache: Dict[int, Dict[str, Any]] = {}
-        self.reachable: bool = False
-        self.head_block: Optional[int] = None
-        self.probe_error: Optional[str] = None
-
-    def call(self, method: str, params: List[Any], timeout: Optional[float] = None) -> Dict[str, Any]:
-        self._req_id += 1
-        self.rpc_calls += 1
-        body = json.dumps(
-            {"jsonrpc": "2.0", "id": self._req_id, "method": method, "params": params}
-        ).encode("utf-8")
-        req = urllib.request.Request(
-            self.rpc_url,
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
+def create_reth_client(rpc_url: Optional[str]) -> Tuple[Optional[reth_exporter.LoopbackRethRpc], Dict[str, Any]]:
+    raw = (rpc_url or "").strip()
+    if not raw or raw.lower() in ("none", "off", "disabled"):
+        return (
+            None,
+            {
+                "url": raw or "none",
+                "reachable": False,
+                "headBlock": None,
+                "probeError": "rpc_disabled",
+                "rpcCalls": 0,
+                "concurrency": 1,
+            },
         )
-        with urllib.request.urlopen(req, timeout=timeout or self.timeout) as resp:
-            return json.loads(resp.read().decode("utf-8", errors="replace"))
-
-    def probe(self) -> bool:
-        if not self.rpc_url or self.rpc_url.lower() in ("none", "off", "disabled"):
-            self.reachable = False
-            self.probe_error = "rpc_disabled"
-            return False
-        try:
-            res = self.call("eth_blockNumber", [], timeout=5.0)
-            hex_num = res.get("result")
-            if isinstance(hex_num, str) and hex_num.startswith("0x"):
-                self.head_block = int(hex_num, 16)
-                self.reachable = True
-                self.probe_error = None
-                return True
-            self.probe_error = str(res.get("error") or "invalid_blockNumber_response")
-        except Exception as exc:
-            self.probe_error = str(exc)
-        self.reachable = False
-        return False
-
-    def get_block(self, bn: int, full_txs: bool = True) -> Optional[Dict[str, Any]]:
-        if full_txs and bn in self._block_cache:
-            return self._block_cache[bn]
-        res = self.call("eth_getBlockByNumber", [hex(bn), full_txs])
-        blk = res.get("result")
-        if full_txs and isinstance(blk, dict):
-            self._block_cache[bn] = blk
-        return blk
-
-    def get_block_receipts(self, bn: int, blk: Optional[Dict[str, Any]] = None) -> List[Dict[str, Any]]:
-        res = self.call("eth_getBlockReceipts", [hex(bn)])
-        if isinstance(res.get("result"), list):
-            return res["result"]
-        if blk is None:
-            blk = self.get_block(bn, full_txs=True)
-        out: List[Dict[str, Any]] = []
-        for tx in (blk or {}).get("transactions", []):
-            th = tx["hash"] if isinstance(tx, dict) else tx
-            r = self.call("eth_getTransactionReceipt", [th]).get("result")
-            if isinstance(r, dict):
-                out.append(r)
-        return out
-
-    def get_block_traces(self, bn: int) -> Tuple[str, List[Dict[str, Any]]]:
-        res = self.call("trace_block", [hex(bn)], timeout=90.0)
-        if isinstance(res.get("result"), list):
-            return ("trace_block", res["result"])
-        res2 = self.call("debug_traceBlockByNumber", [hex(bn), {"tracer": "callTracer"}], timeout=90.0)
-        if isinstance(res2.get("result"), list):
-            return ("callTracer", res2["result"])
-        return ("none", [])
-
-    def get_ref_prices_onchain(self, bn: int) -> Tuple[float, float]:
-        """Derives ETH/USD and WBTC/ETH reference spot directly from on-chain UniV3 slot0()."""
-        eth_usd = 2000.0
-        wbtc_eth = 30.0
-        try:
-            # slot0() selector = 0x3850c7bd
-            r1 = self.call(
-                "eth_call", [{"to": UNIV3_WETH_USDC_500, "data": "0x3850c7bd"}, hex(bn)], timeout=10.0
-            ).get("result")
-            if isinstance(r1, str) and len(r1) >= 66:
-                sqrt_p = int(r1[2:66], 16)
-                if sqrt_p > 0:
-                    # token0=USDC (6 dec), token1=WETH (18 dec) -> price(WETH in USDC) = 1 / ((sqrtP/2^96)^2 * 10^-12)
-                    p_t1_per_t0 = (sqrt_p / float(1 << 96)) ** 2
-                    if p_t1_per_t0 > 0:
-                        eth_usd = round((1.0 / p_t1_per_t0) * 1e12, 4)
-        except Exception:
-            pass
-        try:
-            r2 = self.call(
-                "eth_call", [{"to": UNIV3_WBTC_WETH_3000, "data": "0x3850c7bd"}, hex(bn)], timeout=10.0
-            ).get("result")
-            if isinstance(r2, str) and len(r2) >= 66:
-                sqrt_p = int(r2[2:66], 16)
-                if sqrt_p > 0:
-                    # token0=WBTC (8 dec), token1=WETH (18 dec) -> WETH per WBTC = (sqrtP/2^96)^2 / 1e10
-                    wbtc_eth = round(((sqrt_p / float(1 << 96)) ** 2) / 1e10, 6)
-        except Exception:
-            pass
-        return (eth_usd, wbtc_eth)
+    reth = reth_exporter.LoopbackRethRpc(rpc_url=raw)
+    reth.probe()
+    meta = {
+        "url": reth.rpc_url,
+        "reachable": bool(reth.reachable),
+        "headBlock": reth.head_block,
+        "probeError": reth.probe_error,
+        "rpcCalls": int(reth.rpc_calls),
+        "concurrency": 1,
+    }
+    return (reth, meta)
 
 
 # ---------------------------------------------------------------------------
-# Target Block Window Inference
+# Target Block Window Inference (strictly from `checkpoints.jsonl`)
 # ---------------------------------------------------------------------------
 def parse_blocks_arg(spec: str) -> List[int]:
     s = spec.strip()
@@ -617,588 +492,269 @@ def parse_blocks_arg(spec: str) -> List[int]:
 
 
 def infer_target_blocks(run_dir: str) -> Tuple[List[int], str]:
+    """
+    Infers the inclusive target block range strictly from `<run_dir>/checkpoints.jsonl`.
+    Raises FileNotFoundError / ValueError when `checkpoints.jsonl` is missing or empty.
+    """
     cp_path = os.path.join(run_dir, "checkpoints.jsonl")
-    if os.path.isfile(cp_path):
-        blks: Set[int] = set()
-        with open(cp_path, "r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                bn = parse_int(get_field(obj, "block_number", "blockNumber", "targetBlock"))
-                if bn is not None and bn > 0:
-                    blks.add(bn)
-        if blks:
-            return (list(range(min(blks), max(blks) + 1)), "checkpoints.jsonl")
+    if not os.path.isfile(cp_path):
+        raise FileNotFoundError(
+            f"Missing required checkpoints.jsonl in {run_dir} "
+            "(legacy checkpoint synthesis has been removed; only cp-audit-v1 runs are supported)"
+        )
+    if os.path.getsize(cp_path) == 0:
+        raise ValueError(f"Empty checkpoints.jsonl in {run_dir}")
 
-    smoke_path = os.path.join(run_dir, "smoke-score.json")
-    if os.path.isfile(smoke_path):
-        try:
-            sc = json.load(open(smoke_path, "r", encoding="utf-8"))
-            bo = sc.get("blocksObserved") or {}
-            bmin = parse_int(bo.get("minTargetBlock"))
-            bmax = parse_int(bo.get("maxTargetBlock"))
-            if bmin is not None and bmax is not None and bmin > 0 and bmax >= bmin:
-                return (list(range(bmin, bmax + 1)), "smoke-score.json")
-        except Exception:
-            pass
-
-    live_log_path = os.path.join(run_dir, "live.log")
-    if os.path.isfile(live_log_path):
-        blks = set()
-        with open(live_log_path, "r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                if "[searcher/state-stream]" in line or "[searcher/builder-receipt]" in line:
-                    kv = parse_kv(line)
-                    tb = parse_int(kv.get("target"))
-                    if tb is not None and tb > 0:
-                        blks.add(tb)
-        if blks:
-            return (list(range(min(blks), max(blks) + 1)), "live.log")
-
-    shadow_path = os.path.join(run_dir, "state-stream-shadow.jsonl")
-    if os.path.isfile(shadow_path):
-        blks = set()
-        with open(shadow_path, "r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                tb = parse_int(obj.get("targetBlock"))
-                if tb is not None and tb > 0:
-                    blks.add(tb)
-        if blks:
-            return (list(range(min(blks), max(blks) + 1)), "state-stream-shadow.jsonl")
-
-    payloads_path = os.path.join(run_dir, "orderflow-journal", "payloads.jsonl")
-    if os.path.isfile(payloads_path):
-        blks = set()
-        with open(payloads_path, "r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                tb = parse_int(obj.get("targetBlock"))
-                if tb is None:
-                    hb = parse_int(obj.get("headBlock"))
-                    tb = hb + 1 if hb is not None else None
-                if tb is not None and tb > 0:
-                    blks.add(tb)
-        if blks:
-            return (list(range(min(blks), max(blks) + 1)), "orderflow-journal/payloads.jsonl")
-
-    return ([], "none")
+    blks: Set[int] = set()
+    with open(cp_path, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            bn = parse_int(get_field(obj, "block_number", "blockNumber", "targetBlock"))
+            if bn is not None and bn > 0:
+                blks.add(bn)
+    if not blks:
+        raise ValueError(f"No valid block numbers found in {cp_path}")
+    return (list(range(min(blks), max(blks) + 1)), "checkpoints.jsonl")
 
 
 # ---------------------------------------------------------------------------
-# CP-0: Architecture-Independent On-Chain Ground Truth Scanner (Local Reth)
+# CP-0: Cached Per-Block Competitor Loader (`competitor_classifier`)
 # ---------------------------------------------------------------------------
-def _flatten_call_tracer(node: Dict[str, Any], tx_hash: str, path: List[int], out: List[Dict[str, Any]]) -> None:
-    if not isinstance(node, dict):
-        return
-    call_type = (node.get("type") or "CALL").lower()
-    entry: Dict[str, Any] = {
-        "transactionHash": tx_hash,
-        "traceAddress": list(path),
-        "type": "suicide" if call_type == "selfdestruct" else ("create" if call_type.startswith("create") else "call"),
-        "action": {
-            "callType": call_type,
-            "from": node.get("from"),
-            "to": node.get("to"),
-            "value": node.get("value", "0x0"),
-            "input": node.get("input", "0x"),
-        },
-        "result": {"address": node.get("to")} if call_type.startswith("create") else {},
+def _empty_cp0_result(
+    reason: str,
+    elapsed_sec: float,
+    unmined: Optional[List[int]] = None,
+    cache_dir: Optional[str] = None,
+) -> Dict[str, Any]:
+    out: Dict[str, Any] = {
+        "available": False,
+        "reason": reason,
+        "cacheDir": cache_dir,
+        "cacheHits": 0,
+        "cacheMisses": 0,
+        "blocksScanned": 0,
+        "blocks": {},
+        "blocksByBuilder": {},
+        "totalTxs": 0,
+        "succeededTxs": 0,
+        "ethUsdRefPrice": None,
+        "wbtcEthRefPrice": None,
+        "uTotalCount": 0,
+        "counts": {"U_victim": 0, "U_propamm": 0, "U_public_other": 0},
+        "grossProfitWei": {"U_total": "0", "U_victim": "0", "U_propamm": "0", "U_public_other": "0"},
+        "builderPayWei": {"U_total": "0", "U_victim": "0", "U_propamm": "0", "U_public_other": "0"},
+        "arbs": [],
+        "blockCompetitors": {},
+        "elapsedSec": round(elapsed_sec, 3),
     }
-    if node.get("error"):
-        entry["error"] = node["error"]
-    out.append(entry)
-    for idx, child in enumerate(node.get("calls") or []):
-        _flatten_call_tracer(child, tx_hash, path + [idx], out)
+    if unmined is not None:
+        out["unminedBlocks"] = unmined
+    return out
 
 
-def token_to_eth_wei(tok: str, raw_amt: int, eth_usd: float, wbtc_eth: float) -> Tuple[int, bool]:
-    t = tok.lower()
-    if t == WETH:
-        return (raw_amt, False)
-    if t in (USDC, USDT, PYUSD):
-        return (int(round((raw_amt / 1e6) / max(eth_usd, 1.0) * 1e18)), True)
-    if t in (DAI, USDS, USDE, FRXUSD):
-        return (int(round((raw_amt / 1e18) / max(eth_usd, 1.0) * 1e18)), True)
-    if t in (WBTC, CBBTC):
-        return (int(round((raw_amt / 1e8) * wbtc_eth * 1e18)), True)
-    return (0, True)
+def _normalize_atomic_arb(raw_arb: Dict[str, Any], block_meta: Dict[str, Any]) -> Dict[str, Any]:
+    bn = parse_int(get_field(raw_arb, "block_number", "blockNumber")) or int(
+        block_meta.get("block_number", 0)
+    )
+    arb_kind = str(get_field(raw_arb, "arb_kind", "arbKind", default="U_public_other"))
+    if arb_kind not in ("U_victim", "U_propamm", "U_public_other"):
+        arb_kind = "U_public_other"
+
+    canon_raw = get_field(raw_arb, "canonical_pools", "canonicalPools", default=[]) or []
+    canon_pools = sorted(normalize_pool_set(canon_raw))
+    propamm_pools = sorted(
+        normalize_pool_set(get_field(raw_arb, "propamm_pools", "propammPools", default=[]) or [])
+    )
+
+    vhash = get_field(raw_arb, "victim_tx_hash", "victimTxHash")
+    vhash_norm = str(vhash).lower() if vhash else None
+
+    return {
+        "blockNumber": bn,
+        "blockTimestamp": parse_int(get_field(raw_arb, "block_timestamp", "blockTimestamp"))
+        or int(block_meta.get("timestamp", 0)),
+        "builder": str(get_field(raw_arb, "builder", default=block_meta.get("builder", "unknown"))),
+        "txIndex": parse_int(get_field(raw_arb, "tx_index", "txIndex")) or 0,
+        "txHash": str(get_field(raw_arb, "tx_hash", "txHash", default="")).lower(),
+        "arbKind": arb_kind,
+        "from": str(get_field(raw_arb, "eoa", "from", default="")).lower(),
+        "to": str(get_field(raw_arb, "to", "bot", default="")).lower(),
+        "bot": str(get_field(raw_arb, "bot", "to", default="")).lower(),
+        "l1Bucket": get_field(raw_arb, "l1_bucket", "l1Bucket"),
+        "paymentChannel": get_field(raw_arb, "payment_channel", "paymentChannel"),
+        "callbackBucket": get_field(raw_arb, "callback_bucket", "callbackBucket"),
+        "grossProfitWei": str(parse_int(get_field(raw_arb, "gross_profit_wei", "grossProfitWei")) or 0),
+        "grossIsEstimated": bool(get_field(raw_arb, "gross_is_estimated", "grossIsEstimated", default=False)),
+        "profitToken": get_field(raw_arb, "profit_token", "profitToken"),
+        "gasUsed": parse_int(get_field(raw_arb, "gas_used", "gasUsed")) or 0,
+        "baseGasCostWei": str(parse_int(get_field(raw_arb, "base_gas_cost_wei", "baseGasCostWei")) or 0),
+        "priorityFeeWei": str(parse_int(get_field(raw_arb, "priority_fee_wei", "priorityFeeWei")) or 0),
+        "coinbaseWei": str(parse_int(get_field(raw_arb, "coinbase_wei", "coinbaseWei")) or 0),
+        "builderPayWei": str(parse_int(get_field(raw_arb, "builder_pay_wei", "builderPayWei")) or 0),
+        "canonicalPools": canon_pools,
+        "poolProtocols": get_field(raw_arb, "pool_protocols", "poolProtocols", default={}) or {},
+        "hasPropamm": bool(get_field(raw_arb, "has_propamm", "hasPropamm", default=bool(propamm_pools))),
+        "propammPools": propamm_pools,
+        "victimTxHash": vhash_norm,
+        "victimTxIndex": parse_int(get_field(raw_arb, "victim_tx_index", "victimTxIndex")),
+        "victimGap": parse_int(get_field(raw_arb, "victim_gap", "victimGap")),
+        "protocolGaps": get_field(raw_arb, "protocol_gaps", "protocolGaps", default=[]) or [],
+    }
 
 
-def scan_cp0_ground_truth(
-    reth: SequentialRethClient,
-    target_blocks: List[int],
-    extra_pool_to_maker: Optional[Dict[str, str]] = None,
+def load_cp0_from_competitor_cache(
+    target_blocks: Sequence[int],
+    cache_dir: Optional[str],
+    reth: Optional[Any] = None,
+    reth_rpc_url: Optional[str] = None,
+    policy: Optional[Dict[str, Any]] = None,
+    venues_root: Optional[str] = None,
+    release_dir: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
-    Scans every target block on local Reth (concurrency=1) to identify EVERY on-chain
-    atomic closed-cycle arb partitioned into disjoint `U_victim ⊔ U_propamm ⊔ U_public_other`.
-    100% independent of searcher internals!
+    Loads CP-0 ground truth for `target_blocks` by delegating strictly to
+    `competitor_classifier.get_or_build_block_competitors(...)`.
+
+    - Cache hits (`<cache_dir>/block_<N>.json` matching `competitor-block/v1`)
+      return immediately with 0 RPC calls (even when `reth is None`!).
+    - When `reth is None` and `reth_rpc_url` is provided (and not disabled),
+      lazily instantiates & probes `LoopbackRethRpc` ONLY on the first cache miss,
+      guaranteeing strictly 0 RPC calls when all blocks hit cache!
+    - Cache misses build via local Reth (fail-fast if receipts pruned or on-chain
+      ref prices fail; ZERO hardcoded ETH/WBTC price fallbacks!).
     """
     t0 = time.time()
-    pool_to_maker = dict(KNOWN_PROPAMM_POOL_TO_MAKER)
-    if extra_pool_to_maker:
-        for k, v in extra_pool_to_maker.items():
-            pool_to_maker.setdefault(k.lower(), v)
+    blocks_sorted = sorted({int(b) for b in target_blocks if int(b) > 0})
+    if not blocks_sorted:
+        return _empty_cp0_result("no_target_blocks", time.time() - t0, cache_dir=cache_dir)
 
-    if not target_blocks or not reth.reachable:
-        return {
-            "available": False,
-            "reason": "no_target_blocks" if not target_blocks else f"reth_unreachable:{reth.probe_error}",
-            "blocksScanned": 0,
-            "blocks": {},
-            "blocksByBuilder": {},
-            "totalTxs": 0,
-            "succeededTxs": 0,
-            "ethUsdRefPrice": None,
-            "wbtcEthRefPrice": None,
-            "excludedFalsePositives": {},
-            "uTotalCount": 0,
-            "counts": {"U_victim": 0, "U_propamm": 0, "U_public_other": 0},
-            "grossProfitWei": {"U_total": "0", "U_victim": "0", "U_propamm": "0", "U_public_other": "0"},
-            "builderPayWei": {"U_total": "0", "U_victim": "0", "U_propamm": "0", "U_public_other": "0"},
-            "arbs": [],
-            "elapsedSec": round(time.time() - t0, 3),
-        }
+    lazy_reth = reth
+    lazy_probed = reth is not None
 
-    # Filter out future/unmined synthetic blocks gracefully
-    scannable = [bn for bn in target_blocks if reth.head_block is None or bn <= reth.head_block]
-    unmined = [bn for bn in target_blocks if bn not in scannable]
-    if not scannable:
-        return {
-            "available": False,
-            "reason": f"blocks_above_reth_head:{min(target_blocks)}>{reth.head_block}",
-            "blocksScanned": 0,
-            "unminedBlocks": unmined,
-            "blocks": {},
-            "blocksByBuilder": {},
-            "totalTxs": 0,
-            "succeededTxs": 0,
-            "ethUsdRefPrice": None,
-            "wbtcEthRefPrice": None,
-            "excludedFalsePositives": {},
-            "uTotalCount": 0,
-            "counts": {"U_victim": 0, "U_propamm": 0, "U_public_other": 0},
-            "grossProfitWei": {"U_total": "0", "U_victim": "0", "U_propamm": "0", "U_public_other": "0"},
-            "builderPayWei": {"U_total": "0", "U_victim": "0", "U_propamm": "0", "U_public_other": "0"},
-            "arbs": [],
-            "elapsedSec": round(time.time() - t0, 3),
-        }
+    def _ensure_reth() -> Optional[Any]:
+        nonlocal lazy_reth, lazy_probed
+        if not lazy_probed:
+            lazy_probed = True
+            if reth_rpc_url is not None:
+                lazy_reth, _ = create_reth_client(reth_rpc_url)
+        return lazy_reth
 
-    eth_usd, wbtc_eth = reth.get_ref_prices_onchain(scannable[0])
+    loaded_blocks: Dict[int, Dict[str, Any]] = {}
+    unmined: List[int] = []
+    missing_uncached: List[int] = []
+    cache_hits = 0
+    cache_misses = 0
+    loaded_policy = policy
+
+    for bn in blocks_sorted:
+        cache_path = os.path.join(cache_dir, f"block_{bn}.json") if cache_dir else None
+        has_cache_file = bool(cache_path and os.path.isfile(cache_path))
+
+        if has_cache_file:
+            try:
+                res = competitor_classifier.get_or_build_block_competitors(
+                    bn,
+                    cache_dir,
+                    reth=None,
+                    policy=None,
+                )
+                loaded_blocks[bn] = res
+                cache_hits += 1
+                continue
+            except RuntimeError:
+                # Corrupt/outdated schema file: rebuild below if Reth is reachable
+                active = _ensure_reth()
+                if not (active is not None and getattr(active, "reachable", False)):
+                    raise
+
+        active_reth = _ensure_reth()
+        reth_reachable = bool(active_reth is not None and getattr(active_reth, "reachable", False))
+        reth_head = getattr(active_reth, "head_block", None) if active_reth is not None else None
+
+        if not reth_reachable:
+            missing_uncached.append(bn)
+            continue
+
+        if reth_head is not None and bn > reth_head:
+            unmined.append(bn)
+            continue
+
+        if loaded_policy is None:
+            loaded_policy = competitor_classifier.load_rust_coverage_policy(
+                venues_root=venues_root,
+                release_dir=release_dir,
+            )
+
+        res = competitor_classifier.get_or_build_block_competitors(
+            bn,
+            cache_dir,
+            reth=active_reth,
+            policy=loaded_policy,
+        )
+        loaded_blocks[bn] = res
+        cache_misses += 1
+
+    if not loaded_blocks:
+        reth_head_final = getattr(lazy_reth, "head_block", None) if lazy_reth is not None else None
+        reth_probe_err = (
+            getattr(lazy_reth, "probe_error", "rpc_disabled") if lazy_reth is not None else "rpc_disabled"
+        )
+        if unmined and not missing_uncached:
+            reason = f"blocks_above_reth_head:{min(unmined)}>{reth_head_final}"
+        else:
+            reason = f"reth_unreachable:{reth_probe_err}"
+        return _empty_cp0_result(reason, time.time() - t0, unmined=unmined, cache_dir=cache_dir)
 
     blocks_meta: Dict[str, Any] = {}
     blocks_by_builder: Counter = Counter()
-    excluded_fps: Counter = Counter()
     total_txs = 0
     succ_txs = 0
     all_arbs: List[Dict[str, Any]] = []
+    eth_usd: Optional[float] = None
+    wbtc_eth: Optional[float] = None
 
-    for bn in scannable:
-        blk = reth.get_block(bn, full_txs=True)
-        if not isinstance(blk, dict):
-            continue
-        rcpts = reth.get_block_receipts(bn, blk)
-        trace_kind, raw_traces = reth.get_block_traces(bn)
+    for bn in sorted(loaded_blocks.keys()):
+        bdata = loaded_blocks[bn]
+        bmeta_raw = bdata.get("block_meta") or {}
+        ref_prices = bdata.get("ref_prices") or {}
+        if eth_usd is None and ref_prices.get("eth_usd") is not None:
+            eth_usd = float(ref_prices["eth_usd"])
+        if wbtc_eth is None and ref_prices.get("wbtc_eth") is not None:
+            wbtc_eth = float(ref_prices["wbtc_eth"])
 
-        miner = (blk.get("miner") or ZERO_ADDR).lower()
-        base_fee = int(blk.get("baseFeePerGas", "0x0"), 16)
-        block_ts = int(blk.get("timestamp", "0x0"), 16)
-        builder = classify_builder(miner, blk.get("extraData") or "0x")
-        txs = blk.get("transactions") or []
+        miner = str(bmeta_raw.get("miner") or ZERO_ADDR).lower()
+        builder = str(bmeta_raw.get("builder") or classify_builder(miner, "0x"))
+        base_fee = str(parse_int(bmeta_raw.get("base_fee_wei")) or 0)
+        ts_sec = parse_int(bmeta_raw.get("timestamp")) or 0
+        ts_ms = parse_int(bmeta_raw.get("timestamp_ms")) or (ts_sec * 1000)
+        tx_count = parse_int(bmeta_raw.get("tx_count")) or 0
+        s_txs = parse_int(bmeta_raw.get("succeeded_txs")) or 0
 
         blocks_by_builder[builder] += 1
-        total_txs += len(txs)
+        total_txs += tx_count
+        succ_txs += s_txs
         blocks_meta[str(bn)] = {
             "blockNumber": bn,
-            "hash": blk.get("hash"),
+            "hash": bmeta_raw.get("block_hash"),
             "miner": miner,
             "builder": builder,
-            "baseFeePerGasWei": str(base_fee),
-            "timestamp": block_ts,
-            "timestampMs": block_ts * 1000,
-            "txCount": len(txs),
+            "baseFeePerGasWei": base_fee,
+            "timestamp": ts_sec,
+            "timestampMs": ts_ms,
+            "txCount": tx_count,
+            "succeededTxs": s_txs,
         }
 
-        traces_by_tx: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
-        if trace_kind == "trace_block":
-            for tr in raw_traces:
-                th = tr.get("transactionHash")
-                if th:
-                    traces_by_tx[th.lower()].append(tr)
-        elif trace_kind == "callTracer":
-            for tx_obj, tr_wrap in zip(txs, raw_traces):
-                th = tx_obj["hash"].lower()
-                res_node = tr_wrap.get("result") if isinstance(tr_wrap, dict) else None
-                if isinstance(res_node, dict):
-                    _flatten_call_tracer(res_node, th, [], traces_by_tx[th])
-
-        rcpt_by_hash = {
-            (r.get("transactionHash") or "").lower(): r for r in rcpts if isinstance(r, dict)
-        }
-
-        tx_infos: List[Dict[str, Any]] = []
-        for idx, tx in enumerate(txs):
-            th = tx["hash"].lower()
-            rcpt = rcpt_by_hash.get(th) or (rcpts[idx] if idx < len(rcpts) else None)
-            if not rcpt:
-                tx_infos.append({"idx": idx, "hash": th, "status": 0, "pools": {}, "isCC": False})
-                continue
-            status = int(rcpt.get("status", "0x0"), 16)
-            if status != 1:
-                tx_infos.append({"idx": idx, "hash": th, "status": 0, "pools": {}, "isCC": False})
-                continue
-            succ_txs += 1
-
-            tx_from = (tx.get("from") or "").lower()
-            tx_to = (tx.get("to") or "").lower()
-            gas_used = int(rcpt.get("gasUsed", "0x0"), 16)
-            eff_gp = int(rcpt.get("effectiveGasPrice", hex(base_fee)), 16)
-            base_gas_cost = gas_used * base_fee
-            priority_fee = gas_used * max(0, eff_gp - base_fee)
-
-            tlist = traces_by_tx.get(th, [])
-            reverted_prefixes = {
-                tuple(tr.get("traceAddress", []))
-                for tr in tlist
-                if tr.get("error")
-            }
-
-            def is_reverted(ta: List[int]) -> bool:
-                for k in range(len(ta) + 1):
-                    if tuple(ta[:k]) in reverted_prefixes:
-                        return True
-                return False
-
-            eth_delta: Dict[str, int] = defaultdict(int)
-            coinbase_wei = 0
-            called_addrs: Set[str] = set()
-            called_selectors: Dict[str, Set[str]] = defaultdict(set)
-
-            for tr in tlist:
-                if is_reverted(tr.get("traceAddress", [])):
-                    continue
-                ttype = tr.get("type")
-                act = tr.get("action") or {}
-                if ttype == "call":
-                    ctype = (act.get("callType") or "call").lower()
-                    frm = (act.get("from") or "").lower()
-                    to = (act.get("to") or "").lower()
-                    val = int(act.get("value", "0x0"), 16)
-                    inp = (act.get("input") or "0x").lower()
-                    sel = inp[:10] if len(inp) >= 10 else ""
-                    if to:
-                        called_addrs.add(to)
-                        if sel:
-                            called_selectors[to].add(sel)
-                    if ctype == "call" and val > 0:
-                        eth_delta[frm] -= val
-                        eth_delta[to] += val
-                        if to == miner:
-                            coinbase_wei += val
-                elif ttype == "suicide":
-                    frm = (act.get("address") or "").lower()
-                    to = (act.get("refundAddress") or "").lower()
-                    val = int(act.get("balance", "0x0"), 16)
-                    if val > 0:
-                        eth_delta[frm] -= val
-                        eth_delta[to] += val
-                        if to == miner:
-                            coinbase_wei += val
-                elif ttype == "create":
-                    frm = (act.get("from") or "").lower()
-                    res = tr.get("result") or {}
-                    to = (res.get("address") or "").lower()
-                    val = int(act.get("value", "0x0"), 16)
-                    if val > 0 and to:
-                        eth_delta[frm] -= val
-                        eth_delta[to] += val
-
-            tok_delta: Dict[str, Dict[str, int]] = defaultdict(lambda: defaultdict(int))
-            swap_pools: Dict[str, str] = {}
-            swap_count = 0
-            v4_pool_ids: Set[str] = set()
-
-            for log in rcpt.get("logs") or []:
-                topics = [t.lower() for t in (log.get("topics") or [])]
-                if not topics:
-                    continue
-                t0_sig = topics[0]
-                addr = (log.get("address") or "").lower()
-                data = log.get("data") or "0x"
-                if t0_sig == TOPIC_TRANSFER and len(topics) >= 3 and len(data) >= 66:
-                    frm = "0x" + topics[1][-40:]
-                    to = "0x" + topics[2][-40:]
-                    val = int(data[2:66], 16)
-                    if val > 0:
-                        tok_delta[frm][addr] -= val
-                        tok_delta[to][addr] += val
-                elif addr == WETH and t0_sig == TOPIC_WETH_DEPOSIT and len(topics) >= 2 and len(data) >= 66:
-                    dst = "0x" + topics[1][-40:]
-                    val = int(data[2:66], 16)
-                    tok_delta[dst][WETH] += val
-                    tok_delta[WETH][WETH] -= val
-                elif addr == WETH and t0_sig == TOPIC_WETH_WITHDRAW and len(topics) >= 2 and len(data) >= 66:
-                    src = "0x" + topics[1][-40:]
-                    val = int(data[2:66], 16)
-                    tok_delta[src][WETH] -= val
-                    tok_delta[WETH][WETH] += val
-                elif t0_sig in SWAP_TOPICS:
-                    proto = SWAP_TOPICS[t0_sig]
-                    swap_count += 1
-                    if proto == "UniswapV4" and addr == V4_PM and len(topics) >= 2:
-                        pid = topics[1]
-                        v4_pool_ids.add(pid)
-                        swap_pools[f"{V4_PM}:{pid}"] = "UniswapV4"
-                    else:
-                        swap_pools[addr] = proto
-
-            unified: Dict[str, Dict[str, int]] = {}
-            for a in set(eth_delta.keys()) | set(tok_delta.keys()):
-                if a in (WETH, ZERO_ADDR):
-                    continue
-                d: Dict[str, int] = defaultdict(int)
-                if eth_delta[a] != 0:
-                    d[WETH] += eth_delta[a]
-                for tk, v in tok_delta[a].items():
-                    if v != 0:
-                        d[tk] += v
-                d_clean = {tk: v for tk, v in d.items() if v != 0}
-                if d_clean:
-                    unified[a] = d_clean
-
-            propamm_pools_hit: Dict[str, Tuple[str, str]] = {}
-            for a in called_addrs | set(unified.keys()):
-                sels = called_selectors.get(a, set())
-                has_flow = a in unified
-                if a in pool_to_maker and (has_flow or "0x9908fc8b" in sels or "0xe24f0884" in sels):
-                    m = pool_to_maker[a]
-                    if "0x9908fc8b" in sels:
-                        proto = "PropAMM_0x9908fc8b"
-                    elif "0xe24f0884" in sels or m == "Metric":
-                        proto = "PropAMM_MetricOMM"
-                    else:
-                        proto = "PropAMM_Venue"
-                    propamm_pools_hit[a] = (m, proto)
-                elif has_flow and "0x9908fc8b" in sels:
-                    propamm_pools_hit[a] = ("UnknownPropAMM", "PropAMM_0x9908fc8b")
-                elif has_flow and "0xe24f0884" in sels:
-                    propamm_pools_hit[a] = ("Metric", "PropAMM_MetricOMM")
-
-            pools: Dict[str, str] = dict(swap_pools)
-            for a, (_m, proto) in propamm_pools_hit.items():
-                if a not in pools:
-                    pools[a] = proto
-                    swap_count += 1
-
-            # Silent non-infra pools that both receive and send distinct tokens
-            for a, d in unified.items():
-                if a in (tx_from, tx_to, miner, V4_PM, BALANCER_VAULT) or a in INFRA_ADDRS:
-                    continue
-                if a in pools:
-                    continue
-                has_pos = any(v > 0 for v in d.values())
-                has_neg = any(v < 0 for v in d.values())
-                if has_pos and has_neg:
-                    pools[a] = "SilentPool_Other"
-                    swap_count += 1
-
-            non_pool_net: Dict[str, int] = defaultdict(int)
-            pool_addrs_raw = {p.split(":")[0] for p in pools.keys()}
-            if v4_pool_ids:
-                pool_addrs_raw.add(V4_PM)
-            if any(proto == "BalancerV2" for proto in pools.values()):
-                pool_addrs_raw.add(BALANCER_VAULT)
-
-            for a, d in unified.items():
-                if a in pool_addrs_raw:
-                    continue
-                for tk, v in d.items():
-                    non_pool_net[tk] += v
-
-            zero_mint_burn = {tk: v for tk, v in tok_delta[ZERO_ADDR].items() if v != 0}
-            non_pool_clean = {tk: v for tk, v in non_pool_net.items() if abs(v) > 5}
-            pos_tokens = {tk: v for tk, v in non_pool_clean.items() if v > 0}
-            neg_tokens = {tk: v for tk, v in non_pool_clean.items() if v < 0}
-
-            builder_pay = coinbase_wei + priority_fee
-            is_cc = False
-            fp_reason: Optional[str] = None
-            profit_tok: Optional[str] = None
-            gross_wei = 0
-            gross_est = False
-
-            if len(pools) >= 2 and not neg_tokens and pos_tokens:
-                # Filter known protocol-level non-arb patterns (CoW, ERC-4337, 1inch intent, pure mint)
-                if tx_to in NON_ARB_TX_TO:
-                    fp_reason = NON_ARB_TX_TO[tx_to]
-                elif any(NON_ARB_TX_TO.get(a, "").startswith("ERC4337") for a in called_addrs):
-                    fp_reason = "ERC4337_EntryPoint_UserOp"
-                else:
-                    if WETH in pos_tokens:
-                        profit_tok = WETH
-                        gross_wei = pos_tokens[WETH]
-                        gross_est = False
-                    else:
-                        best_tk = None
-                        best_wei = -1
-                        for tk, amt in pos_tokens.items():
-                            w, _est = token_to_eth_wei(tk, amt, eth_usd, wbtc_eth)
-                            if w > best_wei:
-                                best_wei = w
-                                best_tk = tk
-                        if best_tk is not None and best_wei > 0:
-                            profit_tok = best_tk
-                            gross_wei, gross_est = token_to_eth_wei(best_tk, pos_tokens[best_tk], eth_usd, wbtc_eth)
-
-                    # Exclude pure mint/bridge harvests where an unbacked token mint from address(0) funded the trade
-                    any_minted = any(v < 0 for v in zero_mint_burn.values())
-                    if any_minted and not propamm_pools_hit and coinbase_wei == 0:
-                        fp_reason = "TokenMint_Or_Bridge_ZeroCoinbase"
-                    elif gross_wei <= 0:
-                        fp_reason = "ZeroGrossProfit"
-                    elif not propamm_pools_hit and len(swap_pools) == 0 and coinbase_wei == 0:
-                        fp_reason = "SilentNonSwap_ZeroCoinbase"
-                    else:
-                        is_cc = True
-
-                if fp_reason:
-                    excluded_fps[fp_reason] += 1
-
-            tx_infos.append(
-                {
-                    "idx": idx,
-                    "hash": th,
-                    "status": 1,
-                    "from": tx_from,
-                    "to": tx_to,
-                    "gasUsed": gas_used,
-                    "baseGasCostWei": base_gas_cost,
-                    "priorityFeeWei": priority_fee,
-                    "coinbaseWei": coinbase_wei,
-                    "builderPayWei": builder_pay,
-                    "pools": pools,
-                    "swapPools": swap_pools,
-                    "propammPools": propamm_pools_hit,
-                    "swapCount": swap_count,
-                    "isCC": is_cc,
-                    "grossWei": gross_wei,
-                    "grossIsEstimated": gross_est,
-                    "profitToken": profit_tok,
-                }
-            )
-
-        # Detect classic non-atomic sandwich backlegs so they are not double-counted as atomic CC arbs
-        sandwich_backlegs: Set[int] = set()
-        for i in range(len(tx_infos) - 2):
-            a = tx_infos[i]
-            if a["status"] != 1 or not a["pools"] or a["isCC"]:
-                continue
-            for j in range(i + 2, min(len(tx_infos), i + 5)):
-                c = tx_infos[j]
-                if c["status"] != 1 or not c["pools"]:
-                    continue
-                if a.get("to") and a.get("to") == c.get("to") and a["to"] not in INFRA_ADDRS:
-                    sh = set(a["pools"]) & set(c["pools"])
-                    if sh and any(
-                        tx_infos[k]["status"] == 1 and (set(tx_infos[k]["pools"]) & sh)
-                        for k in range(i + 1, j)
-                    ):
-                        if c["isCC"]:
-                            sandwich_backlegs.add(j)
-
-        # Partition every confirmed atomic closed-cycle arb into U_victim ⊔ U_propamm ⊔ U_public_other
-        for info in tx_infos:
-            if not info.get("isCC"):
-                continue
-            if info["idx"] in sandwich_backlegs:
-                excluded_fps["NonAtomic_ClassicSandwich_Backleg"] += 1
-                continue
-
-            my_pools = set(info["pools"].keys())
-            my_public_pools = {p for p in my_pools if p not in info["propammPools"]}
-            victim_tx_hash: Optional[str] = None
-            victim_tx_index: Optional[int] = None
-            victim_gap: Optional[int] = None
-
-            # Look back gap=1..3 for an immediately preceding non-CC swap tx sharing a public pool
-            for gap in range(1, 4):
-                pidx = info["idx"] - gap
-                if pidx < 0:
-                    break
-                ptx = tx_infos[pidx]
-                if ptx["status"] != 1 or ptx["isCC"]:
-                    continue
-                if ptx.get("to") and ptx.get("to") == info.get("to") and info["to"] not in INFRA_ADDRS:
-                    continue
-                shared_pub = my_public_pools & set(ptx.get("swapPools", {}).keys())
-                if not shared_pub and gap == 1:
-                    shared_pub = my_pools & set(ptx.get("pools", {}).keys())
-                if shared_pub and ptx.get("swapCount", 0) >= 1:
-                    victim_tx_hash = ptx["hash"]
-                    victim_tx_index = pidx
-                    victim_gap = gap
-                    break
-
-            has_propamm = bool(info["propammPools"])
-            # Disjoint partition:
-            # 1) Immediate gap==1 backrun of a non-CC swap tx on a shared public pool -> U_victim
-            # 2) Otherwise any PropAMM interaction -> U_propamm
-            # 3) Otherwise gap<=3 victim backrun -> U_victim
-            # 4) Remaining -> U_public_other
-            if victim_tx_hash is not None and victim_gap == 1:
-                arb_kind = "U_victim"
-            elif has_propamm:
-                arb_kind = "U_propamm"
-            elif victim_tx_hash is not None:
-                arb_kind = "U_victim"
-            else:
-                arb_kind = "U_public_other"
-
-            makers = sorted({m for m, _p in info["propammPools"].values()})
-            all_arbs.append(
-                {
-                    "blockNumber": bn,
-                    "blockTimestamp": block_ts,
-                    "builder": builder,
-                    "txIndex": info["idx"],
-                    "txHash": info["hash"],
-                    "arbKind": arb_kind,
-                    "from": info["from"],
-                    "to": info["to"],
-                    "grossProfitWei": str(info["grossWei"]),
-                    "grossIsEstimated": info["grossIsEstimated"],
-                    "profitToken": info["profitToken"],
-                    "gasUsed": info["gasUsed"],
-                    "baseGasCostWei": str(info["baseGasCostWei"]),
-                    "priorityFeeWei": str(info["priorityFeeWei"]),
-                    "coinbaseWei": str(info["coinbaseWei"]),
-                    "builderPayWei": str(info["builderPayWei"]),
-                    "canonicalPools": sorted(info["pools"].keys()),
-                    "poolProtocols": dict(sorted(info["pools"].items())),
-                    "makers": makers,
-                    "victimTxHash": victim_tx_hash,
-                    "victimTxIndex": victim_tx_index,
-                    "victimGap": victim_gap,
-                }
-            )
+        for raw_arb in bdata.get("atomic_arbs") or []:
+            all_arbs.append(_normalize_atomic_arb(raw_arb, bmeta_raw))
 
     counts = {"U_victim": 0, "U_propamm": 0, "U_public_other": 0}
     gross_sums = {"U_total": 0, "U_victim": 0, "U_propamm": 0, "U_public_other": 0}
@@ -1213,50 +769,39 @@ def scan_cp0_ground_truth(
         pay_sums["U_total"] += p
         pay_sums[k] += p
 
+    scannable_bns = sorted(loaded_blocks.keys())
     return {
         "available": True,
         "reason": None,
-        "blocksScanned": len(scannable),
+        "schemaVersion": competitor_classifier.SCHEMA_VERSION,
+        "cacheDir": cache_dir,
+        "cacheHits": cache_hits,
+        "cacheMisses": cache_misses,
+        "blocksScanned": len(scannable_bns),
         "unminedBlocks": unmined,
-        "blockRange": {"start": min(scannable), "end": max(scannable)},
+        "missingUncachedBlocks": missing_uncached,
+        "blockRange": {"start": min(scannable_bns), "end": max(scannable_bns)},
         "blocks": blocks_meta,
         "blocksByBuilder": dict(blocks_by_builder.most_common()),
         "totalTxs": total_txs,
         "succeededTxs": succ_txs,
         "ethUsdRefPrice": eth_usd,
         "wbtcEthRefPrice": wbtc_eth,
-        "excludedFalsePositives": dict(excluded_fps.most_common()),
         "uTotalCount": len(all_arbs),
         "counts": counts,
         "grossProfitWei": {k: str(v) for k, v in gross_sums.items()},
         "builderPayWei": {k: str(v) for k, v in pay_sums.items()},
         "arbs": all_arbs,
+        "blockCompetitors": loaded_blocks,
+        "_rethClient": lazy_reth,
         "elapsedSec": round(time.time() - t0, 3),
     }
 
 
 # ---------------------------------------------------------------------------
-# CP-1..CP-5 Unified Reader: Primary `checkpoints.jsonl` + Legacy Fallback
+# CP-1..CP-5 Strict Reader (ONLY `checkpoints.jsonl` — zero legacy fallback!)
 # ---------------------------------------------------------------------------
-def _extract_addresses_from_hex_or_hint(hint_obj: Dict[str, Any]) -> List[str]:
-    out: Set[str] = set()
-    to_addr = hint_obj.get("to")
-    if isinstance(to_addr, str) and to_addr.startswith("0x") and len(to_addr) == 42:
-        out.add(to_addr.lower())
-    for log in hint_obj.get("logs") or []:
-        if isinstance(log, dict):
-            a = log.get("address")
-            if isinstance(a, str) and a.startswith("0x") and len(a) == 42:
-                out.add(a.lower())
-    for tx in hint_obj.get("txs") or []:
-        if isinstance(tx, dict):
-            a = tx.get("to")
-            if isinstance(a, str) and a.startswith("0x") and len(a) == 42:
-                out.add(a.lower())
-    return sorted(out)
-
-
-def read_checkpoints_jsonl(cp_path: str, block_filter: Optional[Set[int]]) -> Dict[str, Any]:
+def read_checkpoints_jsonl(cp_path: str, block_filter: Optional[Set[int]] = None) -> Dict[str, Any]:
     records: List[Dict[str, Any]] = []
     invalid_lines = 0
     schema_versions: Counter = Counter()
@@ -1306,10 +851,10 @@ def read_checkpoints_jsonl(cp_path: str, block_filter: Optional[Set[int]]) -> Di
                 replacement_uuid=str(get_field(raw, "replacement_uuid", "replacementUuid", default="") or ""),
             )
 
-            canon_pools = get_field(raw, "canonical_pools", "canonicalPools", default=[])
-            if not isinstance(canon_pools, list):
-                canon_pools = []
-            canon_pools = [str(p).lower() for p in canon_pools if p]
+            canon_pools_raw = get_field(raw, "canonical_pools", "canonicalPools", default=[])
+            if not isinstance(canon_pools_raw, list):
+                canon_pools_raw = []
+            canon_pools = [p for p in (normalize_pool_id(x) for x in canon_pools_raw) if p]
 
             packed_makers = get_field(raw, "packed_makers", "packedMakers", default=[])
             if not isinstance(packed_makers, list):
@@ -1379,6 +924,8 @@ def read_checkpoints_jsonl(cp_path: str, block_filter: Optional[Set[int]]) -> Di
                 "winner_kind": get_field(raw, "winner_kind", "winnerKind"),
                 "packed_cycles": parse_int(get_field(raw, "packed_cycles", "packedCycles")),
                 "packed_makers": packed_makers,
+                "chunk_count": parse_int(get_field(raw, "chunk_count", "chunkCount")),
+                "scale_down_bps": parse_int(get_field(raw, "scale_down_bps", "scaleDownBps")),
                 "fail_or_revert_reason": get_field(
                     raw, "fail_or_revert_reason", "failOrRevertReason"
                 ),
@@ -1401,7 +948,6 @@ def read_checkpoints_jsonl(cp_path: str, block_filter: Optional[Set[int]]) -> Di
                 "builder_error": get_field(raw, "builder_error", "builderError"),
                 "elapsed_ms": parse_float(get_field(raw, "elapsed_ms", "elapsedMs")),
             }
-            # Derive sim_net_wei if gross/base/bid present
             if (
                 rec["sim_net_wei"] is None
                 and rec["sim_gross_wei"] is not None
@@ -1425,538 +971,50 @@ def read_checkpoints_jsonl(cp_path: str, block_filter: Optional[Set[int]]) -> Di
     }
 
 
-def synthesize_legacy_checkpoints(run_dir: str, block_filter: Optional[Set[int]]) -> Dict[str, Any]:
+def load_checkpoints_strict(run_dir: str, block_filter: Optional[Set[int]] = None) -> Dict[str, Any]:
     """
-    Graceful legacy fallback when `checkpoints.jsonl` is absent (pre-C14.4 runs like
-    `live-20261229-160646-09c9cb61` or `dryrun-c14-3`). Synthesizes CP-1..CP-5 records
-    cleanly from:
-      - `orderflow-journal/payloads.jsonl`
-      - `state-stream-shadow.jsonl`
-      - `live.log`
-      - `causal-telemetry-summary.json`
-      - `flight-recorder/index.sqlite` (read-only)
+    Strictly loads `<run_dir>/checkpoints.jsonl`. Fails fast with FileNotFoundError /
+    ValueError if the file is missing, empty, or contains 0 valid checkpoint records.
     """
-    records: List[Dict[str, Any]] = []
-    sources_used: List[str] = []
-    binary_git_sha: Optional[str] = None
-    run_mode = "unknown"
-
-    causal_path = os.path.join(run_dir, "causal-telemetry-summary.json")
-    causal_summary: Optional[Dict[str, Any]] = None
-    if os.path.isfile(causal_path):
-        try:
-            causal_summary = json.load(open(causal_path, "r", encoding="utf-8", errors="replace"))
-            if isinstance(causal_summary, dict):
-                sources_used.append("causal-telemetry-summary.json")
-                if causal_summary.get("binaryGitSha"):
-                    binary_git_sha = str(causal_summary["binaryGitSha"])
-        except Exception:
-            causal_summary = None
-
-    # 1. `orderflow-journal/payloads.jsonl` -> CP-1 ingress across mempool / mev-share / servo / mev-blocker
-    payloads_path = os.path.join(run_dir, "orderflow-journal", "payloads.jsonl")
-    if os.path.isfile(payloads_path):
-        sources_used.append("orderflow-journal/payloads.jsonl")
-        with open(payloads_path, "r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                tb = parse_int(obj.get("targetBlock"))
-                if tb is None:
-                    hb = parse_int(obj.get("headBlock"))
-                    tb = (hb + 1) if hb is not None else 0
-                if block_filter and tb > 0 and tb not in block_filter:
-                    # Keep headBlock-adjacent payloads (tx observed at headBlock N-1 or N-2 can land in block N)
-                    if not (tb + 1 in block_filter or tb - 1 in block_filter):
-                        continue
-                src_raw = str(obj.get("streamSource") or "public-mempool")
-                src = normalize_source(src_raw)
-                tx_hash = (obj.get("txHash") or "").lower() or None
-                has_raw_tx = bool(obj.get("rawTxHex"))
-                has_sender_from = has_raw_tx
-                hint_pools: List[str] = []
-                extra_hashes: List[str] = []
-
-                hint_raw = obj.get("mevShareHintJson") or obj.get("rawJson")
-                if isinstance(hint_raw, str) and hint_raw.startswith("{"):
-                    try:
-                        hobj = json.loads(hint_raw)
-                        if isinstance(hobj, dict):
-                            if hobj.get("from"):
-                                has_sender_from = True
-                            hint_pools = _extract_addresses_from_hex_or_hint(hobj)
-                            for t in hobj.get("txs") or []:
-                                if isinstance(t, dict):
-                                    if t.get("from"):
-                                        has_sender_from = True
-                                    if t.get("hash"):
-                                        extra_hashes.append(str(t["hash"]).lower())
-                    except json.JSONDecodeError:
-                        pass
-
-                records.append(
-                    {
-                        "schema_version": "cp-audit-v1-legacy-synth",
-                        "checkpoint": "CP-1",
-                        "ts_ms": parse_int(obj.get("observedAtMs")),
-                        "block_number": tb,
-                        "slot_offset_ms": None,
-                        "binary_git_sha": binary_git_sha or "",
-                        "mode": run_mode,
-                        "source": src,
-                        "stream_name": src_raw,
-                        "seq": None,
-                        "maker_slot": "slot0",
-                        "seen": True,
-                        "victim_tx_hash": tx_hash,
-                        "extra_tx_hashes": extra_hashes,
-                        "has_raw_tx": has_raw_tx,
-                        "has_sender_from": has_sender_from,
-                        "canonical_pools": hint_pools,
-                        "drop_reason": None,
-                    }
-                )
-
-    # 2. `live.log` -> CP-1/CP-2/CP-3 for state-stream frames + CP-5 builder receipts + binary identity
-    live_log_path = os.path.join(run_dir, "live.log")
-    shadow_exists = os.path.isfile(os.path.join(run_dir, "state-stream-shadow.jsonl"))
-    live_slot1_count = 0
-    if os.path.isfile(live_log_path):
-        sources_used.append("live.log")
-        with open(live_log_path, "r", encoding="utf-8", errors="replace") as fh:
-            for raw_line in fh:
-                line = raw_line.strip()
-                if not line:
-                    continue
-                if "[searcher/binary-identity]" in line:
-                    kv = parse_kv(line)
-                    if kv.get("binaryGitSha"):
-                        binary_git_sha = kv["binaryGitSha"]
-                    continue
-                if "[searcher/bootstrap]" in line or "[searcher/live-broadcast-safety]" in line:
-                    if "dry_run=true" in line.lower() or "mode=dry-run" in line.lower():
-                        run_mode = "dryrun"
-                    elif "broadcast=true" in line.lower() or "mode=live" in line.lower():
-                        run_mode = "live"
-                    continue
-                if "[searcher/builder-receipt]" in line:
-                    kv = parse_kv(line)
-                    tb = parse_int(kv.get("target")) or 0
-                    if block_filter and tb > 0 and tb not in block_filter:
-                        continue
-                    stream_raw = (kv.get("stream") or "unknown").strip()
-                    builder = (kv.get("builder") or "unknown").strip()
-                    http_status = parse_int(kv.get("httpStatus"))
-                    accepted = parse_bool(kv.get("accepted"))
-                    err_full = None
-                    if "error=" in line:
-                        err_val = line.split("error=", 1)[1].strip()
-                        if err_val and err_val.lower() not in ("none", "null"):
-                            err_full = err_val
-                    run_mode = "live"
-                    records.append(
-                        {
-                            "schema_version": "cp-audit-v1-legacy-synth",
-                            "checkpoint": "CP-5",
-                            "ts_ms": None,
-                            "block_number": tb,
-                            "slot_offset_ms": None,
-                            "binary_git_sha": binary_git_sha or "",
-                            "mode": "live",
-                            "source": normalize_source(stream_raw, builder),
-                            "stream_name": stream_raw,
-                            "seq": None,
-                            "maker_slot": "slot0",
-                            "submitted": True,
-                            "channel": kv.get("channel") or "builder_bundle",
-                            "target_builders": [builder],
-                            "nonce": parse_int(kv.get("nonce")),
-                            "replacement_uuid": None,
-                            "replacement_seq": parse_int(kv.get("repSeq")),
-                            "overwritten_by": None,
-                            "http_status": http_status,
-                            "builder_accepted": accepted,
-                            "builder_error": err_full,
-                            "elapsed_ms": parse_float(kv.get("elapsedMs")),
-                            "is_receipt_only": True,
-                        }
-                    )
-                    continue
-                if "[searcher/state-stream-maker-slot]" in line:
-                    live_slot1_count += 1
-                    continue
-                if "[searcher/state-stream]" in line:
-                    kv = parse_kv(line)
-                    outcome = kv.get("outcome")
-                    if not outcome:
-                        continue
-                    tb = parse_int(kv.get("target")) or 0
-                    if block_filter and tb > 0 and tb not in block_filter:
-                        continue
-                    stream_raw = (kv.get("stream") or "titan-eu").strip()
-                    seq = parse_int(kv.get("seq"))
-                    ts_ms = parse_int(kv.get("receivedAtMs"))
-                    probed = parse_int(kv.get("probed")) or 0
-                    cycles = parse_int(kv.get("cycles")) or 0
-                    r3a_trials = parse_int(kv.get("r3aTrials")) or 0
-                    all_rev = parse_int(kv.get("allRevSeats")) or 0
-                    enum_ms = parse_float(kv.get("enum"))
-                    venues_cnt = parse_int(kv.get("venues")) or 0
-
-                    # Synthesize CP-1 (frame seen), CP-2 (R2 probed), CP-3 (enum/seats)
-                    records.append(
-                        {
-                            "schema_version": "cp-audit-v1-legacy-synth",
-                            "checkpoint": "CP-1",
-                            "ts_ms": ts_ms,
-                            "block_number": tb,
-                            "slot_offset_ms": None,
-                            "binary_git_sha": binary_git_sha or "",
-                            "mode": run_mode,
-                            "source": "state-stream",
-                            "stream_name": stream_raw,
-                            "seq": seq,
-                            "maker_slot": "slot0",
-                            "seen": True,
-                            "state_diff_slot_matched": (parse_int(kv.get("slots")) or 0) > 0,
-                            "venues_count": venues_cnt,
-                        }
-                    )
-                    records.append(
-                        {
-                            "schema_version": "cp-audit-v1-legacy-synth",
-                            "checkpoint": "CP-2",
-                            "ts_ms": ts_ms,
-                            "block_number": tb,
-                            "slot_offset_ms": None,
-                            "binary_git_sha": binary_git_sha or "",
-                            "mode": run_mode,
-                            "source": "state-stream",
-                            "stream_name": stream_raw,
-                            "seq": seq,
-                            "maker_slot": "slot0",
-                            "r2_probed_edges": probed,
-                            "compiled_leg_ok": probed > 0,
-                            "all_pools_in_catalog": probed > 0,
-                        }
-                    )
-                    records.append(
-                        {
-                            "schema_version": "cp-audit-v1-legacy-synth",
-                            "checkpoint": "CP-3",
-                            "ts_ms": ts_ms,
-                            "block_number": tb,
-                            "slot_offset_ms": None,
-                            "binary_git_sha": binary_git_sha or "",
-                            "mode": run_mode,
-                            "source": "state-stream",
-                            "stream_name": stream_raw,
-                            "seq": seq,
-                            "maker_slot": "slot0",
-                            "cycle_enumerated": cycles > 0,
-                            "cycles_found": cycles,
-                            "hop_count": parse_int(kv.get("firstWaveHop")) or parse_int(kv.get("r3aMaxHop")),
-                            "selected_into_seats": (r3a_trials > 0 or parse_bool(kv.get("r3aEntered")) is True),
-                            "seats_selected": 1 if (r3a_trials > 0 or parse_bool(kv.get("r3aEntered")) is True) else 0,
-                            "all_rev_seats": all_rev,
-                            "enum_ms": enum_ms,
-                            "drop_reason": None if outcome == "profitable_opportunity" else outcome,
-                        }
-                    )
-
-    # 3. `state-stream-shadow.jsonl` -> CP-4 & CP-5 for state-stream waves (slot0 & slot1!)
-    shadow_path = os.path.join(run_dir, "state-stream-shadow.jsonl")
-    shadow_keys_seen: Set[Tuple[str, int, int, str]] = set()
-    if shadow_exists:
-        sources_used.append("state-stream-shadow.jsonl")
-        with open(shadow_path, "r", encoding="utf-8", errors="replace") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    obj = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                tb = parse_int(obj.get("targetBlock")) or 0
-                if block_filter and tb > 0 and tb not in block_filter:
-                    continue
-                stream_raw = str(obj.get("streamName") or "titan-eu")
-                seq = parse_int(obj.get("snapshotSeq")) or 0
-                bm = str(obj.get("bundleMode") or "")
-                ru = str(obj.get("replacementUuid") or "")
-                slot = normalize_maker_slot(None, bundle_mode=bm, replacement_uuid=ru)
-                mode_raw = str(obj.get("mode") or run_mode or "dryrun").lower().replace("-", "")
-                if mode_raw in ("dryrun", "live"):
-                    run_mode = mode_raw
-                ts_ms = parse_iso_to_ms(obj.get("ts"))
-                accepted = obj.get("accepted") is not False
-                gross_wei = parse_int(obj.get("grossProfitWeth") or obj.get("grossProfitRaw"))
-                base_gas_wei = parse_int(obj.get("baseGasCostWei"))
-                bid_wei = parse_int(obj.get("coinbaseBidWei"))
-                net_wei = parse_int(obj.get("netProfitWei"))
-                gas_used = parse_int(obj.get("gasUsed"))
-                amount_in = parse_int(obj.get("amountInWeth"))
-                wk = obj.get("winnerKind")
-                pc = parse_int(obj.get("packedCycles"))
-                builders = obj.get("builders") if isinstance(obj.get("builders"), list) else [stream_raw]
-                arb_tx_hash = (obj.get("arbTxHash") or "").lower() or None
-
-                shadow_keys_seen.add((normalize_source(stream_raw), tb, seq, slot))
-
-                records.append(
-                    {
-                        "schema_version": "cp-audit-v1-legacy-synth",
-                        "checkpoint": "CP-4",
-                        "ts_ms": ts_ms,
-                        "block_number": tb,
-                        "slot_offset_ms": None,
-                        "binary_git_sha": binary_git_sha or "",
-                        "mode": run_mode,
-                        "source": "state-stream",
-                        "stream_name": stream_raw,
-                        "seq": seq,
-                        "maker_slot": slot,
-                        "canonical_pools": [],
-                        "edge_ids": obj.get("edgeIds") or [],
-                        "amount_in_wei": amount_in,
-                        "sim_gross_wei": gross_wei,
-                        "sim_gas_used": gas_used,
-                        "sim_base_gas_wei": base_gas_wei,
-                        "sim_coinbase_bid_wei": bid_wei,
-                        "sim_net_wei": net_wei,
-                        "winner_kind": wk,
-                        "packed_cycles": pc,
-                        "packed_makers": [],
-                        "fail_or_revert_reason": None if accepted else str(obj.get("disposition") or "rejected"),
-                        "arb_tx_hash": arb_tx_hash,
-                        "replacement_uuid": ru or None,
-                    }
-                )
-                records.append(
-                    {
-                        "schema_version": "cp-audit-v1-legacy-synth",
-                        "checkpoint": "CP-5",
-                        "ts_ms": ts_ms,
-                        "block_number": tb,
-                        "slot_offset_ms": None,
-                        "binary_git_sha": binary_git_sha or "",
-                        "mode": run_mode,
-                        "source": "state-stream",
-                        "stream_name": stream_raw,
-                        "seq": seq,
-                        "maker_slot": slot,
-                        "submitted": accepted,
-                        "channel": obj.get("channel") or ("dryrun" if run_mode == "dryrun" else "builderbundle"),
-                        "target_builders": builders,
-                        "nonce": None,
-                        "replacement_uuid": ru or None,
-                        "replacement_seq": parse_int(obj.get("revision")),
-                        "overwritten_by": None,
-                        "http_status": None,
-                        "builder_accepted": True if (accepted and run_mode == "dryrun") else None,
-                        "builder_error": None if accepted else str(obj.get("disposition") or "rejected"),
-                        "arb_tx_hash": arb_tx_hash,
-                        "sim_gross_wei": gross_wei,
-                        "sim_gas_used": gas_used,
-                        "sim_coinbase_bid_wei": bid_wei,
-                        "sim_net_wei": net_wei,
-                        "winner_kind": wk,
-                        "packed_cycles": pc,
-                        "is_receipt_only": False,
-                    }
-                )
-
-    # 4. `flight-recorder/index.sqlite` -> capture non-state-stream S9_SIGN_WIRE waves (mev-share, block-scan, etc.)
-    sqlite_path = os.path.join(run_dir, "flight-recorder", "index.sqlite")
-    sqlite_non_ss_counts: Counter = Counter()
-    if os.path.isfile(sqlite_path):
-        try:
-            conn = sqlite3.connect(f"file:{sqlite_path}?mode=ro", uri=True)
-            cur = conn.cursor()
-            rows = cur.execute(
-                "SELECT target_block, source_name, stream_name, stream_seq, victim_tx_hash, "
-                "gross_wei, net_wei, timestamp_ns, payload_json "
-                "FROM trace_events WHERE stage_name = 'S9_SIGN_WIRE'"
-            ).fetchall()
-            conn.close()
-            sources_used.append("flight-recorder/index.sqlite")
-            for tb, src_name, st_name, seq, vhash, g_wei, n_wei, ts_ns, pjson in rows:
-                tb_i = parse_int(tb) or 0
-                if block_filter and tb_i > 0 and tb_i not in block_filter:
-                    continue
-                src = normalize_source(src_name, st_name or "")
-                payload = {}
-                if isinstance(pjson, str) and pjson.startswith("{"):
-                    try:
-                        payload = json.loads(pjson)
-                    except json.JSONDecodeError:
-                        payload = {}
-                ru = str(payload.get("logicalReplacementUuid") or "")
-                mslot = normalize_maker_slot(payload.get("makerSlot"), replacement_uuid=ru)
-                seq_i = parse_int(seq) or 0
-                if (src, tb_i, seq_i, mslot) in shadow_keys_seen:
-                    continue
-                if src == "state-stream" and shadow_exists:
-                    continue
-                sqlite_non_ss_counts[src] += 1
-                ts_ms = (parse_int(ts_ns) // 1_000_000) if parse_int(ts_ns) else None
-                vh_clean = (vhash or "").lower() or None
-                # Extract short victim hash prefix from logicalReplacementUuid (e.g. victim:mev-share:2db14d20:...)
-                vh_prefix = None
-                if not vh_clean and ru.startswith("victim:"):
-                    parts = ru.split(":")
-                    if len(parts) >= 3 and len(parts[2]) >= 6:
-                        vh_prefix = parts[2].lower()
-                records.append(
-                    {
-                        "schema_version": "cp-audit-v1-legacy-synth",
-                        "checkpoint": "CP-4",
-                        "ts_ms": ts_ms,
-                        "block_number": tb_i,
-                        "slot_offset_ms": None,
-                        "binary_git_sha": binary_git_sha or "",
-                        "mode": run_mode,
-                        "source": src,
-                        "stream_name": st_name or src_name or src,
-                        "seq": seq_i,
-                        "maker_slot": mslot,
-                        "victim_tx_hash": vh_clean,
-                        "victim_tx_prefix": vh_prefix,
-                        "canonical_pools": [],
-                        "sim_gross_wei": parse_int(g_wei),
-                        "sim_net_wei": parse_int(n_wei),
-                        "sim_coinbase_bid_wei": None,
-                        "sim_gas_used": None,
-                        "winner_kind": "single",
-                        "packed_cycles": 1,
-                        "packed_makers": [],
-                        "replacement_uuid": ru or None,
-                    }
-                )
-                records.append(
-                    {
-                        "schema_version": "cp-audit-v1-legacy-synth",
-                        "checkpoint": "CP-5",
-                        "ts_ms": ts_ms,
-                        "block_number": tb_i,
-                        "slot_offset_ms": None,
-                        "binary_git_sha": binary_git_sha or "",
-                        "mode": run_mode,
-                        "source": src,
-                        "stream_name": st_name or src_name or src,
-                        "seq": seq_i,
-                        "maker_slot": mslot,
-                        "victim_tx_hash": vh_clean,
-                        "victim_tx_prefix": vh_prefix,
-                        "submitted": True,
-                        "channel": "dryrun" if run_mode == "dryrun" else src,
-                        "target_builders": ["titan-eu"] if "titan" in ru.lower() else [],
-                        "nonce": None,
-                        "replacement_uuid": ru or None,
-                        "replacement_seq": parse_int(payload.get("revision")),
-                        "overwritten_by": None,
-                        "http_status": None,
-                        "builder_accepted": True if run_mode == "dryrun" else None,
-                        "builder_error": None,
-                        "is_receipt_only": False,
-                    }
-                )
-        except Exception:
-            pass
-
-    # 5. If causal-telemetry-summary.json lists non-state-stream waves not found in SQLite (e.g. C14.0 live), add summary CP-4/CP-5
-    if isinstance(causal_summary, dict):
-        by_st = (causal_summary.get("profitabilityFourDim") or {}).get("byStream") or {}
-        for st_name, st_vals in by_st.items():
-            src = normalize_source(st_name)
-            if src == "state-stream":
-                continue
-            want_waves = parse_int(st_vals.get("profitableWaves")) or 0
-            have_waves = sqlite_non_ss_counts.get(src, 0)
-            missing = max(0, want_waves - have_waves)
-            for idx in range(missing):
-                records.append(
-                    {
-                        "schema_version": "cp-audit-v1-legacy-synth",
-                        "checkpoint": "CP-4",
-                        "ts_ms": None,
-                        "block_number": 0,
-                        "slot_offset_ms": None,
-                        "binary_git_sha": binary_git_sha or "",
-                        "mode": run_mode,
-                        "source": src,
-                        "stream_name": st_name,
-                        "seq": idx + 1,
-                        "maker_slot": "slot0",
-                        "canonical_pools": [],
-                        "winner_kind": "single",
-                        "packed_cycles": 1,
-                        "packed_makers": [],
-                        "synthesized_from_causal_summary": True,
-                    }
-                )
-                records.append(
-                    {
-                        "schema_version": "cp-audit-v1-legacy-synth",
-                        "checkpoint": "CP-5",
-                        "ts_ms": None,
-                        "block_number": 0,
-                        "slot_offset_ms": None,
-                        "binary_git_sha": binary_git_sha or "",
-                        "mode": run_mode,
-                        "source": src,
-                        "stream_name": st_name,
-                        "seq": idx + 1,
-                        "maker_slot": "slot0",
-                        "submitted": True,
-                        "channel": src,
-                        "target_builders": [],
-                        "is_receipt_only": False,
-                        "synthesized_from_causal_summary": True,
-                    }
-                )
-
-    return {
-        "readerMode": "legacy_fallback",
-        "checkpointsPath": None,
-        "legacySourcesUsed": sources_used,
-        "schemaVersions": {"cp-audit-v1-legacy-synth": len(records)},
-        "schemaValid": True,
-        "invalidLines": 0,
-        "modes": {run_mode: len(records)} if records else {},
-        "binaryGitSha": binary_git_sha,
-        "liveSlot1Lines": live_slot1_count,
-        "records": records,
-    }
+    if not os.path.isdir(run_dir):
+        raise FileNotFoundError(f"Run directory does not exist: {run_dir}")
+    cp_path = os.path.join(run_dir, "checkpoints.jsonl")
+    if not os.path.isfile(cp_path):
+        raise FileNotFoundError(
+            f"Missing required checkpoints.jsonl in {run_dir} "
+            "(legacy checkpoint synthesis has been removed; only cp-audit-v1 runs are supported)"
+        )
+    if os.path.getsize(cp_path) == 0:
+        raise ValueError(f"Empty checkpoints.jsonl in {run_dir}")
+    cp_data = read_checkpoints_jsonl(cp_path, block_filter=block_filter)
+    if not cp_data["records"]:
+        raise ValueError(
+            f"No valid checkpoint records found in {cp_path} "
+            f"(invalid_lines={cp_data['invalidLines']}, block_filter_size={len(block_filter) if block_filter else 0})"
+        )
+    return cp_data
 
 
 # ---------------------------------------------------------------------------
-# Unlanded-Maker Verification via `eth_getStorageAt` / `prestateTracer`
+# Unlanded-Maker Verification via `eth_getStorageAt`
 # ---------------------------------------------------------------------------
 def verify_unlanded_makers(
     run_dir: str,
-    reth: SequentialRethClient,
-    target_blocks: List[int],
+    reth: Optional[Any],
+    target_blocks: Sequence[int],
     records: List[Dict[str, Any]],
     cp0_blocks: Dict[str, Any],
     skip_storage_verify: bool = False,
 ) -> Dict[str, Any]:
     """
     Verifies on-chain PropAMM maker quote landing truth via sequential `eth_getStorageAt`
-    comparing block `B-1` vs `B` for every streamed `(block, contract, slot)` in
-    `state-stream-frames*.jsonl` (or maker metadata in `checkpoints.jsonl`).
+    comparing block `B-1` vs `B` for streamed `(block, contract, slot)` pairs when
+    `state-stream-frames*.jsonl` output logs are present.
     """
     t0 = time.time()
     frame_files = sorted(glob.glob(os.path.join(run_dir, "state-stream-frames*.jsonl")))
     block_set = set(target_blocks)
 
-    # Also build wave-level maker mapping from `state-stream-frames*.jsonl`
     wave_seq_keys: Set[Tuple[int, int]] = {
         (r["block_number"], r["seq"])
         for r in records
@@ -1970,7 +1028,6 @@ def verify_unlanded_makers(
     slots_by_block: Dict[int, Dict[str, Set[Tuple[str, str]]]] = defaultdict(lambda: defaultdict(set))
     streamed_vals: Dict[Tuple[int, str, str], Set[str]] = defaultdict(set)
     wave_makers_by_frame: Dict[Tuple[int, int], List[str]] = {}
-    discovered_pool_to_maker: Dict[str, str] = {}
     frame_received_ms: Dict[Tuple[int, int], int] = {}
 
     if frame_files and block_set:
@@ -1996,10 +1053,6 @@ def verify_unlanded_makers(
                     makers_in_frame: List[str] = []
                     for v in fr.get("venues") or []:
                         maker = v.get("maker") or "Unknown"
-                        if v.get("quoteAddress"):
-                            discovered_pool_to_maker[v["quoteAddress"].lower()] = maker
-                        for pa in v.get("pricedAddresses") or []:
-                            discovered_pool_to_maker[pa.lower()] = maker
                         sd = v.get("stateDiff") or {}
                         if sd:
                             makers_in_frame.append(maker)
@@ -2014,13 +1067,16 @@ def verify_unlanded_makers(
                     if (bn, seq) in wave_seq_keys:
                         wave_makers_by_frame[(bn, seq)] = sorted(set(makers_in_frame))
 
+    reth_reachable = bool(reth is not None and getattr(reth, "reachable", False))
+    reth_head = getattr(reth, "head_block", None) if reth is not None else None
+
     unique_queries: List[Tuple[int, str, str]] = sorted(
         {
             (bn, al, sl)
             for bn, mdict in slots_by_block.items()
             for _m, pairs in mdict.items()
             for al, sl in pairs
-            if reth.head_block is None or bn <= reth.head_block
+            if reth_head is None or bn <= reth_head
         }
     )
 
@@ -2030,7 +1086,7 @@ def verify_unlanded_makers(
         lambda: {"blocksStreamed": 0, "blocksLanded": 0, "blocksUnlanded": 0, "exactSlotMatches": 0}
     )
 
-    if unique_queries and reth.reachable and not skip_storage_verify:
+    if unique_queries and reth_reachable and not skip_storage_verify:
         storage_checked = True
         storage_cache: Dict[Tuple[int, str, str], Tuple[bool, bool]] = {}
         for bn, al, sl in unique_queries:
@@ -2068,7 +1124,6 @@ def verify_unlanded_makers(
                     maker_totals[maker]["blocksUnlanded"] += 1
                 maker_totals[maker]["exactSlotMatches"] += ex
 
-    # Also summarize CP-1 `state_diff_slot_matched` / `maker_name` when checkpoints.jsonl is used without frames
     cp1_maker_counts: Counter = Counter()
     cp1_slot_matched = 0
     cp1_slot_unmatched = 0
@@ -2081,7 +1136,6 @@ def verify_unlanded_makers(
             elif r.get("state_diff_slot_matched") is False:
                 cp1_slot_unmatched += 1
 
-    # Classify state-stream waves against builder & maker storage truth
     wave_landing_breakdown: Counter = Counter()
     wave_landing_by_slot: Dict[str, Counter] = defaultdict(Counter)
     for r in records:
@@ -2099,7 +1153,6 @@ def verify_unlanded_makers(
             wave_landing_by_slot[slot]["NON_TARGET_BUILDER"] += 1
             continue
         if storage_checked and bn in maker_landed_by_block:
-            # Check packed_makers if explicit, else check any landed maker on that block/frame
             explicit_makers = r.get("packed_makers") or []
             if not explicit_makers and r.get("maker_name"):
                 explicit_makers = [r["maker_name"]]
@@ -2120,7 +1173,11 @@ def verify_unlanded_makers(
                     (maker_landed_by_block[bn].get(m) or {}).get("landed", False)
                     for m in frame_makers
                 )
-                lbl = "TARGET_BUILDER_FRAME_HAS_LANDED_MAKER" if any_landed else "TARGET_BUILDER_NO_LANDED_MAKER"
+                lbl = (
+                    "TARGET_BUILDER_FRAME_HAS_LANDED_MAKER"
+                    if any_landed
+                    else "TARGET_BUILDER_NO_LANDED_MAKER"
+                )
             wave_landing_breakdown[lbl] += 1
             wave_landing_by_slot[slot][lbl] += 1
         else:
@@ -2144,7 +1201,6 @@ def verify_unlanded_makers(
         "cp1StateDiffSlotMatched": cp1_slot_matched,
         "cp1StateDiffSlotUnmatched": cp1_slot_unmatched,
         "cp1MakerCounts": dict(cp1_maker_counts),
-        "discoveredPoolToMaker": discovered_pool_to_maker,
         "frameReceivedMs": frame_received_ms,
         "elapsedSec": round(time.time() - t0, 3),
     }
@@ -2162,8 +1218,32 @@ def build_alignment_and_funnel(
     cp0_blocks: Dict[str, Any] = cp0.get("blocks") or {}
     frame_received_ms: Dict[Tuple[int, int], int] = maker_verify.get("frameReceivedMs") or {}
 
-    # Annotate slot_offset_ms when missing using block timestamp and ts_ms (or frameReceivedMs)
+    # Propagate CP-1 victim_tx_hash onto matching (block_number, source, stream_name, seq, maker_slot)
+    # CP-2..CP-5 records when omitted on downstream records.
+    victim_by_eval_key: Dict[Tuple[int, str, str, int, str], str] = {}
     for r in records:
+        if r.get("victim_tx_hash") and r.get("seq") is not None:
+            ekey = (
+                r.get("block_number") or 0,
+                r["source"],
+                r["stream_name"],
+                r["seq"],
+                r.get("maker_slot") or "slot0",
+            )
+            victim_by_eval_key[ekey] = r["victim_tx_hash"]
+
+    for r in records:
+        if not r.get("victim_tx_hash") and r.get("seq") is not None:
+            ekey = (
+                r.get("block_number") or 0,
+                r["source"],
+                r["stream_name"],
+                r["seq"],
+                r.get("maker_slot") or "slot0",
+            )
+            if ekey in victim_by_eval_key:
+                r["victim_tx_hash"] = victim_by_eval_key[ekey]
+
         if r.get("slot_offset_ms") is None:
             bn = r.get("block_number") or 0
             bmeta = cp0_blocks.get(str(bn))
@@ -2171,10 +1251,9 @@ def build_alignment_and_funnel(
             if ts_ms is None and r.get("seq") is not None:
                 ts_ms = frame_received_ms.get((bn, r["seq"]))
             if bmeta and ts_ms is not None:
-                # Ethereum block timestamp is the exact slot start; negative = before slot timestamp, positive = after
                 r["slot_offset_ms"] = ts_ms - bmeta["timestampMs"]
 
-    # Detect chronological overwrites on the same (block_number, replacement_uuid) when overwritten_by is absent
+    # Detect chronological overwrites on the same (block_number, replacement_uuid)
     cp5_waves_by_uuid: Dict[Tuple[int, str], List[Dict[str, Any]]] = defaultdict(list)
     for r in records:
         if r.get("checkpoint") == "CP-5" and not r.get("is_receipt_only") and r.get("submitted") is not False:
@@ -2197,7 +1276,47 @@ def build_alignment_and_funnel(
                 w["inferred_superseded_by_seq"] = nxt.get("seq") or nxt.get("replacement_seq")
                 inferred_overwrites += 1
 
-    # Index CP-1..CP-5 records by checkpoint, source, block, victim hash, pools, makers
+    # Propagate CP-4 canonical_pools / economics onto CP-5 records sharing the exact eval key
+    cp4_by_eval_key: Dict[Tuple[int, str, str, Optional[int], str], Dict[str, Any]] = {}
+    for r in records:
+        if r.get("checkpoint") == "CP-4":
+            ekey = (
+                r.get("block_number") or 0,
+                r["source"],
+                r["stream_name"],
+                r.get("seq"),
+                r.get("maker_slot") or "slot0",
+            )
+            cp4_by_eval_key[ekey] = r
+
+    for r in records:
+        if r.get("checkpoint") == "CP-5":
+            ekey = (
+                r.get("block_number") or 0,
+                r["source"],
+                r["stream_name"],
+                r.get("seq"),
+                r.get("maker_slot") or "slot0",
+            )
+            cp4_ref = cp4_by_eval_key.get(ekey)
+            if cp4_ref:
+                if not r.get("canonical_pools") and cp4_ref.get("canonical_pools"):
+                    r["canonical_pools"] = list(cp4_ref["canonical_pools"])
+                for fld in (
+                    "sim_gross_wei",
+                    "sim_gas_used",
+                    "sim_base_gas_wei",
+                    "sim_coinbase_bid_wei",
+                    "sim_net_wei",
+                    "winner_kind",
+                    "packed_cycles",
+                    "packed_makers",
+                    "calldata_hex",
+                    "arb_tx_hash",
+                ):
+                    if r.get(fld) is None and cp4_ref.get(fld) is not None:
+                        r[fld] = cp4_ref[fld]
+
     by_kind: Counter = Counter()
     by_source_kind: Dict[str, Counter] = {s: Counter() for s in ALL_SOURCES}
     cp1_by_txhash: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
@@ -2220,8 +1339,6 @@ def build_alignment_and_funnel(
             vh = r.get("victim_tx_hash")
             if vh:
                 cp1_by_txhash[vh].append(r)
-            for eh in r.get("extra_tx_hashes") or []:
-                cp1_by_txhash[eh].append(r)
         elif k == "CP-4":
             cp4_by_block[bn].append(r)
         elif k == "CP-5" and not r.get("is_receipt_only"):
@@ -2502,18 +1619,15 @@ def build_alignment_and_funnel(
         },
     }
 
-    # Align every CP-0 on-chain arb to CP-1..CP-5
+    # Align every CP-0 on-chain arb to CP-1..CP-5 (strict canonical pool-set + victim_tx_hash)
     cp0_alignment_rows: List[Dict[str, Any]] = []
     for arb in cp0.get("arbs") or []:
         bn = arb["blockNumber"]
         arb_kind = arb["arbKind"]
         vhash = arb.get("victimTxHash")
-        arb_pools = set(arb.get("canonicalPools") or [])
-        arb_pool_addrs = {p.split(":")[0] for p in arb_pools}
-        arb_makers = set(arb.get("makers") or [])
+        arb_pools = normalize_pool_set(arb.get("canonicalPools") or [])
         tx_hash = arb["txHash"]
 
-        # Map CP-0 arbKind to primary expected source
         if arb_kind == "U_victim":
             primary_src = "public-mempool"
         elif arb_kind == "U_propamm":
@@ -2521,65 +1635,43 @@ def build_alignment_and_funnel(
         else:
             primary_src = "block-scan"
 
-        # 1. Exact source-scoped CP-1 alignment (NEVER cross-contaminate U_victim / U_public_other with state-stream!)
         matched_cp1: List[Dict[str, Any]] = []
         if arb_kind == "U_victim":
             if vhash and vhash in cp1_by_txhash:
-                matched_cp1 = list(cp1_by_txhash[vhash])
+                matched_cp1 = [r for r in cp1_by_txhash[vhash] if (r.get("block_number") or bn) == bn]
+                if not matched_cp1:
+                    matched_cp1 = list(cp1_by_txhash[vhash])
                 primary_src = matched_cp1[0]["source"]
-            else:
-                matched_cp1 = []
         elif arb_kind == "U_propamm":
-            # Match state-stream CP-1 frames on this block (and maker name if present)
-            ss_cp1 = cp1_by_block_src.get((bn, "state-stream")) or []
-            if arb_makers:
-                maker_hits = [r for r in ss_cp1 if r.get("maker_name") in arb_makers]
-                matched_cp1 = maker_hits if maker_hits else ss_cp1
-            else:
-                matched_cp1 = ss_cp1
+            matched_cp1 = cp1_by_block_src.get((bn, "state-stream")) or []
         else:
-            # U_public_other: strictly match block-scan CP-1 (or explicit block-scan CP-4/CP-5 on this block)
             matched_cp1 = cp1_by_block_src.get((bn, "block-scan")) or []
 
         seen_flag = bool(matched_cp1) and any(r.get("seen") is not False for r in matched_cp1)
-        if arb_kind == "U_propamm" and not builder_matches_targets(arb["builder"], ["titan"]):
-            # Note non-Titan builder even if Titan streamed
-            pass
 
-        # 2. Match CP-2, CP-3, CP-4, CP-5 on same block
         cp2_block = cp_by_block_src_kind.get((bn, primary_src, "CP-2")) or []
         cp3_block = cp_by_block_src_kind.get((bn, primary_src, "CP-3")) or []
-        cp4_block = [r for r in cp4_by_block.get(bn, []) if r["source"] == primary_src or not vhash]
-        cp5_block = [r for r in cp5_by_block.get(bn, []) if r["source"] == primary_src or not vhash]
+        cp4_block = cp4_by_block.get(bn, [])
+        cp5_block = cp5_by_block.get(bn, [])
 
-        # Narrow CP-4/CP-5 matches by victimTxHash, canonicalPools, or makers when available
         def matches_arb(rec: Dict[str, Any]) -> bool:
             if rec.get("arb_tx_hash") and rec["arb_tx_hash"] == tx_hash:
                 return True
-            if vhash:
-                if rec.get("victim_tx_hash") == vhash:
-                    return True
-                if rec.get("victim_tx_prefix") and vhash.startswith("0x" + rec["victim_tx_prefix"]):
-                    return True
-                return False
-            rec_pools = set(rec.get("canonical_pools") or [])
-            rec_pool_addrs = {p.split(":")[0] for p in rec_pools}
-            if rec_pools and (rec_pools & arb_pools or rec_pool_addrs & arb_pool_addrs):
-                return True
-            rec_makers = set(rec.get("packed_makers") or [])
-            if rec.get("maker_name"):
-                rec_makers.add(rec["maker_name"])
-            if rec_makers and arb_makers and (rec_makers & arb_makers):
-                return True
-            # Legacy fallback: state-stream shadow rows without canonical_pools/packed_makers match by block+source
-            if not rec_pools and not rec_makers and rec["source"] == primary_src:
-                return True
-            return False
+            rec_vhash = rec.get("victim_tx_hash")
+            if vhash and rec_vhash:
+                return rec_vhash == vhash
+            if arb_kind == "U_victim" and vhash and rec_vhash is None:
+                # Victim arb only matches non-victim record if exact canonical pool set matches
+                pass
+            rec_pools = normalize_pool_set(rec.get("canonical_pools") or [])
+            wk = str(rec.get("winner_kind") or "").lower()
+            pc = rec.get("packed_cycles")
+            is_packed = (pc is not None and pc >= 2) or ("packed" in wk or "0x16" in wk)
+            return pools_match_arb(rec_pools, arb_pools, is_packed=is_packed) is not None
 
         matched_cp4 = [r for r in cp4_block if matches_arb(r)]
         matched_cp5 = [r for r in cp5_block if matches_arb(r)]
 
-        # Narrow CP-2/CP-3 similarly when explicit victim_tx_hash is present
         if vhash:
             matched_cp2 = [r for r in cp2_block if r.get("victim_tx_hash") == vhash]
             matched_cp3 = [r for r in cp3_block if r.get("victim_tx_hash") == vhash]
@@ -2587,7 +1679,6 @@ def build_alignment_and_funnel(
             matched_cp2 = cp2_block
             matched_cp3 = cp3_block
 
-        # Legacy block-scan waves may have CP-4/CP-5 without an explicit CP-1 line
         if arb_kind == "U_public_other" and not seen_flag and (matched_cp4 or matched_cp5):
             seen_flag = True
 
@@ -2606,7 +1697,6 @@ def build_alignment_and_funnel(
         submitted_flag = any(r.get("submitted") is not False for r in matched_cp5)
         landed_ours = tx_hash in cp5_by_arb_hash
 
-        # Pick best matched CP-5 wave (highest sim_coinbase_bid_wei)
         best_wave = None
         if matched_cp5:
             best_wave = max(
@@ -2619,7 +1709,6 @@ def build_alignment_and_funnel(
                 key=lambda x: (x.get("sim_coinbase_bid_wei") or 0, x.get("sim_gross_wei") or 0),
             )
 
-        # Determine highest checkpoint reached & drop stage
         if landed_ours:
             highest_cp = "CP-6_LANDED"
             drop_stage = None
@@ -2667,7 +1756,7 @@ def build_alignment_and_funnel(
                 "gasUsed": arb["gasUsed"],
                 "builderPayWei": arb["builderPayWei"],
                 "canonicalPools": arb["canonicalPools"],
-                "makers": arb["makers"],
+                "propammPools": arb.get("propammPools") or [],
                 "victimTxHash": vhash,
                 "cp1Seen": seen_flag,
                 "cp2Quoted": quoted_flag,
@@ -2684,8 +1773,16 @@ def build_alignment_and_funnel(
                         "streamName": best_wave.get("stream_name"),
                         "seq": best_wave.get("seq"),
                         "makerSlot": best_wave.get("maker_slot"),
-                        "simGrossWei": str(best_wave["sim_gross_wei"]) if best_wave.get("sim_gross_wei") is not None else None,
-                        "simCoinbaseBidWei": str(best_wave["sim_coinbase_bid_wei"]) if best_wave.get("sim_coinbase_bid_wei") is not None else None,
+                        "simGrossWei": (
+                            str(best_wave["sim_gross_wei"])
+                            if best_wave.get("sim_gross_wei") is not None
+                            else None
+                        ),
+                        "simCoinbaseBidWei": (
+                            str(best_wave["sim_coinbase_bid_wei"])
+                            if best_wave.get("sim_coinbase_bid_wei") is not None
+                            else None
+                        ),
                         "simGasUsed": best_wave.get("sim_gas_used"),
                         "winnerKind": best_wave.get("winner_kind"),
                         "packedCycles": best_wave.get("packed_cycles"),
@@ -2705,9 +1802,7 @@ def build_alignment_and_funnel(
     return {
         "checkpointsTotal": len(records),
         "checkpointsByKind": {k: by_kind.get(k, 0) for k in CP_KINDS},
-        "checkpointsBySource": {
-            s: sum(by_source_kind.get(s, {}).values()) for s in ALL_SOURCES
-        },
+        "checkpointsBySource": {s: sum(by_source_kind.get(s, {}).values()) for s in ALL_SOURCES},
         "sevenSourceFunnel": funnel,
         "makerSlotBreakdown": maker_slot_breakdown,
         "packing0x16Stats": packing_0x16_stats,
@@ -2717,10 +1812,10 @@ def build_alignment_and_funnel(
 
 
 # ---------------------------------------------------------------------------
-# CP-6: Real-Reth Deployed BotVM v5 Verdict Evaluator (--with-cp6-botvm)
+# CP-6: Real-Reth Deployed BotVM v5 Verdict Evaluator (Shared Engine)
 # ---------------------------------------------------------------------------
 def replay_botvm_calldata_on_reth(
-    reth: SequentialRethClient,
+    reth: Any,
     botvm_address: str,
     botvm_owner: str,
     block_num: int,
@@ -2779,7 +1874,6 @@ def replay_botvm_calldata_on_reth(
     coinbase_paid_wei = coinbase_transfer_wei if exec_ok else 0
     owner_net_wei = (owner_sweep_wei - base_gas_wei) if exec_ok else -base_gas_wei
 
-    # Independent prestateTracer(diffMode: true) parity check on miner balance delta
     miner_bal_delta = None
     parity_ok = None
     try:
@@ -2813,8 +1907,299 @@ def replay_botvm_calldata_on_reth(
     }
 
 
+def _evaluate_cp6_candidates(
+    reth: Optional[Any],
+    botvm_address: str,
+    botvm_owner: str,
+    max_cases: Optional[int],
+    blocks_meta: Dict[str, Any],
+    candidates: Sequence[Dict[str, Any]],
+    maker_by_blk: Optional[Dict[str, Any]] = None,
+    funnel: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Core deployed BotVM v5 CP-6 witness evaluator shared by both
+    `checkpoint-audit.py` and `compare_runs.py` (zero code duplication).
+    """
+    t0 = time.time()
+    limit = len(candidates) if max_cases is None else max(0, int(max_cases))
+    if not candidates or limit == 0:
+        return {
+            "enabled": True,
+            "available": bool(reth is not None and getattr(reth, "reachable", False)),
+            "botvmAddress": botvm_address,
+            "botvmOwner": botvm_owner,
+            "botvmCodePresent": False,
+            "botvmCodeBytes": 0,
+            "maxCases": limit,
+            "casesEvaluated": 0,
+            "verdictCounts": {},
+            "cases": [],
+            "elapsedSec": round(time.time() - t0, 3),
+        }
+
+    if reth is None or not getattr(reth, "reachable", False):
+        probe_err = getattr(reth, "probe_error", "rpc_disabled") if reth is not None else "rpc_disabled"
+        return {
+            "enabled": True,
+            "available": False,
+            "reason": f"reth_unreachable:{probe_err}",
+            "botvmAddress": botvm_address,
+            "botvmOwner": botvm_owner,
+            "botvmCodePresent": False,
+            "botvmCodeBytes": 0,
+            "maxCases": limit,
+            "casesEvaluated": 0,
+            "verdictCounts": {},
+            "cases": [],
+            "elapsedSec": round(time.time() - t0, 3),
+        }
+
+    botvm_code_present = False
+    botvm_code_bytes = 0
+    try:
+        sample_bn = (
+            max(int(k) for k in blocks_meta.keys())
+            if blocks_meta
+            else (getattr(reth, "head_block", None) or candidates[0]["blockNumber"])
+        )
+        code = reth.call("eth_getCode", [botvm_address, hex(sample_bn)]).get("result") or "0x"
+        botvm_code_bytes = max(0, (len(code) - 2) // 2) if code.startswith("0x") else 0
+        botvm_code_present = botvm_code_bytes > 0
+    except Exception:
+        pass
+
+    evaluated_cases: List[Dict[str, Any]] = []
+    verdict_counts: Counter = Counter()
+    maker_by_blk = maker_by_blk or {}
+
+    for cand in candidates[:limit]:
+        bn = int(cand["blockNumber"])
+        bmeta = blocks_meta.get(str(bn)) or {}
+        base_fee = parse_int(get_field(bmeta, "baseFeePerGasWei", "base_fee_wei")) or 0
+        miner = str(bmeta.get("miner") or ZERO_ADDR).lower()
+        block_builder = cand.get("blockBuilder") or bmeta.get("builder") or "unknown"
+        wave = cand["wave"]
+        src = wave.get("source") or "state-stream"
+        target_builders = wave.get("targetBuilders") or (["titan-eu"] if src == "state-stream" else [])
+        slot_offset_ms = wave.get("slotOffsetMs")
+        overwritten_by = wave.get("overwrittenBy")
+        sim_bid_wei = parse_int(wave.get("simCoinbaseBidWei")) or 0
+        sim_gas = parse_int(wave.get("simGasUsed")) or 0
+        winner_pay_wei = int(cand.get("winnerPayWei") or 0)
+        winner_gas = int(cand.get("winnerGasUsed") or 0)
+        calldata_hex = wave.get("calldataHex")
+
+        trace_result: Optional[Dict[str, Any]] = None
+        replay_fidelity = "reth_state_and_economics_no_calldata"
+
+        if isinstance(calldata_hex, str) and calldata_hex.startswith("0x") and len(calldata_hex) > 10:
+            replay_fidelity = "deployed_botvm_calldata_trace"
+            trace_result = replay_botvm_calldata_on_reth(
+                reth,
+                botvm_address,
+                botvm_owner,
+                bn,
+                cand.get("txIndex"),
+                calldata_hex,
+                base_fee,
+                miner,
+            )
+        else:
+            try:
+                probe_res = reth.call(
+                    "debug_traceCallMany",
+                    [
+                        [
+                            {
+                                "transactions": [
+                                    {
+                                        "from": botvm_owner.lower(),
+                                        "to": botvm_address.lower(),
+                                        "data": "0x",
+                                        "gas": hex(100_000),
+                                        "maxFeePerGas": hex(base_fee),
+                                        "maxPriorityFeePerGas": "0x0",
+                                    }
+                                ]
+                            }
+                        ],
+                        {"blockNumber": hex(bn), "transactionIndex": cand.get("txIndex", 0)},
+                        {"tracer": "callTracer"},
+                    ],
+                    timeout=30.0,
+                )
+                probe_ok = "result" in probe_res and bool(probe_res["result"])
+                trace_result = {
+                    "stateContextVerified": probe_ok,
+                    "botvmAddress": botvm_address,
+                    "note": "No raw BotVM calldata persisted in checkpoint record; verified Reth state context + builder/timing/bid economics",
+                }
+            except Exception as exc:
+                trace_result = {"stateContextVerified": False, "error": str(exc)}
+
+        verdict: str
+        reason: str
+        actual_paid_wei = sim_bid_wei
+        actual_gas = sim_gas
+
+        if cand.get("landedOurs"):
+            verdict = "LANDED_ONCHAIN"
+            reason = "our_tx_landed_in_cp0"
+        elif not builder_matches_targets(block_builder, target_builders):
+            verdict = "WRONG_BUILDER"
+            reason = f"block_builder={block_builder} not in target_builders={target_builders}"
+        elif overwritten_by:
+            verdict = "LOST_OVERWRITE"
+            reason = f"overwritten_by={overwritten_by}"
+        elif slot_offset_ms is not None and slot_offset_ms > 1200:
+            verdict = "LOST_TIMING"
+            reason = f"slot_offset_ms={slot_offset_ms} > 1200ms cutoff"
+        elif replay_fidelity == "deployed_botvm_calldata_trace" and trace_result is not None:
+            actual_paid_wei = parse_int(trace_result.get("coinbasePaidWei")) or 0
+            actual_gas = parse_int(trace_result.get("gasUsed")) or 0
+            owner_net = parse_int(trace_result.get("ownerNetProfitWei")) or 0
+            if not trace_result.get("execOk"):
+                verdict = "LOST_REVERT"
+                reason = str(trace_result.get("revertReason") or "botvm_reverted")
+            elif owner_net <= 0:
+                verdict = "LOST_GAS"
+                reason = f"owner_net_wei={owner_net} <= 0 after gas={actual_gas}"
+            elif winner_pay_wei > 0 and actual_paid_wei <= winner_pay_wei:
+                gap = winner_pay_wei - actual_paid_wei
+                gas_diff_wei = max(0, actual_gas - winner_gas) * base_fee
+                if winner_gas > 0 and actual_gas > winner_gas and gas_diff_wei >= gap:
+                    verdict = "LOST_GAS"
+                    reason = (
+                        f"gas_overhead_delta={actual_gas - winner_gas} "
+                        f"({fmt_me(gas_diff_wei)}) >= pay_gap={fmt_me(gap)}"
+                    )
+                else:
+                    verdict = "LOST_OUTBID"
+                    reason = f"paid={fmt_me(actual_paid_wei)} <= winner={fmt_me(winner_pay_wei)}"
+            else:
+                verdict = "WOULD_LAND"
+                reason = f"paid={fmt_me(actual_paid_wei)} > winner={fmt_me(winner_pay_wei)}"
+        else:
+            blk_makers = maker_by_blk.get(str(bn)) or {}
+            target_makers = cand.get("makers") or []
+            maker_unlanded = False
+            if src == "state-stream" and blk_makers:
+                if target_makers:
+                    maker_unlanded = all(
+                        not (blk_makers.get(m) or {}).get("landed", False)
+                        for m in target_makers
+                        if m in blk_makers
+                    )
+                else:
+                    maker_unlanded = not any(v.get("landed") for v in blk_makers.values())
+
+            if maker_unlanded:
+                verdict = "LOST_UNLANDED_MAKER"
+                reason = (
+                    f"eth_getStorageAt confirmed 0 changed slots on block {bn} "
+                    f"for makers={target_makers or 'block_stream'}"
+                )
+            elif winner_pay_wei > 0 and sim_bid_wei > 0:
+                if sim_bid_wei > winner_pay_wei:
+                    verdict = "WOULD_LAND"
+                    reason = (
+                        f"sim_bid={fmt_me(sim_bid_wei)} > winner={fmt_me(winner_pay_wei)} "
+                        "(builder matched)"
+                    )
+                else:
+                    gap = winner_pay_wei - sim_bid_wei
+                    gas_diff_wei = max(0, sim_gas - winner_gas) * base_fee
+                    if winner_gas > 0 and sim_gas > winner_gas and gas_diff_wei >= gap:
+                        verdict = "LOST_GAS"
+                        reason = (
+                            f"sim_gas={sim_gas} vs winner_gas={winner_gas} "
+                            f"(delta={fmt_me(gas_diff_wei)} >= gap={fmt_me(gap)})"
+                        )
+                    else:
+                        verdict = "LOST_OUTBID"
+                        reason = f"sim_bid={fmt_me(sim_bid_wei)} <= winner={fmt_me(winner_pay_wei)}"
+            elif sim_bid_wei > 0:
+                verdict = "WOULD_LAND"
+                reason = f"sim_bid={fmt_me(sim_bid_wei)} on matched builder={block_builder} (no competing CP-0 winner)"
+            else:
+                verdict = "LOST_REVERT"
+                reason = "no_positive_bid_or_reverted"
+
+        verdict_counts[verdict] += 1
+        if funnel and src in funnel:
+            funnel[src]["cp6Evaluated"] += 1
+            funnel[src]["cp6Verdicts"][verdict] = funnel[src]["cp6Verdicts"].get(verdict, 0) + 1
+
+        evaluated_cases.append(
+            {
+                "caseSource": cand.get("caseSource", "claimed_win"),
+                "blockNumber": bn,
+                "txIndex": cand.get("txIndex", 0),
+                "arbKind": cand.get("arbKind", "unknown"),
+                "source": src,
+                "streamName": wave.get("streamName"),
+                "seq": wave.get("seq"),
+                "makerSlot": wave.get("makerSlot"),
+                "blockBuilder": block_builder,
+                "targetBuilders": target_builders,
+                "winnerTxHash": cand.get("winnerTxHash"),
+                "winnerPayWei": str(winner_pay_wei),
+                "winnerGasUsed": winner_gas,
+                "actualOrSimPaidWei": str(actual_paid_wei),
+                "actualOrSimGasUsed": actual_gas,
+                "vsWinnerPayDeltaWei": str(actual_paid_wei - winner_pay_wei),
+                "replayFidelity": replay_fidelity,
+                "verdict": verdict,
+                "reason": reason,
+                "traceResult": trace_result,
+            }
+        )
+
+    return {
+        "enabled": True,
+        "available": True,
+        "botvmAddress": botvm_address,
+        "botvmOwner": botvm_owner,
+        "botvmCodePresent": botvm_code_present,
+        "botvmCodeBytes": botvm_code_bytes,
+        "maxCases": limit,
+        "casesEvaluated": len(evaluated_cases),
+        "verdictCounts": dict(verdict_counts.most_common()),
+        "cases": evaluated_cases,
+        "elapsedSec": round(time.time() - t0, 3),
+    }
+
+
+def evaluate_cp6_for_claimed_wins(
+    reth: Optional[Any],
+    claimed_win_cases: Sequence[Dict[str, Any]],
+    blocks_meta: Dict[str, Any],
+    botvm_address: str = DEFAULT_BOTVM_ADDRESS,
+    botvm_owner: str = DEFAULT_BOTVM_OWNER,
+    max_cases: Optional[int] = None,
+    maker_by_blk: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """
+    Public selective CP-6 BotVM v5 witness entry point for `compare_runs.py`.
+    Evaluates ONLY the caller-supplied claimed-win cases (blocks where our run
+    claims to beat the on-chain competitor's `builder_pay_wei`), reusing the
+    exact same BotVM v5 `debug_traceCallMany` engine as `checkpoint-audit.py`.
+    """
+    return _evaluate_cp6_candidates(
+        reth=reth,
+        botvm_address=botvm_address,
+        botvm_owner=botvm_owner,
+        max_cases=max_cases,
+        blocks_meta=blocks_meta,
+        candidates=claimed_win_cases,
+        maker_by_blk=maker_by_blk,
+        funnel=None,
+    )
+
+
 def run_cp6_botvm_verdicts(
-    reth: SequentialRethClient,
+    reth: Optional[Any],
     botvm_address: str,
     botvm_owner: str,
     max_cases: int,
@@ -2823,35 +2208,7 @@ def run_cp6_botvm_verdicts(
     aligned: Dict[str, Any],
     maker_verify: Dict[str, Any],
 ) -> Dict[str, Any]:
-    t0 = time.time()
-    if not reth.reachable:
-        return {
-            "enabled": True,
-            "available": False,
-            "reason": f"reth_unreachable:{reth.probe_error}",
-            "botvmAddress": botvm_address,
-            "botvmCodePresent": False,
-            "casesEvaluated": 0,
-            "verdictCounts": {},
-            "cases": [],
-            "elapsedSec": round(time.time() - t0, 3),
-        }
-
     cp0_blocks = cp0.get("blocks") or {}
-    # Verify deployed BotVM v5 bytecode on local Reth
-    botvm_code_present = False
-    botvm_code_bytes = 0
-    try:
-        sample_bn = max(int(k) for k in cp0_blocks.keys()) if cp0_blocks else (reth.head_block or 0)
-        code = reth.call("eth_getCode", [botvm_address, hex(sample_bn)]).get("result") or "0x"
-        botvm_code_bytes = max(0, (len(code) - 2) // 2) if code.startswith("0x") else 0
-        botvm_code_present = botvm_code_bytes > 0
-    except Exception:
-        pass
-
-    # Build prioritized candidate list:
-    # 1. Aligned CP-0 contested/submitted cases first
-    # 2. Top submitted CP-5 waves by sim_coinbase_bid_wei not yet covered
     candidates: List[Dict[str, Any]] = []
     seen_case_keys: Set[Tuple[int, str, Optional[int]]] = set()
 
@@ -2873,13 +2230,12 @@ def run_cp6_botvm_verdicts(
                 "winnerGasUsed": int(row["gasUsed"]),
                 "arbKind": row["arbKind"],
                 "blockBuilder": row["builder"],
-                "makers": row["makers"],
+                "makers": [],
                 "landedOurs": row["landedOurs"],
                 "wave": bw,
             }
         )
 
-    # Also add top CP-5 waves from records (especially when CP-0 alignment had fewer than max_cases)
     cp5_waves = [
         r
         for r in cp_data["records"]
@@ -2927,7 +2283,11 @@ def run_cp6_botvm_verdicts(
                     "seq": w.get("seq"),
                     "makerSlot": w.get("maker_slot"),
                     "simGrossWei": str(w["sim_gross_wei"]) if w.get("sim_gross_wei") is not None else None,
-                    "simCoinbaseBidWei": str(w["sim_coinbase_bid_wei"]) if w.get("sim_coinbase_bid_wei") is not None else None,
+                    "simCoinbaseBidWei": (
+                        str(w["sim_coinbase_bid_wei"])
+                        if w.get("sim_coinbase_bid_wei") is not None
+                        else None
+                    ),
                     "simGasUsed": w.get("sim_gas_used"),
                     "winnerKind": w.get("winner_kind"),
                     "packedCycles": w.get("packed_cycles"),
@@ -2941,199 +2301,16 @@ def run_cp6_botvm_verdicts(
             }
         )
 
-    evaluated_cases: List[Dict[str, Any]] = []
-    verdict_counts: Counter = Counter()
-    funnel = aligned.get("sevenSourceFunnel") or {}
-    maker_by_blk = maker_verify.get("byBlock") or {}
-
-    for cand in candidates[:max_cases]:
-        bn = cand["blockNumber"]
-        bmeta = cp0_blocks.get(str(bn)) or {}
-        base_fee = int(bmeta.get("baseFeePerGasWei") or "0")
-        miner = bmeta.get("miner") or ZERO_ADDR
-        block_builder = cand["blockBuilder"] or bmeta.get("builder") or "unknown"
-        wave = cand["wave"]
-        src = wave.get("source") or "state-stream"
-        target_builders = wave.get("targetBuilders") or (["titan-eu"] if src == "state-stream" else [])
-        slot_offset_ms = wave.get("slotOffsetMs")
-        overwritten_by = wave.get("overwrittenBy")
-        sim_bid_wei = parse_int(wave.get("simCoinbaseBidWei")) or 0
-        sim_gas = parse_int(wave.get("simGasUsed")) or 0
-        winner_pay_wei = cand["winnerPayWei"]
-        winner_gas = cand["winnerGasUsed"]
-        calldata_hex = wave.get("calldataHex")
-
-        trace_result: Optional[Dict[str, Any]] = None
-        replay_fidelity = "reth_state_and_economics_no_calldata"
-
-        if isinstance(calldata_hex, str) and calldata_hex.startswith("0x") and len(calldata_hex) > 10:
-            replay_fidelity = "deployed_botvm_calldata_trace"
-            trace_result = replay_botvm_calldata_on_reth(
-                reth,
-                botvm_address,
-                botvm_owner,
-                bn,
-                cand["txIndex"],
-                calldata_hex,
-                base_fee,
-                miner,
-            )
-        else:
-            # Verify live on-chain BotVM v5 reachability at exact (block, txIndex) via debug_traceCallMany
-            # using a harmless 0-value static/read probe (empty calldata to BotVM reverts only on owner/len, confirming exact state context!)
-            try:
-                probe_res = reth.call(
-                    "debug_traceCallMany",
-                    [
-                        [
-                            {
-                                "transactions": [
-                                    {
-                                        "from": botvm_owner.lower(),
-                                        "to": botvm_address.lower(),
-                                        "data": "0x",
-                                        "gas": hex(100_000),
-                                        "maxFeePerGas": hex(base_fee),
-                                        "maxPriorityFeePerGas": "0x0",
-                                    }
-                                ]
-                            }
-                        ],
-                        {"blockNumber": hex(bn), "transactionIndex": cand["txIndex"]},
-                        {"tracer": "callTracer"},
-                    ],
-                    timeout=30.0,
-                )
-                probe_ok = "result" in probe_res and bool(probe_res["result"])
-                trace_result = {
-                    "stateContextVerified": probe_ok,
-                    "botvmAddress": botvm_address,
-                    "note": "No raw BotVM calldata persisted in legacy artifact; verified Reth state context + maker storage + builder/timing/bid economics",
-                }
-            except Exception as exc:
-                trace_result = {"stateContextVerified": False, "error": str(exc)}
-
-        # Determine exact CP-6 verdict
-        verdict: str
-        reason: str
-        actual_paid_wei = sim_bid_wei
-        actual_gas = sim_gas
-
-        if cand["landedOurs"]:
-            verdict = "LANDED_ONCHAIN"
-            reason = "our_tx_landed_in_cp0"
-        elif not builder_matches_targets(block_builder, target_builders):
-            verdict = "WRONG_BUILDER"
-            reason = f"block_builder={block_builder} not in target_builders={target_builders}"
-        elif overwritten_by:
-            verdict = "LOST_OVERWRITE"
-            reason = f"overwritten_by={overwritten_by}"
-        elif slot_offset_ms is not None and slot_offset_ms > 1200:
-            verdict = "LOST_TIMING"
-            reason = f"slot_offset_ms={slot_offset_ms} > 1200ms cutoff"
-        elif replay_fidelity == "deployed_botvm_calldata_trace" and trace_result is not None:
-            actual_paid_wei = parse_int(trace_result.get("coinbasePaidWei")) or 0
-            actual_gas = parse_int(trace_result.get("gasUsed")) or 0
-            owner_net = parse_int(trace_result.get("ownerNetProfitWei")) or 0
-            if not trace_result.get("execOk"):
-                verdict = "LOST_REVERT"
-                reason = str(trace_result.get("revertReason") or "botvm_reverted")
-            elif owner_net <= 0:
-                verdict = "LOST_GAS"
-                reason = f"owner_net_wei={owner_net} <= 0 after gas={actual_gas}"
-            elif winner_pay_wei > 0 and actual_paid_wei <= winner_pay_wei:
-                gap = winner_pay_wei - actual_paid_wei
-                gas_diff_wei = max(0, actual_gas - winner_gas) * base_fee
-                if winner_gas > 0 and actual_gas > winner_gas and gas_diff_wei >= gap:
-                    verdict = "LOST_GAS"
-                    reason = f"gas_overhead_delta={actual_gas - winner_gas} ({fmt_me(gas_diff_wei)}) >= pay_gap={fmt_me(gap)}"
-                else:
-                    verdict = "LOST_OUTBID"
-                    reason = f"paid={fmt_me(actual_paid_wei)} <= winner={fmt_me(winner_pay_wei)}"
-            else:
-                verdict = "WOULD_LAND"
-                reason = f"paid={fmt_me(actual_paid_wei)} > winner={fmt_me(winner_pay_wei)}"
-        else:
-            # Economics + storage truth classification when raw calldata is absent
-            blk_makers = maker_by_blk.get(str(bn)) or {}
-            target_makers = cand.get("makers") or []
-            maker_unlanded = False
-            if src == "state-stream" and blk_makers:
-                if target_makers:
-                    maker_unlanded = all(
-                        not (blk_makers.get(m) or {}).get("landed", False)
-                        for m in target_makers
-                        if m in blk_makers
-                    )
-                else:
-                    maker_unlanded = not any(v.get("landed") for v in blk_makers.values())
-
-            if maker_unlanded:
-                verdict = "LOST_UNLANDED_MAKER"
-                reason = f"eth_getStorageAt confirmed 0 changed slots on block {bn} for makers={target_makers or 'block_stream'}"
-            elif winner_pay_wei > 0 and sim_bid_wei > 0:
-                if sim_bid_wei > winner_pay_wei:
-                    verdict = "WOULD_LAND"
-                    reason = f"sim_bid={fmt_me(sim_bid_wei)} > winner={fmt_me(winner_pay_wei)} (maker landed & builder matched)"
-                else:
-                    gap = winner_pay_wei - sim_bid_wei
-                    gas_diff_wei = max(0, sim_gas - winner_gas) * base_fee
-                    if winner_gas > 0 and sim_gas > winner_gas and gas_diff_wei >= gap:
-                        verdict = "LOST_GAS"
-                        reason = f"sim_gas={sim_gas} vs winner_gas={winner_gas} (delta={fmt_me(gas_diff_wei)} >= gap={fmt_me(gap)})"
-                    else:
-                        verdict = "LOST_OUTBID"
-                        reason = f"sim_bid={fmt_me(sim_bid_wei)} <= winner={fmt_me(winner_pay_wei)}"
-            elif sim_bid_wei > 0:
-                verdict = "WOULD_LAND"
-                reason = f"sim_bid={fmt_me(sim_bid_wei)} on matched builder={block_builder} (no competing CP-0 winner)"
-            else:
-                verdict = "LOST_REVERT"
-                reason = "no_positive_bid_or_reverted"
-
-        verdict_counts[verdict] += 1
-        if src in funnel:
-            funnel[src]["cp6Evaluated"] += 1
-            funnel[src]["cp6Verdicts"][verdict] = funnel[src]["cp6Verdicts"].get(verdict, 0) + 1
-
-        evaluated_cases.append(
-            {
-                "caseSource": cand["caseSource"],
-                "blockNumber": bn,
-                "txIndex": cand["txIndex"],
-                "arbKind": cand["arbKind"],
-                "source": src,
-                "streamName": wave.get("streamName"),
-                "seq": wave.get("seq"),
-                "makerSlot": wave.get("makerSlot"),
-                "blockBuilder": block_builder,
-                "targetBuilders": target_builders,
-                "winnerTxHash": cand["winnerTxHash"],
-                "winnerPayWei": str(winner_pay_wei),
-                "winnerGasUsed": winner_gas,
-                "actualOrSimPaidWei": str(actual_paid_wei),
-                "actualOrSimGasUsed": actual_gas,
-                "vsWinnerPayDeltaWei": str(actual_paid_wei - winner_pay_wei),
-                "replayFidelity": replay_fidelity,
-                "verdict": verdict,
-                "reason": reason,
-                "traceResult": trace_result,
-            }
-        )
-
-    return {
-        "enabled": True,
-        "available": True,
-        "botvmAddress": botvm_address,
-        "botvmOwner": botvm_owner,
-        "botvmCodePresent": botvm_code_present,
-        "botvmCodeBytes": botvm_code_bytes,
-        "maxCases": max_cases,
-        "casesEvaluated": len(evaluated_cases),
-        "verdictCounts": dict(verdict_counts.most_common()),
-        "cases": evaluated_cases,
-        "elapsedSec": round(time.time() - t0, 3),
-    }
+    return _evaluate_cp6_candidates(
+        reth=reth,
+        botvm_address=botvm_address,
+        botvm_owner=botvm_owner,
+        max_cases=max_cases,
+        blocks_meta=cp0_blocks,
+        candidates=candidates,
+        maker_by_blk=maker_verify.get("byBlock") or {},
+        funnel=aligned.get("sevenSourceFunnel") or {},
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -3152,9 +2329,24 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
     lines.append("# Architecture-Independent 7-Checkpoint (`CP-0..CP-6`) Offline Audit Report")
     lines.append("")
     lines.append(f"- **Run Directory**: `{report['runDir']}`")
-    lines.append(f"- **Reader Mode**: `{report['readerMode']}` (`checkpointsTotal={report['checkpointsTotal']}`, `binaryGitSha={report.get('binaryGitSha') or 'unknown'}`)")
-    lines.append(f"- **Target Blocks**: `{report['blockWindow']['start']}..={report['blockWindow']['end']}` (`{report['blockWindow']['count']}` blocks, inferred via `{report['blockWindow']['inferredFrom']}`)")
-    lines.append(f"- **Local Reth RPC**: `{report['rethRpc']['url']}` (`reachable={report['rethRpc']['reachable']}`, `headBlock={report['rethRpc']['headBlock']}`, `rpcCalls={report['rethRpc']['rpcCalls']}`, `concurrency=1`, `0` Alchemy CU)")
+    lines.append(
+        f"- **Reader Mode**: `{report['readerMode']}` "
+        f"(`checkpointsTotal={report['checkpointsTotal']}`, `binaryGitSha={report.get('binaryGitSha') or 'unknown'}`)"
+    )
+    lines.append(
+        f"- **Target Blocks**: `{report['blockWindow']['start']}..={report['blockWindow']['end']}` "
+        f"(`{report['blockWindow']['count']}` blocks, inferred via `{report['blockWindow']['inferredFrom']}`)"
+    )
+    lines.append(
+        f"- **Local Reth RPC**: `{report['rethRpc']['url']}` "
+        f"(`reachable={report['rethRpc']['reachable']}`, `headBlock={report['rethRpc']['headBlock']}`, "
+        f"`rpcCalls={report['rethRpc']['rpcCalls']}`, `concurrency=1`, `0` Alchemy CU)"
+    )
+    if cp0.get("cacheDir"):
+        lines.append(
+            f"- **Competitor Cache**: `{cp0['cacheDir']}` "
+            f"(`hits={cp0.get('cacheHits', 0)}`, `misses={cp0.get('cacheMisses', 0)}`)"
+        )
     lines.append("")
 
     # Section 1: CP-0 Ground Truth
@@ -3164,7 +2356,11 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
         c = cp0["counts"]
         g = cp0["grossProfitWei"]
         p = cp0["builderPayWei"]
-        lines.append(f"- **Blocks Scanned**: `{cp0['blocksScanned']}` | **Txs**: `{cp0['totalTxs']}` (`{cp0['succeededTxs']}` succeeded) | **Ref Spot**: `ETH=${cp0['ethUsdRefPrice']}`, `WBTC={cp0['wbtcEthRefPrice']} ETH`")
+        lines.append(
+            f"- **Blocks Scanned**: `{cp0['blocksScanned']}` | **Txs**: `{cp0['totalTxs']}` "
+            f"(`{cp0['succeededTxs']}` succeeded) | **Ref Spot**: `ETH=${cp0['ethUsdRefPrice']}`, "
+            f"`WBTC={cp0['wbtcEthRefPrice']} ETH`"
+        )
         bstr = ", ".join(f"{k}={v}" for k, v in (cp0.get("blocksByBuilder") or {}).items())
         lines.append(f"- **Builders**: {bstr or 'none'}")
         lines.append("")
@@ -3172,7 +2368,10 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
         lines.append("|---|---:|---:|---:|")
         for part in ("U_victim", "U_propamm", "U_public_other"):
             lines.append(f"| `{part}` | {c[part]} | {fmt_me(int(g[part]))} | {fmt_me(int(p[part]))} |")
-        lines.append(f"| **`U_total`** | **{cp0['uTotalCount']}** | **{fmt_me(int(g['U_total']))}** | **{fmt_me(int(p['U_total']))}** |")
+        lines.append(
+            f"| **`U_total`** | **{cp0['uTotalCount']}** | **{fmt_me(int(g['U_total']))}** "
+            f"| **{fmt_me(int(p['U_total']))}** |"
+        )
     else:
         lines.append(f"- *Unavailable*: `{cp0.get('reason')}`")
     lines.append("")
@@ -3180,7 +2379,10 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
     # Section 2: 7-Source CP-0..CP-6 Funnel
     lines.append("## 2. Unified 7-Source Funnel (`CP-0 -> CP-1 -> CP-2 -> CP-3 -> CP-4 -> CP-5 -> CP-6`)")
     lines.append("")
-    lines.append("| Source | CP-0 Arbs | CP-1 Seen | CP-2 Quoted | CP-3 Enum / Seated (allRev) | CP-4 Sized (`0x16`) | CP-5 Sub (No-Ov) | CP-5 Rcpt (Acc/Rej/Err) | CP-6 Verdicts |")
+    lines.append(
+        "| Source | CP-0 Arbs | CP-1 Seen | CP-2 Quoted | CP-3 Enum / Seated (allRev) "
+        "| CP-4 Sized (`0x16`) | CP-5 Sub (No-Ov) | CP-5 Rcpt (Acc/Rej/Err) | CP-6 Verdicts |"
+    )
     lines.append("|---|---:|---:|---:|---|---:|---:|---|---|")
     for src in ALL_SOURCES:
         f = funnel[src]
@@ -3206,7 +2408,10 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
     )
     lines.append("")
     if slots:
-        lines.append("| Maker Slot | Waves | Blocks | Single | `packed_0x16` | `0x16` % | `0x16` Net Share | Sim Gross | Sim Bid |")
+        lines.append(
+            "| Maker Slot | Waves | Blocks | Single | `packed_0x16` | `0x16` % "
+            "| `0x16` Net Share | Sim Gross | Sim Bid |"
+        )
         lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
         for sname, sv in slots.items():
             lines.append(
@@ -3244,8 +2449,8 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
     lines.append("")
     if br.get("available"):
         lines.append(
-            f"- **Total**: `receipts={br['totalReceipts']}`, `accepted={br['accepted']}` (`{fmt_pct(br['acceptRatePct'])}`), "
-            f"`rejected={br['rejected']}`, `error={br['error']}`"
+            f"- **Total**: `receipts={br['totalReceipts']}`, `accepted={br['accepted']}` "
+            f"(`{fmt_pct(br['acceptRatePct'])}`), `rejected={br['rejected']}`, `error={br['error']}`"
         )
         lines.append("")
         lines.append("| Builder | Total | Accepted | Rejected | Error | Accept % | HTTP Statuses | Errors |")
@@ -3267,7 +2472,8 @@ def render_markdown_report(report: Dict[str, Any]) -> str:
     if cp6.get("enabled"):
         lines.append(
             f"- **BotVM**: `{cp6.get('botvmAddress')}` (`codePresent={cp6.get('botvmCodePresent')}`, "
-            f"`codeBytes={cp6.get('botvmCodeBytes', 0)}`) | **Cases Evaluated**: `{cp6.get('casesEvaluated', 0)}/{cp6.get('maxCases', 0)}`"
+            f"`codeBytes={cp6.get('botvmCodeBytes', 0)}`) | **Cases Evaluated**: "
+            f"`{cp6.get('casesEvaluated', 0)}/{cp6.get('maxCases', 0)}`"
         )
         if cp6.get("verdictCounts"):
             vstr = ", ".join(f"`{k}={v}`" for k, v in cp6["verdictCounts"].items())
@@ -3305,16 +2511,31 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         description="Architecture-Independent 7-Checkpoint (CP-0..CP-6) Offline Auditor"
     )
-    parser.add_argument("run_dir", help="Path to run directory (live or dry-run)")
+    parser.add_argument("run_dir", help="Path to run directory (must contain checkpoints.jsonl)")
     parser.add_argument(
         "--reth-rpc",
-        default="http://127.0.0.1:8545",
-        help="Local Reth HTTP JSON-RPC URL (default: http://127.0.0.1:8545; concurrency=1)",
+        default=reth_exporter.DEFAULT_RETH_RPC,
+        help=f"Local loopback Reth HTTP JSON-RPC URL or 'none' (default: {reth_exporter.DEFAULT_RETH_RPC})",
+    )
+    parser.add_argument(
+        "--competitor-cache",
+        default=None,
+        help="Shared per-block competitor cache dir (default: <out_dir>/competitor-cache)",
+    )
+    parser.add_argument(
+        "--venues-root",
+        default=None,
+        help="Optional venues/selector-native root for Rust coverage policy",
+    )
+    parser.add_argument(
+        "--release-dir",
+        default=None,
+        help="Optional release dir for Rust coverage policy",
     )
     parser.add_argument(
         "--blocks",
         default=None,
-        help="Optional inclusive block range '<start>..<end>' (inferred automatically if omitted)",
+        help="Optional inclusive block range '<start>..<end>' (inferred from checkpoints.jsonl if omitted)",
     )
     parser.add_argument(
         "--out-dir",
@@ -3354,32 +2575,76 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"ERROR: run_dir does not exist: {run_dir}", file=sys.stderr)
         return 1
 
+    t_start = time.time()
+
+    # 1. Strictly load CP-1..CP-5 from `checkpoints.jsonl` (FAIL FAST if absent or empty!)
+    try:
+        if args.blocks:
+            target_blocks = parse_blocks_arg(args.blocks)
+            inferred_from = "cli:--blocks"
+        else:
+            target_blocks, inferred_from = infer_target_blocks(run_dir)
+        block_filter = set(target_blocks) if target_blocks else None
+        cp_data = load_checkpoints_strict(run_dir, block_filter=block_filter)
+    except (FileNotFoundError, ValueError) as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+
     out_dir = os.path.abspath(args.out_dir) if args.out_dir else os.path.join(run_dir, "checkpoint-audit")
     os.makedirs(out_dir, exist_ok=True)
+    cache_dir = (
+        os.path.abspath(args.competitor_cache)
+        if args.competitor_cache
+        else os.path.join(out_dir, "competitor-cache")
+    )
 
-    t_start = time.time()
-    if args.blocks:
-        target_blocks = parse_blocks_arg(args.blocks)
-        inferred_from = "cli:--blocks"
+    # 2. Load CP-0 ground truth via cached competitor_classifier (0 RPC on full cache hit!)
+    #    Only probe Reth lazily if there is a cache miss, storage verify needs it, or --with-cp6-botvm.
+    try:
+        cp0 = load_cp0_from_competitor_cache(
+            target_blocks=target_blocks,
+            cache_dir=cache_dir,
+            reth=None,
+            reth_rpc_url=args.reth_rpc,
+            venues_root=args.venues_root,
+            release_dir=args.release_dir,
+        )
+    except ValueError as exc:
+        print(f"ERROR: invalid --reth-rpc: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"ERROR: CP-0 competitor classification failed: {exc}", file=sys.stderr)
+        return 1
+
+    reth = cp0.pop("_rethClient", None)
+    needs_reth_later = args.with_cp6_botvm or (
+        not args.skip_storage_verify
+        and bool(glob.glob(os.path.join(run_dir, "state-stream-frames*.jsonl")))
+    )
+    if reth is None and needs_reth_later:
+        try:
+            reth, reth_meta = create_reth_client(args.reth_rpc)
+        except ValueError as exc:
+            print(f"ERROR: invalid --reth-rpc: {exc}", file=sys.stderr)
+            return 1
+    elif reth is not None:
+        reth_meta = {
+            "url": reth.rpc_url,
+            "reachable": bool(reth.reachable),
+            "headBlock": reth.head_block,
+            "probeError": reth.probe_error,
+            "rpcCalls": int(reth.rpc_calls),
+            "concurrency": 1,
+        }
     else:
-        target_blocks, inferred_from = infer_target_blocks(run_dir)
-    block_filter = set(target_blocks) if target_blocks else None
-
-    # 1. Read CP-1..CP-5 (primary checkpoints.jsonl OR graceful legacy fallback)
-    cp_path = os.path.join(run_dir, "checkpoints.jsonl")
-    if os.path.isfile(cp_path) and os.path.getsize(cp_path) > 0:
-        cp_data = read_checkpoints_jsonl(cp_path, block_filter)
-    else:
-        cp_data = synthesize_legacy_checkpoints(run_dir, block_filter)
-
-    # 2. Probe local Reth (concurrency = 1, 0 Alchemy CU)
-    reth = SequentialRethClient(args.reth_rpc)
-    reth.probe()
-
-    # 3. Verify unlanded makers (eth_getStorageAt) & collect maker labels from state-stream-frames if present
-    #    (First pass: extract frames & storage truth after CP-0 so we also have CP-0 block builders!)
-    #    Run CP-0 first using pure on-chain protocol rules (100% independent of searcher internals!)
-    cp0 = scan_cp0_ground_truth(reth, target_blocks)
+        reth_meta = {
+            "url": args.reth_rpc,
+            "reachable": False,
+            "headBlock": None,
+            "probeError": None if cp0.get("available") else "rpc_not_probed",
+            "rpcCalls": 0,
+            "concurrency": 1,
+        }
 
     maker_verify = verify_unlanded_makers(
         run_dir,
@@ -3438,7 +2703,10 @@ def main(argv: Optional[List[str]] = None) -> int:
                 warnings.append(
                     {
                         "code": "BUILDER_RECEIPT_ERROR",
-                        "message": f"builder={bname} errors={bv['error']}/{bv['total']} httpStatuses={bv['httpStatuses']} reasons={bv['errorReasons']}",
+                        "message": (
+                            f"builder={bname} errors={bv['error']}/{bv['total']} "
+                            f"httpStatuses={bv['httpStatuses']} reasons={bv['errorReasons']}"
+                        ),
                     }
                 )
     ss_all_rev = aligned["sevenSourceFunnel"]["state-stream"]["cp3AllRevSeatsSum"]
@@ -3450,12 +2718,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             }
         )
 
-    # Strip internal scratch keys from maker_verify before serialization
-    maker_verify_clean = {
-        k: v
-        for k, v in maker_verify.items()
-        if k not in ("discoveredPoolToMaker", "frameReceivedMs")
-    }
+    if reth is not None:
+        reth_meta["rpcCalls"] = int(reth.rpc_calls)
+
+    # Strip internal scratch keys before serialization
+    maker_verify_clean = {k: v for k, v in maker_verify.items() if k != "frameReceivedMs"}
+    cp0_clean = {k: v for k, v in cp0.items() if k != "blockCompetitors"}
 
     report: Dict[str, Any] = {
         "schema": "checkpoint-audit-report/v1",
@@ -3472,18 +2740,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             "end": max(target_blocks) if target_blocks else None,
             "inferredFrom": inferred_from,
         },
-        "rethRpc": {
-            "url": reth.rpc_url,
-            "reachable": reth.reachable,
-            "headBlock": reth.head_block,
-            "probeError": reth.probe_error,
-            "rpcCalls": reth.rpc_calls,
-            "concurrency": 1,
-        },
+        "rethRpc": reth_meta,
         "checkpointsTotal": aligned["checkpointsTotal"],
         "checkpointsByKind": aligned["checkpointsByKind"],
         "checkpointsBySource": aligned["checkpointsBySource"],
-        "cp0GroundTruth": cp0,
+        "cp0GroundTruth": cp0_clean,
         "sevenSourceFunnel": aligned["sevenSourceFunnel"],
         "makerSlotBreakdown": aligned["makerSlotBreakdown"],
         "packing0x16Stats": aligned["packing0x16Stats"],

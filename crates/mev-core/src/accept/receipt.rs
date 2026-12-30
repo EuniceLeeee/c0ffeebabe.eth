@@ -551,8 +551,6 @@ pub fn write_acceptance_trace_rows_to_sqlite(
             }),
             gross_wei: None,
             net_wei: None,
-            onchain_winner_tx: None,
-            postmortem_verdict: Some(rec.status.clone()),
             payload_json: serde_json::to_string(&payload).ok(),
         });
         trace_id += 1;
@@ -610,8 +608,6 @@ pub fn write_acceptance_trace_rows_to_sqlite(
             }),
             gross_wei: iw.actual_amount_out.clone(),
             net_wei: Some(iw.diff_wei.clone()),
-            onchain_winner_tx: None,
-            postmortem_verdict: Some(if ok { "PASS" } else { "FAIL" }.to_string()),
             payload_json: serde_json::to_string(&payload).ok(),
         });
         trace_id += 1;
@@ -649,8 +645,6 @@ pub fn write_acceptance_trace_rows_to_sqlite(
         }),
         gross_wei: None,
         net_wei: None,
-        onchain_winner_tx: None,
-        postmortem_verdict: Some(if claims.passed { "PASS" } else { "FAIL" }.to_string()),
         payload_json: serde_json::to_string(&claim_payload).ok(),
     });
     trace_id += 1;
@@ -688,8 +682,6 @@ pub fn write_acceptance_trace_rows_to_sqlite(
         outcome: Some("accept_complete".to_string()),
         gross_wei: None,
         net_wei: None,
-        onchain_winner_tx: None,
-        postmortem_verdict: Some(receipt.global_touch_integrity.rule43_status.clone()),
         payload_json: serde_json::to_string(&summary_payload).ok(),
     });
 

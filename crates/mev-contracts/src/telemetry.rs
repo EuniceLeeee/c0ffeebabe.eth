@@ -165,8 +165,6 @@ pub struct SqlTraceEventRow {
     pub outcome: Option<String>,
     pub gross_wei: Option<String>,
     pub net_wei: Option<String>,
-    pub onchain_winner_tx: Option<String>,
-    pub postmortem_verdict: Option<String>,
     pub payload_json: Option<String>,
 }
 

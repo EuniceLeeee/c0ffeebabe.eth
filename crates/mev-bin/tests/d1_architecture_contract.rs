@@ -523,10 +523,6 @@ fn d1_b_d1_h_source_level_single_engine_and_zero_duplication_guards() {
         boot_joined.contains("assert_live_broadcast_state_stream_builder_routes_ready("),
         "C13.1 P0-2 lock-out: live broadcast preflight and wave sink builder must fail fast when Bombora State-Stream lacks BOMBORA_RELAY_URL"
     );
-    assert!(
-        !boot_joined.contains("unverified-local-frame:"),
-        "G-02 lock-out: synthetic unverified-local-frame placeholders MUST NOT be emitted into wide-cap-2000-recall"
-    );
     // C12.3A permanent lock-out guards in `bootstrap.rs` & `pricing/coordinator.rs`:
     assert!(
         !boot_joined.contains("leg_program_cache")
@@ -617,14 +613,10 @@ fn d1_b_d1_h_source_level_single_engine_and_zero_duplication_guards() {
         "main.rs must preserve unconditional MiMalloc global allocator"
     );
     assert!(
-        !main_joined.contains("write_gap_report_v2(\nagg.first_block,\nagg.last_block,\nagg.scan_wall_ms,\nagg.local_evaluated_tasks,"),
-        "G-01 lock-out: main.rs MUST NEVER pass agg.local_evaluated_tasks as atomic_denominator to write_gap_report_v2"
-    );
-    assert!(
         main_joined.contains("let onchain_atomic_denominator = 0u64;")
             && main_joined.contains("ReplayBlockFeed::from_input_journal(")
             && main_joined.contains("disable_wall_deadlines"),
-        "G-01/Cut-1 lock-out: main.rs must keep onchain_atomic_denominator = 0 when unmeasured, wire ReplayBlockFeed::from_input_journal, and propagate disable_wall_deadlines"
+        "Cut-1 lock-out: main.rs must keep onchain_atomic_denominator = 0 when unmeasured, wire ReplayBlockFeed::from_input_journal, and propagate disable_wall_deadlines"
     );
 
     // 4. ZERO `mev_core::hot_pipeline` imports anywhere in `crates/mev-bin/**`.
@@ -2252,4 +2244,111 @@ async fn g03_shared_canonical_record_writer_telemetry_to_replay_reader_roundtrip
     );
 
     let _ = fs::remove_dir_all(&run_dir);
+}
+
+#[test]
+fn cut2_competitor_pipeline_and_dead_stubs_lockout_guards() {
+    let root = workspace_root();
+
+    // 1. Cut-2 C4 Rust lock-out: ZERO dead competitor fields (`onchain_winner_tx`,
+    //    `postmortem_verdict`) or empty report generators (`gap-report-v2`, `wide-cap-2000`)
+    //    anywhere in production `mev-contracts`, `mev-core`, or `mev-bin` sources.
+    let mut prod_files = Vec::new();
+    for crate_dir in [
+        "crates/mev-contracts/src",
+        "crates/mev-core/src",
+        "crates/mev-bin/src",
+    ] {
+        collect_rs_files(&root.join(crate_dir), &mut prod_files);
+    }
+    assert!(
+        !prod_files.is_empty(),
+        "must discover production Rust sources for Cut-2 lock-out scan"
+    );
+    let forbidden_rust_tokens = [
+        "onchain_winner_tx",
+        "postmortem_verdict",
+        "gap-report-v2",
+        "wide-cap-2000",
+        "write_gap_report_v2",
+        "write_wide_cap_2000_recall",
+        "GapReportV2",
+        "WideCap2000RecallReport",
+        "measure_wide_cap_2000_recall_for_target_route",
+    ];
+    for path in &prod_files {
+        let rel = path
+            .strip_prefix(&root)
+            .expect("strip root")
+            .to_string_lossy()
+            .replace('\\', "/");
+        for (lineno, line) in production_code_lines(path) {
+            for pat in forbidden_rust_tokens {
+                assert!(
+                    !line.contains(pat),
+                    "Cut-2 lock-out: retired symbol/artifact '{pat}' must remain deleted from production src ({rel}:{lineno}: {line})"
+                );
+            }
+        }
+    }
+
+    // 2. Cut-2 C1-C7 Python lock-out: unified scripts exist and have ZERO legacy checkpoint
+    //    synthesis or hardcoded PropAMM maker pool tables.
+    let cut2_scripts = [
+        "scripts/checkpoint-audit.py",
+        "scripts/competitor_classifier.py",
+        "scripts/compare_runs.py",
+        "scripts/reth_exporter.py",
+    ];
+    let forbidden_py_tokens = [
+        "synthesize_legacy_checkpoints",
+        "KNOWN_PROPAMM_POOL_TO_MAKER",
+    ];
+    for rel in cut2_scripts {
+        let script_path = root.join(rel);
+        assert!(
+            script_path.is_file(),
+            "Cut-2 lock-out: required unified script missing: {rel}"
+        );
+        let text = fs::read_to_string(&script_path)
+            .unwrap_or_else(|e| panic!("read {rel}: {e}"));
+        for pat in forbidden_py_tokens {
+            assert!(
+                !text.contains(pat),
+                "Cut-2 lock-out: retired '{pat}' must remain deleted from {rel}"
+            );
+        }
+    }
+
+    // 3. Cut-2 C5/C6 lock-out: deleted legacy comparison/accounting scripts remain absent.
+    for deleted_script in [
+        "scripts/tape-ab-compare.sh",
+        "scripts/audit-live-run-accounting.mjs",
+        "scripts/census-gap.sh",
+    ] {
+        assert!(
+            !root.join(deleted_script).exists(),
+            "Cut-2 lock-out: retired legacy script MUST remain physically deleted: {deleted_script}"
+        );
+    }
+
+    // 4. Cut-2 Section 7 singleton `canonical_pools` preservation lock-out.
+    let boot_joined: String = production_code_lines(&root.join("crates/mev-bin/src/bootstrap.rs"))
+        .iter()
+        .map(|(_, l)| l.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        boot_joined.contains("StaticTopology::build_with_pool_ids("),
+        "Cut-2 Section 7 lock-out: bootstrap.rs must preserve pool_id_by_edge_id via StaticTopology::build_with_pool_ids"
+    );
+    let eval_joined: String = production_code_lines(&root.join("crates/mev-core/src/evaluator.rs"))
+        .iter()
+        .map(|(_, l)| l.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        eval_joined.contains("build_canonical_pools_for_edges("),
+        "Cut-2 Section 7 lock-out: evaluator.rs must format singleton canonical_pools via build_canonical_pools_for_edges"
+    );
 }

@@ -397,10 +397,6 @@ pub struct FlightEvalPayload {
     pub winning_wave: Option<FlightEvalWinningWave>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub onchain_winner_tx: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub postmortem_verdict: Option<String>,
 }
 
 /// Fixed-layout event transmitted from hot threads to the background IO writer.
@@ -1435,8 +1431,6 @@ mod tests {
                 edge_ids: vec!["edge-a".to_string(), "edge-b".to_string()],
             }),
             error_message: None,
-            onchain_winner_tx: None,
-            postmortem_verdict: Some("LOSS_QUARANTINED_POOL".to_string()),
         };
 
         assert!(h.record_eval_event(
@@ -1463,7 +1457,6 @@ mod tests {
         assert!(json_str.contains("winningWave"));
         assert!(json_str.contains("diagnostics"));
         assert!(json_str.contains("round2Funnel"));
-        assert!(json_str.contains("LOSS_QUARANTINED_POOL"));
         let roundtripped: FlightEvalPayload = serde_json::from_slice(&events[0].payload).unwrap();
         assert_eq!(roundtripped, eval_payload);
         let _ = fs::remove_dir_all(&dir);

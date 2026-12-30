@@ -977,11 +977,22 @@ pub fn build_ready_topology_bundle(
         })
         .collect();
 
-    let static_topology = StaticTopology::build(
+    let mut pool_id_by_edge_id: BTreeMap<String, String> = BTreeMap::new();
+    for m in &edge_meta {
+        if let Some(ref pid) = m.pool_id {
+            let trimmed = pid.trim();
+            if !trimmed.is_empty() {
+                pool_id_by_edge_id.insert(m.edge_id.clone(), trimmed.to_ascii_lowercase());
+            }
+        }
+    }
+
+    let static_topology = StaticTopology::build_with_pool_ids(
         1,
         pkg.release.source_bundle_sha256.clone(),
         runtime_input_edge_sha256,
         static_edges,
+        pool_id_by_edge_id,
     );
 
     let standby_edges_by_pool = build_state_stream_standby_edges_by_pool(

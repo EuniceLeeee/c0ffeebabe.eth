@@ -11,7 +11,7 @@
 //!   Drives `ReplayBlockFeed` + `ReplayOrderflowFeed` (`ReplayTimingMode::Wall1x`,
 //!   `RebasedWall1xClock`) through `SearcherCore` + real `UnifiedOpportunityEvaluator` +
 //!   `DryRunWaveSink` + `UnifiedTelemetrySink` into a temp `run_dir`, verifying
-//!   `verify_run_artifacts_manifest(run_dir)` PASS, `gap-report-v2.json` PASS, real host
+//!   `verify_run_artifacts_manifest(run_dir)` PASS, real host
 //!   `latency.py` PASS, real host `C08` (`abc-journal + abc-live + abc-perf` + Node 26
 //!   `node:sqlite`) PASS, latency quantiles (`p50/p90/max`), and 4-metric bid dominance.
 //!
@@ -2679,15 +2679,12 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
     assert_eq!(summary.block_events_processed, 2);
     assert!(summary.static_topology_ptr_reused_all);
 
-    // Emit gap-report-v2.json cleanly after ordered shutdown (updates manifest atomically!).
-    let gap_report = telemetry.write_gap_report_v2(26_708_697, 26_708_720, 2, 0, 0, 0)?;
-    gap_report.verify_stage0_invariants()?;
-    assert!(run_dir.join("gap-report-v2.json").is_file());
-
     // 1. Verify `run-artifacts-manifest.json` fail-closed!
     let verified_manifest = verify_run_artifacts_manifest(&run_dir)?;
     assert!(!verified_manifest.had_gap);
     assert!(verified_manifest.flush_errors.is_empty());
+    assert!(!run_dir.join("gap-report-v2.json").exists());
+    assert!(!run_dir.join("wide-cap-2000-recall.json").exists());
 
     // Compute 4-metric dominance AND exact target-route vs alternative-higher-net breakdown
     // across ALL 4/4 evaluated State-Stream frames (`G-04`)!
@@ -2972,7 +2969,6 @@ try {
     println!("  orderflow_processed      = {}", summary.orderflow_events_processed);
     println!("  ss_frames_evaluated      = {}", ss_records.len());
     println!("  manifest_verified        = PASS (had_gap={}, sqlite_rows={})", verified_manifest.had_gap, verified_manifest.flight_recorder_sqlite.row_count);
-    println!("  gap_report_v2            = PASS");
     println!("  eval_latency_ms          = p50={}ms p90={}ms max={}ms", p50_ms, p90_ms, max_ms);
     println!("  latency_py               = {}", lat_json_str.trim());
     println!("  c08_node_sqlite          = {c08_stdout}");
@@ -3584,9 +3580,9 @@ async fn stage5_6_gate_b_wall1x_async_shared_evaluator_parity() -> Result<(), St
                     .await?
             };
 
-            let gap_report = telemetry.write_gap_report_v2(26_708_697, 26_708_720, 2, 0, 0, 0)?;
-            gap_report.verify_stage0_invariants()?;
             let verified_manifest = verify_run_artifacts_manifest(&run_dir)?;
+            assert!(!run_dir.join("gap-report-v2.json").exists());
+            assert!(!run_dir.join("wide-cap-2000-recall.json").exists());
 
             let latency_py = Path::new(WAVE_ABC_TESTS_DIR).join("latency.py");
             let lat_out = Command::new("python3")

@@ -131,6 +131,9 @@ pub struct StaticTopology {
     pub edge_index_by_id: BTreeMap<String, usize>,
     pub edges_by_pool: BTreeMap<Address, Vec<usize>>,
     pub standby_edge_ids: BTreeSet<String>,
+    /// Optional singleton pool identifiers (`pool_id`, trimmed & lowercased) keyed by `edge_id`
+    /// for multi-pool singleton contracts (UniV4 PoolManager, Balancer Vault, Ekubo Core).
+    pub pool_id_by_edge_id: BTreeMap<String, String>,
 }
 
 impl StaticTopology {
@@ -139,6 +142,22 @@ impl StaticTopology {
         l1_family_fingerprint: impl Into<String>,
         runtime_input_edge_sha256: B256,
         edges: Vec<StaticEdgeRecord>,
+    ) -> Arc<Self> {
+        Self::build_with_pool_ids(
+            chain_id,
+            l1_family_fingerprint,
+            runtime_input_edge_sha256,
+            edges,
+            BTreeMap::new(),
+        )
+    }
+
+    pub fn build_with_pool_ids(
+        chain_id: u64,
+        l1_family_fingerprint: impl Into<String>,
+        runtime_input_edge_sha256: B256,
+        edges: Vec<StaticEdgeRecord>,
+        pool_id_by_edge_id: BTreeMap<String, String>,
     ) -> Arc<Self> {
         let mut edge_index_by_id = BTreeMap::new();
         let mut edges_by_pool: BTreeMap<Address, Vec<usize>> = BTreeMap::new();
@@ -150,6 +169,17 @@ impl StaticTopology {
                 standby_edge_ids.insert(edge.edge_id.clone());
             }
         }
+        let normalized_pool_ids: BTreeMap<String, String> = pool_id_by_edge_id
+            .into_iter()
+            .filter_map(|(edge_id, pid)| {
+                let trimmed = pid.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some((edge_id, trimmed.to_ascii_lowercase()))
+                }
+            })
+            .collect();
         Arc::new(Self {
             chain_id,
             l1_family_fingerprint: l1_family_fingerprint.into(),
@@ -158,7 +188,12 @@ impl StaticTopology {
             edge_index_by_id,
             edges_by_pool,
             standby_edge_ids,
+            pool_id_by_edge_id: normalized_pool_ids,
         })
+    }
+
+    pub fn pool_id_for_edge(&self, edge_id: &str) -> Option<&str> {
+        self.pool_id_by_edge_id.get(edge_id).map(String::as_str)
     }
 
     pub fn edge_count(&self) -> usize {

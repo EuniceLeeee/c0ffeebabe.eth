@@ -1053,7 +1053,7 @@ fn spawn_mock_loopback_reth_rpc(
 }
 
 #[test]
-fn wave_r4_replay_writes_all_eight_owned_artifacts_gap_report_and_verified_manifest_and_broadcast_gates() {
+fn wave_r4_replay_writes_owned_artifacts_and_verified_manifest_and_broadcast_gates() {
     let fixture_dir = unique_temp_dir("cut1_replay_journal_src");
     let journal_path = fixture_dir.join(INPUT_JOURNAL_FILENAME);
     let base_wall_ms: u64 = 1_766_620_000_000;
@@ -1197,6 +1197,8 @@ fn wave_r4_replay_writes_all_eight_owned_artifacts_gap_report_and_verified_manif
         }
         assert!(!dir.join("orderflow-journal").exists());
         assert!(!dir.join("routes.jsonl.lock").exists());
+        assert!(!dir.join("gap-report-v2.json").exists());
+        assert!(!dir.join("wide-cap-2000-recall.json").exists());
 
         // Manifest MUST verify cleanly fail-closed!
         let manifest = verify_run_artifacts_manifest(&dir)

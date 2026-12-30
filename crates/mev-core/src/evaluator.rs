@@ -55,7 +55,7 @@ use mev_contracts::{
     RecordedEnumCandidateFact, RecordedEvaluationFacts, RecordedR2QuoteFact, RuntimeClock,
     SourceExecutionProfile, SourceExecutionProfileTable, StreamFrameSnapshot, StreamWeightConfig,
     SubmissionContext, WaveChannelKind, WaveDisposition, WaveDispositionKind,
-    DEFAULT_STREAM_WEIGHT, EXEC_LANE_DEEP_TAIL, EXEC_LANE_FAST_PATH,
+    EXEC_LANE_DEEP_TAIL, EXEC_LANE_FAST_PATH,
 };
 use mev_graph_enum::closure::{default_pure_three_hop_floor, default_pure_two_hop_floor};
 use mev_graph_enum::econ_rules::{
@@ -159,7 +159,6 @@ use crate::telemetry::{
     format_utc_iso8601_ms, new_run_uuid, FrameCompletionRecord, PendingProfitableFrame,
     StateStreamEvalOutcome, StateStreamLogRecord, StateStreamShadowExtras,
     StateStreamShadowRecord, UnifiedTelemetrySink,
-    WideCapMatchedFrame, WideCapNonAdaptedEntry, WideCapRecallOpportunity,
 };
 use crate::touch::refresh_index::{block_transfer_endpoints, RawEthLog, TouchIndex};
 
@@ -3738,36 +3737,11 @@ pub struct OnchainWinReceiptProof {
     pub included_block: u64,
 }
 
-/// Verified 2,000-cap enumeration replay measurement against real target route edge IDs (`G-02`).
-///
-/// `UnifiedEvaluatorMetrics` ONLY emits `wide_cap_replayed = true` and numeric 1-based ranks when
-/// a real 2,000-cap replay actually ran and registered a [`WideCapReplayMeasurement`] via
-/// [`UnifiedEvaluatorMetrics::record_wide_cap_replay`].
-#[derive(Debug, Clone, PartialEq)]
-pub struct WideCapReplayMeasurement {
-    /// Real on-chain target transaction hash (NEVER synthesized from stream/seq/task_id!).
-    pub target_tx_hash: B256,
-    pub target_tx_index: u32,
-    pub target_edge_ids: Vec<String>,
-    pub rank_in_2000: Option<u32>,
-    pub dfs_rank_in_2000: Option<u32>,
-    pub rank_in_112: Option<u32>,
-    pub in_bucket_rank: Option<u32>,
-    pub seat_in_28: Option<u32>,
-    pub spread_bps: Option<f64>,
-    pub used_frozen_closure: bool,
-    pub total_candidates: u32,
-    pub r2_all_prop_amm_legs_valid: bool,
-    pub enum_table_all_prop_amm_legs_admitted: bool,
-}
-
 /// Honest structured summary of locally evaluated tasks (`G-01`).
 ///
 /// Hard honesty invariants (`G-01`):
 /// - `local_evaluated_tasks` counts ONLY non-cancelled tasks evaluated locally — NEVER the
-///   denominator of all on-chain atomic opportunities! True `gap-report-v2.json` requires an
-///   explicit external on-chain atomic opportunity denominator via
-///   [`UnifiedEvaluatorMetrics::build_gap_report_inputs_with_onchain_denominator`].
+///   denominator of all on-chain atomic opportunities!
 /// - `dry_run_signed_ready_count` is strictly separated from `submitted_live_count` and
 ///   `onchain_we_won_count`: `DryRunSignedReady` NEVER counts as `WE_WON` or live-submitted!
 /// - `onchain_we_won_count` is `0` unless backed by an actual on-chain tx receipt proof!
@@ -3788,40 +3762,6 @@ pub struct EvaluatorGapReportSummary {
     pub scan_wall_ms: u64,
     pub first_block: Option<u64>,
     pub last_block: Option<u64>,
-}
-
-fn wei_to_ueth(wei: U256) -> f64 {
-    // 1 uETH = 1e12 wei; divide in integer space first for precision without overflow.
-    let micro_units = wei / U256::from(1_000_000_000u64); // 1e9 wei = 0.001 uETH
-    let as_u128 = u128::try_from(micro_units).unwrap_or(u128::MAX);
-    (as_u128 as f64) / 1_000.0
-}
-
-fn is_unresolved_or_non_adapted_outcome(rec: &UnifiedEvalRecord) -> bool {
-    if rec.cancelled {
-        return true;
-    }
-    let lbl = rec.outcome_label.as_str();
-    lbl == "empty_topology"
-        || lbl == "no_route_compiler"
-        || lbl == "stale_committed_bundle"
-        || lbl == "quote_expired"
-        || lbl == "invalid_quote_expiry"
-        || lbl == "claim_no_provider"
-        || lbl == "claim_unmatched"
-        || lbl == "victim_raw_tx_decode_failed"
-        || lbl == "victim_raw_tx_empty"
-        || lbl == "victim_reverted"
-        || lbl == "victim_no_touched_edges"
-        || lbl == "victim_r1_failed"
-        || lbl == "victim_r2_no_quotes"
-        || lbl == "victim_hint_only_no_r1_exec"
-        || lbl.starts_with("victim_tx_invalid:")
-        || lbl.starts_with("cancelled_")
-        || lbl.starts_with("hot_pool_rejected:")
-        || lbl.starts_with("victim_hint_")
-        || lbl.starts_with("victim_servo_")
-        || lbl.starts_with("victim_mev_share_")
 }
 
 /// Thread-safe metrics accumulator for [`UnifiedOpportunityEvaluator`].
@@ -3857,7 +3797,6 @@ pub struct UnifiedEvaluatorMetrics {
     stage_timings: Mutex<VecDeque<EvaluatorStageTimingRecord>>,
     signed_tx_hashes_by_task_id: Mutex<HashMap<u64, B256>>,
     onchain_win_receipts_by_task_id: Mutex<HashMap<u64, OnchainWinReceiptProof>>,
-    wide_cap_replays_by_task_id: Mutex<HashMap<u64, WideCapReplayMeasurement>>,
 }
 
 impl UnifiedEvaluatorMetrics {
@@ -3912,15 +3851,6 @@ impl UnifiedEvaluatorMetrics {
                     included_block,
                 },
             );
-    }
-
-    /// Registers a real 2,000-cap enumeration replay measurement against true target route edge
-    /// IDs for `task_id` (`G-02`).
-    pub fn record_wide_cap_replay(&self, task_id: u64, measurement: WideCapReplayMeasurement) {
-        self.wide_cap_replays_by_task_id
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .insert(task_id, measurement);
     }
 
     /// Computes honest structured summary counters from all evaluated task records (`G-01`).
@@ -4010,381 +3940,48 @@ impl UnifiedEvaluatorMetrics {
             .max(self.submitted_live_total.load(Ordering::Relaxed));
         summary
     }
+}
 
-    /// Returns `(external_onchain_atomic_denominator, submitted_live_count, onchain_we_won_count)`
-    /// for true `gap-report-v2.json` generation (`G-01`).
-    ///
-    /// Requires an explicit externally measured on-chain atomic opportunity denominator; NEVER
-    /// substitutes `local_evaluated_tasks` for the on-chain opportunity universe, and NEVER counts
-    /// `DryRunSignedReady` as `submitted_live_count` or `onchain_we_won_count`!
-    pub fn build_gap_report_inputs_with_onchain_denominator(
-        &self,
-        external_onchain_atomic_denominator: u64,
-    ) -> (u64, u64, u64) {
-        let s = self.gap_report_summary();
-        (
-            external_onchain_atomic_denominator,
-            s.submitted_live_count,
-            s.onchain_we_won_count,
-        )
-    }
-
-    /// Returns `(0, submitted_live_count, onchain_we_won_count)` when no external on-chain atomic
-    /// opportunity census denominator has been supplied (`G-01`).
-    ///
-    /// NEVER claims `local_evaluated_tasks` as the on-chain atomic denominator and NEVER counts
-    /// `DryRunSignedReady` as `WE_WON`! Use [`Self::build_gap_report_inputs_with_onchain_denominator`]
-    /// with a real external on-chain opportunity census for formal `gap-report-v2.json`.
-    pub fn build_gap_report_inputs(&self) -> (u64, u64, u64) {
-        self.build_gap_report_inputs_with_onchain_denominator(0)
-    }
-
-    /// Builds honest `(opportunities, non_adapted_or_unresolved)` for `wide-cap-2000-recall.json` (`G-02`).
-    ///
-    /// Hard honesty invariants (`G-02`):
-    /// - NEVER synthesizes a fake `tx_hash` from `(stream, block, seq, task_id)`!
-    /// - NEVER hardcodes `rank_in_2000 = 1`, `dfs_rank_in_2000 = 1`, `rank_in_112 = 1`,
-    ///   `in_bucket_rank = 1`, or `seat_in_28 = 1`!
-    /// - NEVER emits `wide_cap_replayed = true` unless an actual 2,000-cap enumeration replay
-    ///   measurement was registered via [`Self::record_wide_cap_replay`]! When un-replayed, emits
-    ///   `wide_cap_replayed = false` and `None` for all unmeasured ranks!
-    /// - NEVER marks `DryRunSignedReady` as `submitted = true` or `WE_WON`!
-    pub fn build_wide_cap_recall_inputs(
-        &self,
-    ) -> (Vec<WideCapRecallOpportunity>, Vec<WideCapNonAdaptedEntry>) {
-        let records = self.snapshot_records();
-        let signed_hashes = self
-            .signed_tx_hashes_by_task_id
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let receipts = self
-            .onchain_win_receipts_by_task_id
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-        let replays = self
-            .wide_cap_replays_by_task_id
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .clone();
-
-        let mut frames_per_block: HashMap<u64, u64> = HashMap::new();
-        for rec in &records {
-            *frames_per_block.entry(rec.target_block).or_insert(0) += 1;
-        }
-        let mut opportunities = Vec::new();
-        let mut non_adapted = Vec::new();
-        for rec in &records {
-            let replay = replays.get(&rec.task_id);
-            let tx_hash = if let Some(r) = replay {
-                format!("{:#x}", r.target_tx_hash)
-            } else if let Some(rcpt) = receipts.get(&rec.task_id) {
-                format!("{:#x}", rcpt.tx_hash)
-            } else if let Some(h) = signed_hashes.get(&rec.task_id) {
-                format!("{h:#x}")
-            } else {
-                String::new()
-            };
-
-            if is_unresolved_or_non_adapted_outcome(rec) {
-                non_adapted.push(WideCapNonAdaptedEntry {
-                    block_number: rec.target_block,
-                    tx_hash,
-                    reason: rec.outcome_label.clone(),
-                    total_builder_payment_ueth: 0.0,
-                });
-                continue;
-            }
-            let live_submitted = rec.profitable
-                && matches!(rec.disposition_kind, Some(WaveDispositionKind::Submitted));
-            let dry_run_ready = rec.profitable
-                && matches!(
-                    rec.disposition_kind,
-                    Some(WaveDispositionKind::DryRunSignedReady)
-                );
-            let onchain_we_won = live_submitted && receipts.contains_key(&rec.task_id);
-
-            let gap_verdict = if onchain_we_won {
-                "WE_WON"
-            } else if live_submitted {
-                "SUBMITTED_UNCONFIRMED"
-            } else if dry_run_ready {
-                "DRY_RUN_SIGNED_READY"
-            } else if rec.sized_cycle_count > 0 {
-                "LOSS_NO_POSITIVE_EV"
-            } else if replay.is_some() {
-                "LOSS_FILTERED_OR_TIMEOUT"
-            } else {
-                "UNVERIFIED_NOT_WIDE_CAP_REPLAYED"
-            };
-            let pipeline_stage_verdict = if onchain_we_won {
-                "WE_WON"
-            } else if live_submitted {
-                "SUBMITTED_UNCONFIRMED"
-            } else if dry_run_ready {
-                "DRY_RUN_SIGNED_READY"
-            } else if rec.sized_cycle_count > 0 {
-                "SIMULATED_NOT_PROFITABLE"
-            } else if replay.is_none() {
-                "UNVERIFIED_NOT_REPLAYED"
-            } else if rec.enum_cycles_found > 0 {
-                "SEAT_CAP_FILTERED"
-            } else {
-                "ENUM_CANDIDATE_DIRECTION_MISS"
-            };
-
-            let bid_ueth = wei_to_ueth(rec.coinbase_bid_wei);
-            let evaluated_frames_in_block = frames_per_block
-                .get(&rec.target_block)
-                .copied()
-                .unwrap_or(1);
-            let mut blockers = Vec::new();
-            if !onchain_we_won && !rec.outcome_label.is_empty() {
-                blockers.push(rec.outcome_label.clone());
-            }
-            if replay.is_none() {
-                blockers.push("wide_cap_2000_not_replayed".to_string());
-            }
-
-            let (
-                tx_index,
-                directional_legs_count,
-                rank_in_2000,
-                dfs_rank_in_2000,
-                rank_in_112,
-                in_bucket_rank,
-                seat_in_28,
-                spread_bps,
-                r2_all_prop_amm_legs_valid,
-                enum_table_all_prop_amm_legs_admitted,
-                wide_cap_replayed,
-                wide_cap_used_frozen_closure,
-                wide_cap_total_candidates,
-            ) = if let Some(r) = replay {
-                (
-                    r.target_tx_index,
-                    u32::try_from(r.target_edge_ids.len()).unwrap_or(0),
-                    r.rank_in_2000,
-                    r.dfs_rank_in_2000,
-                    r.rank_in_112,
-                    r.in_bucket_rank,
-                    r.seat_in_28,
-                    r.spread_bps,
-                    r.r2_all_prop_amm_legs_valid,
-                    r.enum_table_all_prop_amm_legs_admitted,
-                    true,
-                    r.used_frozen_closure,
-                    r.total_candidates,
-                )
-            } else {
-                (
-                    0,
-                    u32::try_from(rec.winning_edge_ids.len()).unwrap_or(0),
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    false,
-                    false,
-                    false,
-                    false,
-                    0,
-                )
-            };
-
-            opportunities.push(WideCapRecallOpportunity {
-                block_number: rec.target_block,
-                tx_hash,
-                tx_index,
-                block_builder: rec.stream_name.clone(),
-                total_builder_payment_wei: rec.coinbase_bid_wei.to_string(),
-                total_builder_payment_ueth: bid_ueth,
-                gap_verdict: gap_verdict.to_string(),
-                pipeline_stage_verdict: pipeline_stage_verdict.to_string(),
-                pipeline_stage_detail: rec.outcome_label.clone(),
-                directional_legs_count,
-                evaluated_frames_in_block,
-                matched_frame: Some(WideCapMatchedFrame {
-                    stream_name: rec.stream_name.clone(),
-                    connection_epoch: 1,
-                    seq: rec.seq,
-                    same_builder_stream: rec.source == OpportunitySource::StateStream,
-                    eval_outcome: rec.outcome_label.clone(),
-                    eval_ms: rec.eval_ms as f64,
-                    used_frozen_closure: wide_cap_used_frozen_closure,
-                }),
-                rank_in_2000,
-                dfs_rank_in_2000,
-                rank_in_112,
-                in_bucket_rank,
-                seat_in_28,
-                spread_bps,
-                r2_all_prop_amm_legs_valid,
-                enum_table_all_prop_amm_legs_admitted,
-                r3a_executed: rec.sized_cycle_count > 0,
-                r3a_pos_gross: !rec.gross_profit_wei.is_zero(),
-                r3a_pos_est_net: !rec.net_profit_wei.is_zero(),
-                submitted: live_submitted,
-                our_bid_wei: rec.coinbase_bid_wei.to_string(),
-                wide_cap_replayed,
-                wide_cap_used_frozen_closure,
-                wide_cap_total_candidates,
-                blockers,
-            });
-        }
-        (opportunities, non_adapted)
+/// Formats a canonical pool identifier aligned with `scripts/competitor_classifier.py`:
+/// - Singleton pools with a non-empty `pool_id` (UniV4 PoolManager, Balancer Vault, Ekubo Core):
+///   `"<pool_address>:<pool_id>"` (trimmed, lowercased).
+/// - Dedicated single-pool contracts (`pool_id` absent or empty): `"<pool_address>"`.
+fn format_canonical_pool_identifier(pool_addr: Address, pool_id: Option<&str>) -> String {
+    if let Some(pid) = pool_id.map(str::trim).filter(|s| !s.is_empty()) {
+        format!("{pool_addr:#x}:{}", pid.to_ascii_lowercase())
+    } else {
+        format!("{pool_addr:#x}")
     }
 }
 
-/// Runs a genuine 2,000-cap enumeration + 112/28 seat-selection replay against a real target
-/// on-chain directed route `target_edge_ids` and records its true 1-based ranks (`G-02`).
-#[allow(clippy::too_many_arguments)]
-pub fn measure_wide_cap_2000_recall_for_target_route(
-    table: &UnifiedEnumTable,
-    overlay_input: &FrameOverlayInput,
-    funding_tokens: &[Address],
-    weth_address: Address,
-    target_tx_hash: B256,
-    target_tx_index: u32,
-    target_edge_ids: &[String],
-    min_spread_bps: f64,
-    max_hops: usize,
-    threads: u32,
-    budget_ms: u64,
-    clock: &dyn RuntimeClock,
-) -> Result<WideCapReplayMeasurement, String> {
-    if target_edge_ids.len() < 2 {
-        return Err("wide-cap replay requires at least 2 target_edge_ids".to_string());
-    }
-    let ov = table.build_frame_overlay(overlay_input)?;
-    let funding_ids = table.funding_token_ids(funding_tokens);
-    let funding_empty = funding_ids.is_empty();
-    let deadline_at_ms = if budget_ms == 0 {
-        f64::INFINITY
-    } else {
-        clock.now_unix_ms().saturating_add(budget_ms) as f64
-    };
-    let required_role_mask = if !overlay_input.active_quotes.is_empty() {
-        1
-    } else {
-        3
-    };
-    let enum_res = with_flat_exec_hint(
-        FlatExecHint::new(
-            ComputePriorityTier::HighPriority,
-            ComputeStage::Enum,
-            DEFAULT_STREAM_WEIGHT,
-        ),
-        || {
-            UnifiedEnumKernel::enumerate(
-                table,
-                UnifiedEnumQuery {
-                    mode: UnifiedEnumMode::OverlayAnchored {
-                        overlay: &ov,
-                        require_overlay_edge: true,
-                        required_role_mask,
-                    },
-                    funding_tokens: &funding_ids,
-                    funding_empty,
-                    min_spread_bps,
-                    max_hops,
-                    allow_repeated_pools: false,
-                    allow_repeated_tokens: false,
-                    allow_protocol_repeats: true,
-                    prefix_pruning_enabled: true,
-                    max_prefix_drawdown_bps: 500.0,
-                    max_results: Some(2_000),
-                    threads: threads.max(1),
-                    memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
-                    deadline_at_ms,
-                    cancel_flag: None,
-                    clock: Some(clock),
-                },
-            )
-        },
-    )?;
-
-    let target_key = canonical_cycle_route_key(target_edge_ids);
-    let mut rank_in_2000: Option<u32> = None;
-    let mut spread_bps: Option<f64> = None;
-    for (idx, cyc) in enum_res.cycles.iter().enumerate() {
-        if canonical_cycle_route_key(&cyc.edge_ids) == target_key {
-            rank_in_2000 = u32::try_from(idx + 1).ok();
-            spread_bps = Some(cyc.spread_bps);
-            break;
+/// Builds insertion-ordered, deduplicated canonical pool identifiers for `edge_ids`.
+///
+/// Looks up singleton `pool_id` first from [`mev_contracts::StaticTopology::pool_id_for_edge`]
+/// and falls back to [`ReadySelectorExecutionLegSession::edge_meta`] when available.
+fn build_canonical_pools_for_edges(
+    edge_ids: &[String],
+    static_topology: &mev_contracts::StaticTopology,
+    leg_session: Option<&ReadySelectorExecutionLegSession>,
+) -> Vec<String> {
+    let mut canonical_pools: Vec<String> = Vec::new();
+    let mut seen_pools: HashSet<String> = HashSet::new();
+    for eid in edge_ids {
+        if let Some(&idx) = static_topology.edge_index_by_id.get(eid) {
+            let pool_addr = static_topology.edges[idx].pool_address;
+            if !pool_addr.is_zero() {
+                let pool_id = static_topology.pool_id_for_edge(eid).or_else(|| {
+                    leg_session
+                        .and_then(|s| s.edge_meta(eid))
+                        .and_then(|m| m.pool_id.as_deref())
+                });
+                let key = format_canonical_pool_identifier(pool_addr, pool_id);
+                if seen_pools.insert(key.clone()) {
+                    canonical_pools.push(key);
+                }
+            }
         }
     }
-
-    let mut active_quote_map = HashMap::with_capacity(ov.admitted_edges.len());
-    let mut touched_instance_keys = HashSet::new();
-    for adm in &ov.admitted_edges {
-        active_quote_map.insert(adm.edge_id.clone(), (adm.amount_in, adm.amount_out));
-        if let Some(rec) = table.topology_index().get_edge(&adm.edge_id) {
-            touched_instance_keys.insert(rec.instance_key.clone());
-        }
-    }
-    let empty_rejected = HashSet::new();
-    let seat_res = UnifiedSeatSelector::select(&UnifiedSeatSelectionRequest {
-        cycles: &enum_res.cycles,
-        index: table.topology_index(),
-        active_quotes: &active_quote_map,
-        base_quotes: table.base_quotes(),
-        token_marks: table.base_marks(),
-        extra_marks: &ov.extra_marks,
-        weth_address,
-        disabled_edge_ids: &ov.effective_disabled,
-        rejected_pool_instance_keys: &empty_rejected,
-        touched_instance_keys: &touched_instance_keys,
-        incumbent_route_edge_ids: None,
-        max_cycles: 28,
-        distinct_scan_cap: 112,
-        multi_cycle_packing_enabled: true,
-        requested_fine_top_k: None,
-        use_two_sided_capacity: false, // D1-F: retired no-op (capacity & depth ranking removed)
-    });
-
-    let mut rank_in_112: Option<u32> = None;
-    let mut in_bucket_rank: Option<u32> = None;
-    for fact in &seat_res.finalized.enum_candidate_facts {
-        if canonical_cycle_route_key(&fact.edge_ids) == target_key {
-            rank_in_112 = u32::try_from(fact.merged_rank).ok();
-            in_bucket_rank = u32::try_from(fact.in_bucket_rank).ok();
-            break;
-        }
-    }
-    let mut seat_in_28: Option<u32> = None;
-    for (idx, seat) in seat_res.finalized.selected_seats.iter().enumerate() {
-        if canonical_cycle_route_key(&seat.edge_ids) == target_key {
-            seat_in_28 = u32::try_from(idx + 1).ok();
-            break;
-        }
-    }
-
-    let r2_all_valid = target_edge_ids
-        .iter()
-        .all(|eid| !ov.effective_disabled.contains(eid));
-    let enum_table_all_admitted = target_edge_ids.iter().all(|eid| {
-        active_quote_map.contains_key(eid) || table.base_quotes().contains_key(eid)
-    });
-
-    Ok(WideCapReplayMeasurement {
-        target_tx_hash,
-        target_tx_index,
-        target_edge_ids: target_edge_ids.to_vec(),
-        rank_in_2000,
-        dfs_rank_in_2000: None,
-        rank_in_112,
-        in_bucket_rank,
-        seat_in_28,
-        spread_bps,
-        used_frozen_closure: true,
-        total_candidates: u32::try_from(enum_res.cycles.len()).unwrap_or(u32::MAX),
-        r2_all_prop_amm_legs_valid: r2_all_valid,
-        enum_table_all_prop_amm_legs_admitted: enum_table_all_admitted,
-    })
+    canonical_pools
 }
 
 type EnumTableCacheKey = (u64, B256, u64);
@@ -7430,16 +7027,11 @@ impl UnifiedOpportunityEvaluator {
         let Some(ref sink) = self.telemetry_sink else {
             return;
         };
-        let mut canonical_pools: Vec<String> = Vec::new();
-        let mut seen_pools: HashSet<Address> = HashSet::new();
-        for eid in &winner.wave_candidate.edge_ids {
-            if let Some(&idx) = static_topology.edge_index_by_id.get(eid) {
-                let pool_addr = static_topology.edges[idx].pool_address;
-                if !pool_addr.is_zero() && seen_pools.insert(pool_addr) {
-                    canonical_pools.push(format!("{pool_addr:#x}"));
-                }
-            }
-        }
+        let canonical_pools = build_canonical_pools_for_edges(
+            &winner.wave_candidate.edge_ids,
+            static_topology,
+            self.leg_session.as_deref(),
+        );
         let mut packed_makers: Vec<String> = Vec::new();
         if let Some(vk_map) = venue_keys_by_edge {
             let mut seen_makers: HashSet<String> = HashSet::new();
@@ -17044,7 +16636,7 @@ mod tests {
         StartupPrefixLegSpec,
     };
     use crate::ready::{ActivationDocument, ReadyTopologyBundle, SelectorFamilyCatalog};
-    use crate::telemetry::{GapReportV2, UnifiedTelemetryConfig, WideCap2000RecallReport};
+    use crate::telemetry::UnifiedTelemetryConfig;
     use crate::touch::bindings::{
         ClaimBindingEntry, ClaimBindingStoreDocument, EdgeTouchBindingsHeader,
         EdgeTouchBindingsTable, LoadedClaimBindingStore,
@@ -18857,13 +18449,12 @@ mod tests {
         Ok(())
     }
 
-    /// Test 4 (B4): `UnifiedEvaluatorMetrics` gap-report and wide-cap-2000 recall aggregation
-    /// returns real non-zero counts matching evaluated tasks and writes schema-valid JSON reports!
+    /// Test 4 (B4): `UnifiedEvaluatorMetrics::gap_report_summary` returns honest counts that
+    /// strictly separate `DryRunSignedReady`, live `Submitted`, and receipt-backed `onchain_we_won_count`.
     #[test]
-    fn test_b4_metrics_gap_report_and_wide_cap_recall_aggregation() -> Result<(), String> {
-        let clock = Arc::new(VirtualClock::new(1_798_223_000_000));
+    fn test_b4_metrics_summary_separates_dry_run_from_onchain_wins() -> Result<(), String> {
         let metrics = UnifiedEvaluatorMetrics::default();
-        metrics.total_tasks.store(4, Ordering::Relaxed);
+        metrics.total_tasks.store(5, Ordering::Relaxed);
         metrics.cancelled_tasks.store(1, Ordering::Relaxed);
         metrics.waves_submitted.store(2, Ordering::Relaxed);
 
@@ -18957,91 +18548,50 @@ mod tests {
                 eval_ms: 1,
                 outcome_label: "cancelled_before_eval".into(),
             });
+            recs.push(UnifiedEvalRecord {
+                task_id: 5,
+                source: OpportunitySource::StateStream,
+                stream_name: "bombora".into(),
+                seq: 105,
+                parent_block: 26_708_684,
+                target_block: 26_708_685,
+                enum_cycles_found: 4,
+                selected_seat_count: 2,
+                sized_cycle_count: 2,
+                profitable: true,
+                cancelled: false,
+                gross_profit_wei: U256::from(30_000_000_000_000_000u128),
+                net_profit_wei: U256::from(5_000_000_000_000_000u128),
+                coinbase_bid_wei: U256::from(24_000_000_000_000_000u128),
+                optimal_amount_in_raw: U256::from(1_000_000_000_000_000_000u128),
+                gas_used: 200_000,
+                winning_edge_ids: vec!["e1".into(), "e2".into()],
+                disposition_kind: Some(WaveDispositionKind::Submitted),
+                eval_ms: 10,
+                outcome_label: "Submitted".into(),
+            });
         }
 
         let summary = metrics.gap_report_summary();
-        assert_eq!(summary.total_tasks, 4);
-        assert_eq!(summary.local_evaluated_tasks, 3);
+        assert_eq!(summary.total_tasks, 5);
+        assert_eq!(summary.local_evaluated_tasks, 4);
         assert_eq!(summary.cancelled_tasks, 1);
-        // G-01: DryRunSignedReady MUST NEVER count as submitted_live_count or onchain_we_won_count!
+        // G-01: DryRunSignedReady MUST NEVER count as submitted_live_count or onchain_we_won_count,
+        // and even live Submitted does NOT count as onchain_we_won_count without receipt proof!
         assert_eq!(summary.dry_run_signed_ready_count, 1);
-        assert_eq!(summary.submitted_live_count, 0);
+        assert_eq!(summary.submitted_live_count, 1);
         assert_eq!(summary.onchain_we_won_count, 0);
-        assert_eq!(summary.missed_or_non_profitable, 3);
-        assert_eq!(summary.scan_wall_ms, 67);
+        assert_eq!(summary.missed_or_non_profitable, 4);
+        assert_eq!(summary.scan_wall_ms, 77);
         assert_eq!(summary.first_block, Some(26_708_684));
         assert_eq!(summary.last_block, Some(26_708_685));
 
-        // G-01: Without external on-chain denominator, atomic_denominator is 0 (NEVER local_evaluated_tasks!).
-        let (atomic_den_unprovided, submitted_tot, won_cnt) = metrics.build_gap_report_inputs();
-        assert_eq!((atomic_den_unprovided, submitted_tot, won_cnt), (0, 0, 0));
-        let (atomic_den_ext, submitted_ext, won_ext) =
-            metrics.build_gap_report_inputs_with_onchain_denominator(50);
-        assert_eq!((atomic_den_ext, submitted_ext, won_ext), (50, 0, 0));
-
-        // G-02: Un-replayed tasks MUST emit `wide_cap_replayed = false`, `None` ranks, and NO synthetic tx_hash!
-        let (opps, non_adapted) = metrics.build_wide_cap_recall_inputs();
-        assert_eq!(opps.len(), 2, "2 adapted evaluated records (1 dry-run + 1 simulated-not-profitable)");
-        assert_eq!(non_adapted.len(), 2, "2 unresolved records (victim_reverted + cancelled)");
-        for opp in &opps {
-            assert!(!opp.wide_cap_replayed, "un-replayed task must emit wide_cap_replayed=false");
-            assert_eq!(opp.rank_in_2000, None, "un-replayed task must NEVER hardcode rank_in_2000");
-            assert_eq!(opp.dfs_rank_in_2000, None, "un-replayed task must NEVER hardcode dfs_rank_in_2000");
-            assert_eq!(opp.rank_in_112, None, "un-replayed task must NEVER hardcode rank_in_112");
-            assert_eq!(opp.in_bucket_rank, None, "un-replayed task must NEVER hardcode in_bucket_rank");
-            assert_eq!(opp.seat_in_28, None, "un-replayed task must NEVER hardcode seat_in_28");
-            assert!(!opp.submitted, "DryRunSignedReady must NEVER set submitted=true");
-            assert_ne!(opp.gap_verdict, "WE_WON", "DryRunSignedReady must NEVER claim WE_WON");
-            assert!(opp.tx_hash.is_empty(), "must NEVER synthesize fake tx_hash from stream/seq/task_id");
-        }
-        assert_eq!(opps[0].gap_verdict, "DRY_RUN_SIGNED_READY");
-
-        // End-to-end write & verify through `UnifiedTelemetrySink`!
-        let run_dir = std::env::temp_dir().join(format!(
-            "mev_eval_b4_metrics_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&run_dir);
-        let mut cfg = UnifiedTelemetryConfig::full_for_mode(
-            RunDirContract::from_run_dir(&run_dir),
-            Arc::clone(&clock) as Arc<dyn RuntimeClock>,
-            "b4-metrics-test".to_string(),
-            1,
-        );
-        cfg.enable_flight_recorder_bin = false;
-        let sink = UnifiedTelemetrySink::open_with_config(cfg)?;
-        let gap_written = sink.write_gap_report_v2(
-            summary.first_block.unwrap_or(26_708_684),
-            summary.last_block.unwrap_or(26_708_685),
-            summary.scan_wall_ms.max(1),
-            atomic_den_ext,
-            submitted_ext,
-            won_ext,
-        )?;
-        gap_written.verify_stage0_invariants()?;
-        let gap_loaded = GapReportV2::from_json_file(&run_dir.join("gap-report-v2.json"))?;
-        assert_eq!(gap_loaded.summary.atomic_denominator, 50);
-        assert_eq!(gap_loaded.summary.submitted_total, 0);
-        assert_eq!(gap_loaded.summary.we_won_count, 0);
-
-        let recall_written = sink.write_wide_cap_2000_recall(
-            None,
-            summary.first_block.unwrap_or(26_708_684),
-            summary.last_block.unwrap_or(26_708_685),
-            opps,
-            non_adapted,
-        )?;
-        assert_eq!(recall_written.totals.adapted_on_chain_prop_amm_count, 2);
-        assert_eq!(recall_written.totals.found_in_2000_count, 0);
-        assert_eq!(recall_written.totals.seated_in_28_count, 0);
-        assert_eq!(recall_written.totals.submitted_count, 0);
-        assert_eq!(recall_written.totals.non_adapted_or_unresolved_count, 2);
-        let recall_loaded =
-            WideCap2000RecallReport::from_json_file(&run_dir.join("wide-cap-2000-recall.json"))?;
-        assert_eq!(recall_loaded.totals.submitted_count, 0);
-        assert_eq!(recall_loaded.totals.found_in_2000_count, 0);
-
-        let _ = std::fs::remove_dir_all(&run_dir);
+        metrics.record_onchain_receipt_proof(5, B256::repeat_byte(0xde), 26_708_685);
+        let summary_after = metrics.gap_report_summary();
+        assert_eq!(summary_after.submitted_live_count, 1);
+        assert_eq!(summary_after.dry_run_signed_ready_count, 1);
+        assert_eq!(summary_after.onchain_we_won_count, 1);
+        assert_eq!(summary_after.missed_or_non_profitable, 3);
         Ok(())
     }
 
@@ -20866,197 +20416,169 @@ mod tests {
         Ok(())
     }
 
-    /// Test 13 (`G-01` & `G-02`): Genuine `measure_wide_cap_2000_recall_for_target_route` records
-    /// TRUE 1-based ranks (e.g. rank 2, NEVER hardcoded 1), and on-chain receipt proof is strictly
-    /// required before `onchain_we_won_count` or `"WE_WON"` increments!
+    /// Cut-2 Section 7: Singleton pools (UniV4 PoolManager, Balancer Vault, Ekubo Core) with
+    /// distinct `pool_id`s emit distinct `<pool_address>:<pool_id>` entries in `canonical_pools`
+    /// (lowercased, trimmed, insertion-ordered, deduplicated on full string), while regular pools
+    /// without `pool_id` continue to emit `<pool_address>`.
     #[test]
-    fn test_g01_g02_real_wide_cap_2000_replay_and_onchain_receipt_gating() -> Result<(), String> {
-        let clock = VirtualClock::new(1_798_235_000_000);
-        let tok_a = address!("8800000000000000000000000000000000000001");
-        let tok_b = address!("8800000000000000000000000000000000000002");
-        let pool_a1 = address!("8800000000000000000000000000000000000011");
-        let pool_a2 = address!("8800000000000000000000000000000000000012");
-        let pool_b1 = address!("8800000000000000000000000000000000000021");
-        let pool_b2 = address!("8800000000000000000000000000000000000022");
-        let one_eth = U256::from(1_000_000_000_000_000_000u128);
+    fn test_canonical_pools_formats_singleton_pool_id_and_deduplicates_preserving_order(
+    ) -> Result<(), String> {
+        let univ4_pm = address!("000000000004444c5dc75cb358380d2e3de08a90");
+        let regular_pool = address!("88e6a0c2ddd26feeb64f039a2c41296fcb3f5640");
+        let blank_pid_pool = address!("11b815efb8f581194ae79006d24e0d814b7697f6");
+        let tok_a = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let tok_b = address!("dac17f958d2ee523a2206206994597c13d831ec7");
 
-        let topo = StaticTopology::build(
+        let pid_1_upper = "  0xAAAA000000000000000000000000000000000000000000000000000000000001  ";
+        let pid_1_lower = "0xaaaa000000000000000000000000000000000000000000000000000000000001";
+        let pid_2_lower = "0xbbbb000000000000000000000000000000000000000000000000000000000002";
+
+        let mut pool_ids = BTreeMap::new();
+        pool_ids.insert("v4_pool1_fwd".to_string(), pid_1_upper.to_string());
+        pool_ids.insert("v4_pool1_rev".to_string(), pid_1_lower.to_string());
+        pool_ids.insert("v4_pool2_fwd".to_string(), pid_2_lower.to_string());
+        pool_ids.insert("blank_pid_edge".to_string(), "   ".to_string());
+
+        let topo = StaticTopology::build_with_pool_ids(
             1,
-            "g02-fp",
+            "cut2-univ4-canonical-pools-fp",
             SYNTH_PARENT_HASH,
             vec![
-                mk_static_edge("high_1", pool_a1, WETH_ADDRESS, tok_a),
-                mk_static_edge("high_2", pool_a2, tok_a, WETH_ADDRESS),
-                mk_static_edge("low_1", pool_b1, WETH_ADDRESS, tok_b),
-                mk_static_edge("low_2", pool_b2, tok_b, WETH_ADDRESS),
+                mk_static_edge("v4_pool1_fwd", univ4_pm, WETH_ADDRESS, tok_a),
+                mk_static_edge("v4_pool1_rev", univ4_pm, tok_a, WETH_ADDRESS),
+                mk_static_edge("v4_pool2_fwd", univ4_pm, tok_a, tok_b),
+                mk_static_edge("reg_pool_fwd", regular_pool, tok_b, WETH_ADDRESS),
+                mk_static_edge("reg_pool_rev", regular_pool, WETH_ADDRESS, tok_b),
+                mk_static_edge("blank_pid_edge", blank_pid_pool, WETH_ADDRESS, tok_a),
             ],
+            pool_ids,
         );
-        let mut ov = QuoteOverlay {
-            block_number: 26_708_683,
-            block_hash: SYNTH_PARENT_HASH,
-            ..QuoteOverlay::default()
+
+        let edge_ids = vec![
+            "v4_pool1_fwd".to_string(),
+            "v4_pool1_rev".to_string(), // duplicate of v4_pool1 -> must deduplicate
+            "reg_pool_fwd".to_string(),
+            "v4_pool2_fwd".to_string(), // same PoolManager, distinct pool_id -> MUST stay distinct
+            "reg_pool_rev".to_string(), // duplicate of reg_pool -> must deduplicate
+            "blank_pid_edge".to_string(), // whitespace-only pool_id -> plain address
+        ];
+
+        let expected = vec![
+            format!("{univ4_pm:#x}:{pid_1_lower}"),
+            format!("{regular_pool:#x}"),
+            format!("{univ4_pm:#x}:{pid_2_lower}"),
+            format!("{blank_pid_pool:#x}"),
+        ];
+
+        // 1. Direct helper check
+        let direct = build_canonical_pools_for_edges(&edge_ids, &topo, None);
+        assert_eq!(direct, expected);
+
+        // 2. End-to-end check through `emit_cp4_winner` -> `checkpoints.jsonl`
+        let run_dir = std::env::temp_dir().join(format!(
+            "mev_eval_cut2_canonical_pools_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&run_dir);
+        let base_ms: u64 = 1_798_500_000_000;
+        let clock = Arc::new(VirtualClock::new(base_ms));
+        let tcfg = UnifiedTelemetryConfig::minimal(
+            RunDirContract::from_run_dir(&run_dir),
+            Arc::clone(&clock) as Arc<dyn RuntimeClock>,
+        )
+        .with_is_dry_run(true)
+        .with_binary_git_sha("cut2test0001");
+        let sink = Arc::new(UnifiedTelemetrySink::open_with_config(tcfg)?);
+        let revm = Arc::new(RevmCoreInner::new_memory_only_inproc(1)?);
+        let evaluator = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig::default(),
+            revm,
+            None,
+            None,
+            None,
+        )
+        .with_telemetry_sink(Arc::clone(&sink));
+
+        let winner = SettledWaveResult {
+            kind: WaveSettlementWinnerKind::SingleCycle,
+            economics: crate::settlement::SettledWaveEconomics {
+                gross_profit_wei: U256::from(20_000_000_000_000_000u128),
+                base_gas_cost_wei: U256::from(2_000_000_000_000_000u128),
+                coinbase_bid_wei: U256::from(15_000_000_000_000_000u128),
+                expected_net_profit_wei: U256::from(3_000_000_000_000_000u128),
+            },
+            optimal_amount_in_raw: U256::from(1_000_000_000_000_000_000u128),
+            wave_candidate: WaveCandidate {
+                stream_name: "titan-eu".into(),
+                connection_epoch: 1,
+                seq: 42,
+                target_block: 26_740_001,
+                parent_block: 26_740_000,
+                head_hash: SYNTH_PARENT_HASH,
+                graph_generation: 1,
+                execution_epoch: 1,
+                logical_replacement_uuid: "uuid-cut2-v4".into(),
+                cancel_gen: 0,
+                revision: 1,
+                wave_index: 1,
+                edge_ids,
+                executor_address: BOTVM_EXECUTOR,
+                profit_token: WETH_ADDRESS,
+                gross_profit_wei: U256::from(20_000_000_000_000_000u128),
+                net_profit_wei: U256::from(3_000_000_000_000_000u128),
+                coinbase_bid_wei: U256::from(15_000_000_000_000_000u128),
+                gas_limit: 250_000,
+                max_fee_per_gas_wei: 10_000_000_000,
+                max_priority_fee_per_gas_wei: 0,
+                nonce: 0,
+                calldata: Bytes::from_static(&[0x17]),
+                pinned_venue_versions: Vec::new(),
+                shared_state_versions: Vec::new(),
+                quote_expiry_ms: base_ms + 5_000,
+                frame_deadline_ms: base_ms + 5_000,
+                received_at_ms: base_ms,
+                eval_started_at_ms: base_ms,
+            },
+            bribe_mode: crate::settlement::BribePaymentMode::CoinbaseTransfer,
+            sweep_mode: None,
+            selected_cycle_indices: vec![0],
+            packed_cycle_count: 1,
+            packed_verification: None,
+            final_sweep_verification: None,
+            on_chain_floor_payout_wei: None,
+            packed_safe_raw_swap_gas: None,
+            secondary_evaporable_refund: None,
+            chunk_count: None,
+            scale_down_bps: None,
         };
-        ov.quotes.insert(
-            "high_1".into(),
-            EdgeQuoteEntry {
-                amount_in_raw: one_eth,
-                amount_out_raw: one_eth,
-            },
+
+        evaluator.emit_cp4_winner(
+            OpportunitySource::StateStream,
+            "titan-eu",
+            26_740_001,
+            1_798_500_000,
+            42,
+            base_ms,
+            "slot0",
+            &winner,
+            winner.optimal_amount_in_raw,
+            210_000,
+            &topo,
+            None,
+            None,
+            None,
         );
-        ov.quotes.insert(
-            "high_2".into(),
-            EdgeQuoteEntry {
-                amount_in_raw: one_eth,
-                amount_out_raw: U256::from(1_100_000_000_000_000_000u128), // +10% (rank 1)
-            },
-        );
-        ov.quotes.insert(
-            "low_1".into(),
-            EdgeQuoteEntry {
-                amount_in_raw: one_eth,
-                amount_out_raw: one_eth,
-            },
-        );
-        ov.quotes.insert(
-            "low_2".into(),
-            EdgeQuoteEntry {
-                amount_in_raw: one_eth,
-                amount_out_raw: U256::from(1_030_000_000_000_000_000u128), // +3% (rank 2)
-            },
-        );
-        ov.token_to_weth_ratios
-            .insert(WETH_ADDRESS, TokenMarkRate::one());
-        ov.token_to_weth_ratios.insert(tok_a, TokenMarkRate::one());
-        ov.token_to_weth_ratios.insert(tok_b, TokenMarkRate::one());
-        let snap = BlockSnapshot {
-            execution_epoch: 1,
-            graph_generation: 1,
-            block_number: 26_708_683,
-            block_hash: SYNTH_PARENT_HASH,
-            parent_hash: B256::ZERO,
-            timestamp_sec: 1_798_217_588,
-            base_fee_per_gas_wei: 10_000_000_000,
-            next_base_fee_wei: 10_000_000_000,
-            gas_limit: 36_000_000,
-            gas_used: 18_000_000,
-            static_topology: topo,
-            quote_overlay: Arc::new(ov),
-        };
-        let table = UnifiedEnumTable::from_block_snapshot(&snap, WETH_ADDRESS, true)?;
-        let real_tx_hash = B256::repeat_byte(0xde);
-        let measurement = measure_wide_cap_2000_recall_for_target_route(
-            &table,
-            &FrameOverlayInput {
-                active_quotes: vec![
-                    EdgeQuote::new("high_1", one_eth, one_eth),
-                    EdgeQuote::new("low_1", one_eth, one_eth),
-                ],
-                passive_quotes: Vec::new(),
-                withdrawn_edge_ids: BTreeSet::new(),
-                suppressed_ever_priced_diff_edge_ids: BTreeSet::new(),
-                self_heal_disabled_edge_ids: BTreeSet::new(),
-                raw_disabled_edge_ids: BTreeSet::new(),
-                include_execution_resources: false,
-            },
-            &[WETH_ADDRESS],
-            WETH_ADDRESS,
-            real_tx_hash,
-            7,
-            &["low_1".to_string(), "low_2".to_string()],
-            1.0,
-            4,
-            2,
-            500,
-            &clock,
+        drop(evaluator);
+        drop(sink);
+
+        let rows = crate::telemetry::read_checkpoints_jsonl(
+            &run_dir.join(mev_contracts::CHECKPOINTS_JSONL_FILENAME),
         )?;
-        // Target cycle (`low_1 -> low_2`, +3%) MUST be ranked #2 behind `high_1 -> high_2` (+10%)!
-        assert_eq!(measurement.rank_in_2000, Some(2));
-        assert_eq!(measurement.rank_in_112, Some(2));
-        assert_eq!(measurement.seat_in_28, Some(2));
-        assert_eq!(measurement.total_candidates, 2);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].checkpoint, CheckpointKind::Cp4SettleBid);
+        assert_eq!(rows[0].canonical_pools.as_ref(), Some(&expected));
 
-        let metrics = UnifiedEvaluatorMetrics::default();
-        {
-            let mut recs = metrics.records.lock().unwrap_or_else(|p| p.into_inner());
-            recs.push(UnifiedEvalRecord {
-                task_id: 201,
-                source: OpportunitySource::StateStream,
-                stream_name: "bombora".into(),
-                seq: 1,
-                parent_block: 26_708_683,
-                target_block: 26_708_684,
-                enum_cycles_found: 2,
-                selected_seat_count: 2,
-                sized_cycle_count: 2,
-                profitable: true,
-                cancelled: false,
-                gross_profit_wei: U256::from(30_000_000_000_000_000u128),
-                net_profit_wei: U256::from(5_000_000_000_000_000u128),
-                coinbase_bid_wei: U256::from(24_000_000_000_000_000u128),
-                optimal_amount_in_raw: one_eth,
-                gas_used: 200_000,
-                winning_edge_ids: vec!["low_1".into(), "low_2".into()],
-                disposition_kind: Some(WaveDispositionKind::Submitted),
-                eval_ms: 15,
-                outcome_label: "Submitted".into(),
-            });
-            recs.push(UnifiedEvalRecord {
-                task_id: 202,
-                source: OpportunitySource::StateStream,
-                stream_name: "bombora".into(),
-                seq: 2,
-                parent_block: 26_708_683,
-                target_block: 26_708_684,
-                enum_cycles_found: 2,
-                selected_seat_count: 2,
-                sized_cycle_count: 2,
-                profitable: true,
-                cancelled: false,
-                gross_profit_wei: U256::from(30_000_000_000_000_000u128),
-                net_profit_wei: U256::from(5_000_000_000_000_000u128),
-                coinbase_bid_wei: U256::from(24_000_000_000_000_000u128),
-                optimal_amount_in_raw: one_eth,
-                gas_used: 200_000,
-                winning_edge_ids: vec!["low_1".into(), "low_2".into()],
-                disposition_kind: Some(WaveDispositionKind::DryRunSignedReady),
-                eval_ms: 12,
-                outcome_label: "DryRunSignedReady".into(),
-            });
-        }
-        // Before on-chain receipt proof: submitted_live_count == 1, dry_run == 1, onchain_we_won == 0!
-        let s_before = metrics.gap_report_summary();
-        assert_eq!(s_before.submitted_live_count, 1);
-        assert_eq!(s_before.dry_run_signed_ready_count, 1);
-        assert_eq!(s_before.onchain_we_won_count, 0);
-
-        // Register real on-chain receipt proof + real 2000-cap replay ONLY for task 201!
-        metrics.record_onchain_receipt_proof(201, real_tx_hash, 26_708_684);
-        metrics.record_wide_cap_replay(201, measurement);
-
-        let s_after = metrics.gap_report_summary();
-        assert_eq!(s_after.submitted_live_count, 1);
-        assert_eq!(s_after.dry_run_signed_ready_count, 1);
-        assert_eq!(s_after.onchain_we_won_count, 1);
-
-        let (opps, _) = metrics.build_wide_cap_recall_inputs();
-        assert_eq!(opps.len(), 2);
-        // Task 201: real wide-cap replay + on-chain receipt proof -> rank 2, WE_WON, real tx_hash!
-        assert!(opps[0].wide_cap_replayed);
-        assert_eq!(opps[0].rank_in_2000, Some(2));
-        assert_eq!(opps[0].rank_in_112, Some(2));
-        assert_eq!(opps[0].seat_in_28, Some(2));
-        assert_eq!(opps[0].tx_hash, format!("{real_tx_hash:#x}"));
-        assert_eq!(opps[0].gap_verdict, "WE_WON");
-        assert!(opps[0].submitted);
-
-        // Task 202: DryRunSignedReady + un-replayed -> wide_cap_replayed=false, None ranks, NOT WE_WON!
-        assert!(!opps[1].wide_cap_replayed);
-        assert_eq!(opps[1].rank_in_2000, None);
-        assert_eq!(opps[1].seat_in_28, None);
-        assert_eq!(opps[1].gap_verdict, "DRY_RUN_SIGNED_READY");
-        assert!(!opps[1].submitted);
-        assert!(opps[1].tx_hash.is_empty());
-
+        let _ = std::fs::remove_dir_all(&run_dir);
         Ok(())
     }
 

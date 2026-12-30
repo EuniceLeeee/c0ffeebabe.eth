@@ -1157,8 +1157,6 @@ pub fn bootstrap_ready_and_telemetry_with_env(
         outcome: Some("ready_bootstrapped".to_string()),
         gross_wei: None,
         net_wei: None,
-        onchain_winner_tx: None,
-        postmortem_verdict: None,
         payload_json: Some(
             serde_json::json!({
                 "event": "ready_bootstrap",
@@ -4696,11 +4694,12 @@ pub fn enrich_static_topology_with_readset_conflicts(
         added_count = added_count.saturating_add(extras.len());
         updated_edges[edge_idx].conflict_resources.extend(extras);
     }
-    let enriched = StaticTopology::build(
+    let enriched = StaticTopology::build_with_pool_ids(
         topo.chain_id,
         topo.l1_family_fingerprint.clone(),
         topo.runtime_input_edge_sha256,
         updated_edges,
+        topo.pool_id_by_edge_id.clone(),
     );
     (enriched, added_count)
 }
@@ -12296,102 +12295,6 @@ pub fn compile_and_register_prop_amm_r2_probes(
 }
 
 // ============================================================================
-// B4 + G-01/G-02: Honest `gap-report-v2.json` & `wide-cap-2000-recall.json` Aggregation
-// ============================================================================
-
-/// Honest replay gap & recall metrics (`G-01` & `G-02`):
-/// - `onchain_atomic_denominator` is strictly `0` unless an external on-chain atomic opportunity
-///   dataset is explicitly supplied — NEVER copied from `local_evaluated_tasks` (`G-01`)!
-/// - Separates `live_submitted_total`, `dry_run_signed_ready_waves`, and `verified_onchain_we_won`
-///   (`0` in dry-run/replay unless backed by real on-chain receipt proofs);
-/// - `recall_opportunities` contains ONLY real measured wide-cap-2000 replay entries from
-///   `measure_wide_cap_2000_recall_for_target_route`; when no wide-cap replay ran, BOTH
-///   `recall_opportunities` and `non_adapted_or_unresolved` are empty `Vec::new()` (zero
-///   synthetic `unverified-local-frame:...` placeholders or local bids in on-chain fields, `G-02`)!
-#[cfg(test)]
-#[derive(Debug, Clone)]
-pub struct ReplayGapAndRecallMetrics {
-    pub first_block: u64,
-    pub last_block: u64,
-    pub total_blocks: u64,
-    pub scan_wall_ms: u64,
-    pub onchain_atomic_denominator: u64,
-    pub local_evaluated_tasks: u64,
-    pub live_submitted_total: u64,
-    pub dry_run_signed_ready_waves: u64,
-    pub verified_onchain_we_won: u64,
-    pub missed_or_unwon_local_tasks: u64,
-    pub recall_opportunities: Vec<mev_core::telemetry::WideCapRecallOpportunity>,
-    pub non_adapted_or_unresolved: Vec<mev_core::telemetry::WideCapNonAdaptedEntry>,
-}
-
-/// Converts real [`mev_core::evaluator::UnifiedEvaluatorMetrics`] captured by [`UnifiedOpportunityEvaluator`] into
-/// strictly honest inputs for `UnifiedTelemetrySink::write_gap_report_v2` (`G-01`) and
-/// `UnifiedTelemetrySink::write_wide_cap_2000_recall` (`G-02`).
-#[cfg(test)]
-pub fn aggregate_replay_gap_and_recall_metrics(
-    metrics: &mev_core::evaluator::UnifiedEvaluatorMetrics,
-    configured_from_block: Option<u64>,
-    configured_to_block: Option<u64>,
-    anchor_block: u64,
-    block_events_processed: u64,
-    elapsed_wall_ms: u64,
-) -> ReplayGapAndRecallMetrics {
-    let summary = metrics.gap_report_summary();
-    // G-01: `onchain_atomic_denominator` is strictly `0` unless an external on-chain atomic
-    // opportunity census is explicitly supplied (NEVER `local_evaluated_tasks`!).
-    let (onchain_atomic_denominator, live_submitted_total, verified_onchain_we_won) =
-        metrics.build_gap_report_inputs();
-
-    // G-02: Pass ONLY genuinely measured wide-cap-2000 replay entries (where
-    // `wide_cap_replayed == true` from `measure_wide_cap_2000_recall_for_target_route`);
-    // when no on-chain recall replay ran, emit empty `Vec::new()` (honest unmeasured state,
-    // zero synthetic local stream refs or local bid values in on-chain fields!).
-    let (raw_recall_opps, raw_non_adapted) = metrics.build_wide_cap_recall_inputs();
-    let measured_recall: Vec<mev_core::telemetry::WideCapRecallOpportunity> = raw_recall_opps
-        .into_iter()
-        .filter(|opp| opp.wide_cap_replayed)
-        .collect();
-    let (recall_opportunities, non_adapted_or_unresolved) = if measured_recall.is_empty() {
-        (Vec::new(), Vec::new())
-    } else {
-        let verified_non_adapted = raw_non_adapted
-            .into_iter()
-            .filter(|e| e.tx_hash.starts_with("0x") && e.tx_hash.len() == 66)
-            .collect();
-        (measured_recall, verified_non_adapted)
-    };
-
-    let first_block = configured_from_block
-        .or(summary.first_block)
-        .unwrap_or_else(|| anchor_block.max(1));
-    let last_block = configured_to_block
-        .or(summary.last_block)
-        .unwrap_or_else(|| first_block.saturating_add(block_events_processed.saturating_sub(1)))
-        .max(first_block);
-    let total_blocks = last_block.saturating_sub(first_block).saturating_add(1);
-    let scan_wall_ms = elapsed_wall_ms.max(summary.scan_wall_ms).max(1);
-    let missed_or_unwon_local_tasks = summary
-        .local_evaluated_tasks
-        .saturating_sub(verified_onchain_we_won);
-
-    ReplayGapAndRecallMetrics {
-        first_block,
-        last_block,
-        total_blocks,
-        scan_wall_ms,
-        onchain_atomic_denominator,
-        local_evaluated_tasks: summary.local_evaluated_tasks,
-        live_submitted_total,
-        dry_run_signed_ready_waves: summary.dry_run_signed_ready_count,
-        verified_onchain_we_won,
-        missed_or_unwon_local_tasks,
-        recall_opportunities,
-        non_adapted_or_unresolved,
-    }
-}
-
-// ============================================================================
 // Unified Production Runtime Wiring (`build_production_runtime_components`)
 // ============================================================================
 
@@ -13031,8 +12934,7 @@ mod tests {
     use crate::cli::{Cli, Command};
     use crate::env_config::{resolve_live_config, resolve_replay_config, MapEnv};
     use clap::Parser;
-    use mev_contracts::{OpportunitySource, StaticEdgeRecord};
-    use mev_core::evaluator::{UnifiedEvalRecord, UnifiedEvaluatorMetrics};
+    use mev_contracts::StaticEdgeRecord;
     use mev_core::pricing::build_token_to_weth_ratios;
     use mev_core::ready::{
         ActivationDocument, ClaimInstanceRow, ReadyTopologyBundle, SelectorFamilyCatalog,
@@ -13586,244 +13488,6 @@ mod tests {
             "non-loopback Alchemy RPC MUST fail closed for L0 eth_getLogs"
         );
 
-        let _ = fs::remove_dir_all(&run_dir);
-    }
-
-    #[test]
-    fn replay_gap_and_recall_aggregation_emits_honest_g01_g02_metrics() {
-        let run_dir = make_unique_temp_dir("gap_recall");
-        let src_journal = run_dir.join("src-input-journal.zst");
-        let ij = AsyncInputJournalWriter::open_default(
-            &src_journal,
-            InputJournalHeader::new(
-                "gap-recall-src",
-                1,
-                "cut1-test",
-                "0".repeat(64),
-                "1".repeat(64),
-                "2".repeat(64),
-                1_766_620_000_000,
-                &[],
-                Vec::new(),
-            ),
-        )
-        .expect("open src input-journal");
-        ij.flush_and_close().expect("close src input-journal");
-
-        let cli = Cli::try_parse_from([
-            "mev-searcher",
-            "replay",
-            "--out-dir",
-            run_dir.to_str().expect("utf8"),
-            "--input-journal",
-            src_journal.to_str().expect("utf8"),
-            "--from-block",
-            "26708683",
-            "--to-block",
-            "26708685",
-        ])
-        .expect("parse replay args");
-        let cfg = match cli.command {
-            Command::Replay(args) => resolve_replay_config(&args, &MapEnv::default()).expect("cfg"),
-            _ => unreachable!(),
-        };
-
-        let ready_provider = SealedStage0ReadyProvider;
-        let selector_provider = WorkspaceSelectorVmProvider;
-        let boot = bootstrap_ready_and_telemetry(&cfg, &ready_provider, &selector_provider)
-            .expect("bootstrap");
-
-        let records = vec![
-            UnifiedEvalRecord {
-                task_id: 1,
-                source: OpportunitySource::StateStream,
-                stream_name: "bombora".to_string(),
-                seq: 101,
-                parent_block: 26_708_683,
-                target_block: 26_708_684,
-                enum_cycles_found: 18,
-                selected_seat_count: 6,
-                sized_cycle_count: 4,
-                profitable: true,
-                cancelled: false,
-                gross_profit_wei: U256::from(40_000_000_000_000_000u128),
-                net_profit_wei: U256::from(5_000_000_000_000_000u128),
-                coinbase_bid_wei: U256::from(34_000_000_000_000_000u128),
-                optimal_amount_in_raw: U256::from(500_000_000_000_000_000u128),
-                gas_used: 240_000,
-                winning_edge_ids: vec!["edge-a".to_string(), "edge-b".to_string()],
-                disposition_kind: Some(WaveDispositionKind::DryRunSignedReady),
-                eval_ms: 42,
-                outcome_label: "DryRunSignedReady".to_string(),
-            },
-            UnifiedEvalRecord {
-                task_id: 2,
-                source: OpportunitySource::StateStream,
-                stream_name: "titan-eu".to_string(),
-                seq: 102,
-                parent_block: 26_708_684,
-                target_block: 26_708_685,
-                enum_cycles_found: 9,
-                selected_seat_count: 3,
-                sized_cycle_count: 2,
-                profitable: false,
-                cancelled: false,
-                gross_profit_wei: U256::ZERO,
-                net_profit_wei: U256::ZERO,
-                coinbase_bid_wei: U256::ZERO,
-                optimal_amount_in_raw: U256::ZERO,
-                gas_used: 0,
-                winning_edge_ids: Vec::new(),
-                disposition_kind: None,
-                eval_ms: 27,
-                outcome_label: "not_profitable".to_string(),
-            },
-            UnifiedEvalRecord {
-                task_id: 3,
-                source: OpportunitySource::Claim,
-                stream_name: "claim".to_string(),
-                seq: 103,
-                parent_block: 26_708_684,
-                target_block: 26_708_685,
-                enum_cycles_found: 0,
-                selected_seat_count: 0,
-                sized_cycle_count: 0,
-                profitable: false,
-                cancelled: false,
-                gross_profit_wei: U256::ZERO,
-                net_profit_wei: U256::ZERO,
-                coinbase_bid_wei: U256::ZERO,
-                optimal_amount_in_raw: U256::ZERO,
-                gas_used: 0,
-                winning_edge_ids: Vec::new(),
-                disposition_kind: None,
-                eval_ms: 4,
-                outcome_label: "claim_unmatched".to_string(),
-            },
-        ];
-
-        let metrics = UnifiedEvaluatorMetrics::default();
-        {
-            let mut guard = metrics.records.lock().unwrap_or_else(|p| p.into_inner());
-            guard.extend(records);
-        }
-        let agg = aggregate_replay_gap_and_recall_metrics(
-            &metrics,
-            cfg.replay_from_block,
-            cfg.replay_to_block,
-            boot.ready_report.anchor_block,
-            2,
-            125,
-        );
-        assert_eq!(agg.first_block, 26_708_683);
-        assert_eq!(agg.last_block, 26_708_685);
-        assert_eq!(agg.total_blocks, 3);
-        assert_eq!(agg.scan_wall_ms, 125);
-        assert_eq!(agg.local_evaluated_tasks, 3);
-        // G-01: `onchain_atomic_denominator` is strictly `0` unless an external on-chain atomic
-        // opportunity dataset is supplied — NEVER copied from `local_evaluated_tasks`!
-        assert_eq!(agg.onchain_atomic_denominator, 0);
-        // G-01: DryRunSignedReady is tracked separately and NEVER counted as live submitted or we_won!
-        assert_eq!(agg.dry_run_signed_ready_waves, 1);
-        assert_eq!(agg.live_submitted_total, 0);
-        assert_eq!(agg.verified_onchain_we_won, 0);
-        assert_eq!(agg.missed_or_unwon_local_tasks, 3);
-        // G-02: Without a real 2,000-cap recall replay measurement, emit empty Vec::new() (ZERO
-        // synthetic `unverified-local-frame:...` placeholders or local stream/bid values!).
-        assert!(agg.recall_opportunities.is_empty());
-        assert!(agg.non_adapted_or_unresolved.is_empty());
-
-        let gap_report = boot
-            .telemetry
-            .write_gap_report_v2(
-                agg.first_block,
-                agg.last_block,
-                agg.scan_wall_ms,
-                agg.onchain_atomic_denominator,
-                agg.live_submitted_total,
-                agg.verified_onchain_we_won,
-            )
-            .expect("write_gap_report_v2");
-        gap_report
-            .verify_stage0_invariants()
-            .expect("gap-report-v2 Stage 0 invariants");
-        assert_eq!(
-            gap_report.summary.atomic_denominator, 0,
-            "G-01: gap-report-v2 MUST NEVER copy local_evaluated_tasks (3) into atomic_denominator"
-        );
-        assert_eq!(gap_report.summary.total_on_chain_atomic_arbs, 0);
-        assert_eq!(gap_report.summary.total_opportunities, 0);
-        assert_eq!(gap_report.summary.submitted_total, 0);
-        assert_eq!(
-            gap_report.summary.we_won_count, 0,
-            "G-01: DryRunSignedReady MUST NEVER inflate gap-report-v2 we_won_count"
-        );
-        assert_eq!(gap_report.scan_wall_ms, 125);
-
-        let recall_report = boot
-            .telemetry
-            .write_wide_cap_2000_recall(
-                boot.ready_report.package_root.as_deref(),
-                agg.first_block,
-                agg.last_block,
-                agg.recall_opportunities,
-                agg.non_adapted_or_unresolved,
-            )
-            .expect("write_wide_cap_2000_recall");
-        assert_eq!(recall_report.totals.adapted_on_chain_prop_amm_count, 0);
-        assert!(recall_report.opportunities.is_empty());
-        assert!(recall_report.non_adapted_or_unresolved.is_empty());
-        assert_eq!(recall_report.totals.found_in_2000_count, 0);
-        assert_eq!(recall_report.totals.found_in_112_count, 0);
-        assert_eq!(recall_report.totals.seated_in_28_count, 0);
-        assert_eq!(recall_report.totals.submitted_count, 0);
-        assert_eq!(recall_report.totals.non_adapted_or_unresolved_count, 0);
-
-        // G-02: Once a REAL wide-cap-2000 replay measurement is registered on `metrics` (from
-        // `measure_wide_cap_2000_recall_for_target_route`), ONLY that genuinely measured replay
-        // record is emitted (and unmeasured local records are STILL excluded!).
-        let real_tx_hash = B256::repeat_byte(0x9a);
-        metrics.record_wide_cap_replay(
-            1,
-            mev_core::evaluator::WideCapReplayMeasurement {
-                target_tx_hash: real_tx_hash,
-                target_tx_index: 7,
-                target_edge_ids: vec!["edge-a".to_string(), "edge-b".to_string()],
-                rank_in_2000: Some(14),
-                dfs_rank_in_2000: Some(14),
-                rank_in_112: Some(9),
-                in_bucket_rank: Some(2),
-                seat_in_28: Some(4),
-                spread_bps: Some(18.5),
-                used_frozen_closure: true,
-                total_candidates: 612,
-                r2_all_prop_amm_legs_valid: true,
-                enum_table_all_prop_amm_legs_admitted: true,
-            },
-        );
-        let agg_measured = aggregate_replay_gap_and_recall_metrics(
-            &metrics,
-            cfg.replay_from_block,
-            cfg.replay_to_block,
-            boot.ready_report.anchor_block,
-            2,
-            125,
-        );
-        assert_eq!(agg_measured.onchain_atomic_denominator, 0);
-        assert_eq!(agg_measured.recall_opportunities.len(), 1);
-        let measured_opp = &agg_measured.recall_opportunities[0];
-        assert!(measured_opp.wide_cap_replayed);
-        assert_eq!(measured_opp.tx_hash, format!("{real_tx_hash:#x}"));
-        assert_eq!(measured_opp.rank_in_2000, Some(14));
-        assert_eq!(measured_opp.rank_in_112, Some(9));
-        assert_eq!(measured_opp.seat_in_28, Some(4));
-        assert_eq!(measured_opp.wide_cap_total_candidates, 612);
-
-        assert!(run_dir.join("gap-report-v2.json").is_file());
-        assert!(run_dir.join("wide-cap-2000-recall.json").is_file());
-
-        // Also ensure RevmCoreInner type reference stays clean and memory-only in tests.
-        let _revm_smoke = RevmCoreInner::new_memory_only_inproc(2).expect("revm smoke");
         let _ = fs::remove_dir_all(&run_dir);
     }
 

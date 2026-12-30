@@ -9,8 +9,8 @@
 //!   with rolling SHA-256 `kind=7` integrity seals (`orderflow_journal.rs`).
 //! - `flight-recorder/index.sqlite` + `.frbin`/`.frbin.gz` (`flate2` gzip): embedded `rusqlite`
 //!   indexer matching `package-b-dryrun/flight-recorder/index.sqlite` 1:1 (`flight_sqlite.rs`).
-//! - `effective-mid-progress.json`, `routes.jsonl` (+ `.lock`), `*-shadow.jsonl`, and
-//!   `gap-report-v2.json` (`artifacts.rs`).
+//! - `effective-mid-progress.json`, `routes.jsonl` (+ `.lock`), and `*-shadow.jsonl`
+//!   (`artifacts.rs`).
 //! - Ordered 5-step Stage 6.5.4 `SIGTERM` graceful shutdown coordinator (`shutdown.rs`), leaving
 //!   all 7 outer-harness files strictly untouched.
 
@@ -57,16 +57,10 @@ use crate::state_stream_journal::disk_writer::{
 pub use artifacts::{
     assert_not_harness_owned, format_state_stream_bundle_mode_for_scale_down,
     format_state_stream_shadow_signal_id_for_scale_down, serialize_shadow_record_with_extras,
-    write_effective_mid_progress, BackrunSourceSlice, CausalTelemetrySummaryArtifact,
-    DirectionLegDiagnostics, EffectiveMidProgress, EntrySourceSlice, GapActiveFilters, GapReportV2,
-    GapRpcCallCounts, GapSummary, GapVerdictSlice, OrderflowChannelFunnelRow,
-    OrderflowFunnelSummary, OrderflowLandingDistribution, PipelineStageSlice, RouteLockOwner,
-    RouteTelemetryRecord, RoutesJsonlWriter, ShadowJsonlWriter, StateStreamShadowExtras,
-    StateStreamShadowRecord, StrategyKindSlice, WideCap2000RecallReport, WideCapMatchedFrame,
-    WideCapNonAdaptedEntry, WideCapRecallOpportunity, WideCapRecallTotals,
-    CAUSAL_TELEMETRY_SUMMARY_FILENAME, CAUSAL_TELEMETRY_SUMMARY_SCHEMA,
-    DEFAULT_LIVE_CAP_MAX_CANDIDATES, DEFAULT_LIVE_SEAT_CAP, DEFAULT_WIDE_CAP_MAX_CANDIDATES,
-    DEFAULT_WIDE_CAP_MODE, GAP_REPORT_V2_SCHEMA, WIDE_CAP_2000_RECALL_SCHEMA,
+    write_effective_mid_progress, CausalTelemetrySummaryArtifact, EffectiveMidProgress,
+    RouteLockOwner, RouteTelemetryRecord, RoutesJsonlWriter, ShadowJsonlWriter,
+    StateStreamShadowExtras, StateStreamShadowRecord, CAUSAL_TELEMETRY_SUMMARY_FILENAME,
+    CAUSAL_TELEMETRY_SUMMARY_SCHEMA,
 };
 pub use checkpoint_sink::{
     read_checkpoints_jsonl, CheckpointAuditSink, CHECKPOINT_SINK_CHANNEL_CAPACITY,
@@ -1704,8 +1698,6 @@ impl UnifiedTelemetrySink {
             outcome: None,
             gross_wei: None,
             net_wei: None,
-            onchain_winner_tx: None,
-            postmortem_verdict: None,
             payload_json: Some(format!(
                 "{{\"connectionEpoch\":{}}}",
                 snap.connection_epoch
@@ -1930,8 +1922,6 @@ impl UnifiedTelemetrySink {
                 outcome: Some(outcome_str.to_string()),
                 gross_wei: None,
                 net_wei: None,
-                onchain_winner_tx: None,
-                postmortem_verdict: None,
                 payload_json: Some(payload_json),
             })?;
         }
@@ -2246,67 +2236,6 @@ impl UnifiedTelemetrySink {
             writer.append_state_stream_shadow_with_extras(rec, extras)?;
         }
         Ok(())
-    }
-
-    /// Generates and atomically writes `gap-report-v2.json` inside `run_dir` (never touches harness files).
-    #[allow(clippy::too_many_arguments)]
-    pub fn write_gap_report_v2(
-        &self,
-        first_block: u64,
-        last_block: u64,
-        scan_wall_ms: u64,
-        atomic_denominator: u64,
-        submitted_total: u64,
-        we_won_count: u64,
-    ) -> Result<GapReportV2, String> {
-        let report = GapReportV2::build_from_run_artifacts(
-            &self.run_id,
-            &self.contract.run_dir,
-            &self.sqlite,
-            &self.contract.orderflow_journal_dir,
-            first_block,
-            last_block,
-            scan_wall_ms,
-            atomic_denominator,
-            submitted_total,
-            we_won_count,
-        )?;
-        let out_path = self.contract.run_dir.join("gap-report-v2.json");
-        let nonce = format!("{}-{}", std::process::id(), self.clock.now_unix_ms());
-        report.write_to_file(&self.contract.run_dir, &out_path, &nonce)?;
-        self.register_required_artifact("gap-report-v2.json");
-        self.refresh_post_shutdown_manifest_with_artifact("gap-report-v2.json")?;
-        Ok(report)
-    }
-
-    /// Generates and atomically writes `wide-cap-2000-recall.json` inside `run_dir` matching Stage 0
-    /// `wide-cap-propamm-same-frame-recall/v1` schema 1:1 (never touches harness files).
-    #[allow(clippy::too_many_arguments)]
-    pub fn write_wide_cap_2000_recall(
-        &self,
-        release_dir: Option<&Path>,
-        first_block: u64,
-        last_block: u64,
-        opportunities: Vec<WideCapRecallOpportunity>,
-        non_adapted_or_unresolved: Vec<WideCapNonAdaptedEntry>,
-    ) -> Result<WideCap2000RecallReport, String> {
-        let now_ms = self.clock.now_unix_ms();
-        let report = WideCap2000RecallReport::build(
-            &self.run_id,
-            &self.contract.run_dir,
-            release_dir,
-            format_utc_iso8601_ms(now_ms as i64),
-            first_block,
-            last_block,
-            opportunities,
-            non_adapted_or_unresolved,
-        );
-        let out_path = self.contract.run_dir.join("wide-cap-2000-recall.json");
-        let nonce = format!("{}-{now_ms}", std::process::id());
-        report.write_to_file(&self.contract.run_dir, &out_path, &nonce)?;
-        self.register_required_artifact("wide-cap-2000-recall.json");
-        self.refresh_post_shutdown_manifest_with_artifact("wide-cap-2000-recall.json")?;
-        Ok(report)
     }
 
     /// Executes the exact 5-step Stage 6.5.4 ordered shutdown sequence with caller hooks for
@@ -2984,8 +2913,6 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
                     outcome: Some(pending.log_record.outcome.as_str().to_string()),
                     gross_wei: gross,
                     net_wei: net,
-                    onchain_winner_tx: None,
-                    postmortem_verdict: None,
                     payload_json: Some(payload_json),
                 })?;
 
@@ -3128,8 +3055,6 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
                 outcome: Some(StateStreamEvalOutcome::ProfitableOpportunity.as_str().to_string()),
                 gross_wei: None,
                 net_wei: None,
-                onchain_winner_tx: None,
-                postmortem_verdict: None,
                 payload_json: Some(format!(
                     "{{\"connectionEpoch\":{},\"makerSlot\":\"{}\",\"logicalReplacementUuid\":\"{}\",\"wave\":{},\"revision\":{}}}",
                     disposition.connection_epoch,
@@ -3494,8 +3419,6 @@ mod tests {
             outcome: None,
             gross_wei: None,
             net_wei: None,
-            onchain_winner_tx: None,
-            postmortem_verdict: None,
             payload_json: Some(r#"{"connectionEpoch":1}"#.into()),
         })
         .expect("insert trace event");
