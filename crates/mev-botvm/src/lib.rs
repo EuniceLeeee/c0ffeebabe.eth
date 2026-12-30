@@ -16,6 +16,7 @@ pub mod adapters;
 pub mod amount_rounding;
 pub mod botvm_execution_optimizer;
 pub mod botvm_executor;
+pub mod chunk_compiler;
 pub mod claim_exit_planner;
 pub mod compiler;
 pub mod constants;
@@ -48,6 +49,15 @@ pub use botvm_executor::{
     fork_botvm_runtime_receipt_from_json, load_botvm_runtime_code_from_path,
     patch_botvm_runtime_artifact_json, run_final_sim_with_lowering, BotVmRuntimeCode,
     BotVmSimulationResult, FinalSimLoweringMode, FinalSimLoweringOutcome, ForkBotVmRuntimeReceipt,
+};
+pub use chunk_compiler::{
+    build_chunked_execution_leg, compile_chunked_cycle_execution,
+    compile_chunked_cycle_execution_with_mode, compile_chunked_cycle_from_legs,
+    extract_cycle_legs_from_compiler, splice_abi_dynamic_bytes_param,
+    split_amount_exact_conservation, try_build_hoisted_chunked_execution_leg,
+    try_decompose_leading_push_transfer, ChunkCompileMode, CompiledChunkedCycle,
+    ExtractedCycleLegs, InlineCallTemplate, InlineReturnFloor, PushTransferDecomposition,
+    MAX_BLACKBOX_CHUNKS, MIN_BLACKBOX_CHUNKS,
 };
 pub use claim_exit_planner::{
     assemble_claim_execution_plan, build_claim_exit_plan, exit_edges_from_block_snapshot,

@@ -21,10 +21,19 @@
 
 #![forbid(unsafe_code)]
 
+pub mod chunk_probe;
 pub mod claim;
 pub mod r3a;
 
 use alloy_primitives::U256;
+
+pub use chunk_probe::{
+    optimize_blackbox_chunked_cycle, settle_chunked_cycle_winner, signed_net_profit_wei,
+    simulate_chunked_calldata_on_revm, BlackBoxChunkConfig, BlackBoxChunkProbeInput,
+    ChunkProbeSimResult, ChunkedCycleWinner, RevmChunkSimContext, SettledChunkedCycle,
+    DEFAULT_BLACKBOX_CHUNK_MAX_CHUNKS, DEFAULT_BLACKBOX_CHUNK_MAX_GAS,
+    DEFAULT_BLACKBOX_CHUNK_MIN_GROSS_WEI, DEFAULT_BLACKBOX_CHUNK_MIN_IMPROVEMENT_WEI,
+};
 
 pub use claim::{
     evaluate_claim_opportunity, evaluate_claim_opportunity_verified,
