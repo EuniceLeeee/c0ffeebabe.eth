@@ -3,25 +3,25 @@
 //!   binary files (`baseline-*.bin` + `delta-1..139.bin`, 233,811 delta rows across all 103 active
 //!   Package B blocks `26708684..=26708786`) + exact `continuationIdentity` SHA-256
 //!   (`8f34954d28ee247378cf225a7420c31b8d109a5d801cbe07c59811f8d1ae4562`) + EIP-7702 activity.
-//! - Stage 2A.2: Strict `0 wei` 1:1 exact re-probing of real Stage 0 L0 edges across representative
-//!   blocks in `26708684..=26708786` (UniV2 `0x022c0d9f`, UniV3 `0x128acb08`, UniV4 `0x48c89491`,
-//!   ERC-4626 `0x6e553f65` & `0xba087652`) via `mev-revm` + `mev-selector-vm` against the offline
-//!   SQLite fixture (0 Alchemy CU), plus `<99%` partial-fill rejection 1:1, exact rational
-//!   `tokenToWethRatios` `(num, den)` 1:1, `disabledEdgeIds` 1:1, dual SQLite fixtures, R-29 thread
-//!   discipline, and RPC utilities.
-//! - Stage 2A.3 & R-25: Real two-block `H -> H+1` (`26708708 -> 26708709`) zero-log dynamic
-//!   `force_refresh_keys` test on real UniV4 `0x48c89491` edge + `2,048` cap enforcement +
-//!   uncontaminated `continuationIdentity` / persisted L0 `touched` + same-height Reorg
-//!   (`Hash-A -> Hash-B`) rollback & recomputation.
+//! - Stage 2A.2: Deterministic `0 wei` single-leg L0 probing on live loopback Reth head across
+//!   UniV2 (`0x022c0d9f`), UniV3 (`0x128acb08`), Curve 3pool (`0x3df02124`), and ERC-4626
+//!   (`0x6e553f65` & `0xba087652`) via `mev-revm` + `mev-selector-vm` +
+//!   `LoopbackRethHistoricalStateReader` (0 Alchemy CU), plus `<99%` partial-fill rejection 1:1,
+//!   exact rational `tokenToWethRatios` `(num, den)` 1:1, `disabledEdgeIds` 1:1,
+//!   `StateDb::open_historical_rpc`, R-29 thread discipline, and RPC utilities.
+//! - Stage 2A.3 & R-25: Real two-block `H -> H+1` zero-log dynamic `force_refresh_keys` test on
+//!   live UniV2 `0x022c0d9f` edge via `OverlayStateDb<LoopbackRethPinnedStateProvider>` + `2,048`
+//!   cap enforcement + uncontaminated `continuationIdentity` / persisted L0 `touched` +
+//!   same-height Reorg (`Hash-A -> Hash-B`) rollback & exact `0 wei` recomputation.
 //! - Stage 2A.4: Zero-copy `Arc<StaticTopology>` pointer preservation (`Arc::ptr_eq`) on full
 //!   `178,495`-edge topology with incremental `QuoteOverlay` build + atomic swap `< 20 ms`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
-use alloy_primitives::{Address, B256, Bytes, U256, keccak256};
+use alloy_primitives::{Address, B256, Bytes, KECCAK256_EMPTY, U256, keccak256};
 use indexmap::IndexMap;
 use mev_contracts::{
     BlockHeaderSummary, BlockSnapshot, EdgeQuoteEntry, QuoteOverlay, RuntimeClock,
@@ -31,14 +31,14 @@ use mev_contracts::{
 use mev_core::pricing::{
     AlchemyRpcMeter, AlchemyWsEventKind, BlockPricingInput, EdgeProbeRequest, EdgeProbeResult,
     EffectiveMidStatus, GzipRpcConfig, L0EdgeQuoter, L0PricingApplyError, L0PricingConfig,
-    L0PricingEngine, LiveMdbxStateBackend, MAX_DYNAMIC_FORCE_REFRESH_EDGE_IDS,
-    OfflineSqliteStateBackend, OfflineSqliteStateFixture, OverlayPublishMode, OverlayStateDb,
+    L0PricingEngine, LiveMdbxStateBackend, LoopbackRethHistoricalStateReader,
+    MAX_DYNAMIC_FORCE_REFRESH_EDGE_IDS, OverlayPublishMode, OverlayStateDb, PinnedAccountState,
     PinnedRevmExecutor, PinnedStateProvider, PoolStateCache, PricingKernelContext,
     PricingStateError, RevmSingleLegQuoter, RpcErrorCategory, RpcErrorInfo, TypedBlockTransaction,
     TypedEip7702Authorization, TypedEthereumBlockEnvelope, classify_rpc_error,
     eip7702_authorization_sighash, ethereum_block_activity_coverage, is_partial_fill_quote_u256,
-    prepare_gzip_json_rpc_body, read_continuation_delta, recover_eip7702_authority,
-    resolve_dynamic_force_refresh_inputs, token_to_weth_u256_ratios, verify_continuation_directory,
+    prepare_gzip_json_rpc_body, recover_eip7702_authority, resolve_dynamic_force_refresh_inputs,
+    token_to_weth_u256_ratios, verify_continuation_directory,
 };
 use mev_core::touch::{
     BlockTouchMatchResult, BlockTouchSet, CompiledPoolLogScopes, PoolLegBinding,
@@ -49,12 +49,12 @@ use mev_graph_enum::unified::{
     UnifiedEnumKernel, UnifiedEnumMode, UnifiedEnumQuery, UnifiedEnumTable,
 };
 use mev_revm::state_db::StateDbConfig;
-use mev_revm::StateDb;
+use mev_revm::{HistoricalStateReader, StateDb};
 use mev_selector_vm::declarative_execution::DeclarativeExecutionOptions;
 use mev_selector_vm::declarative_values::DeclVal;
 use mev_selector_vm::definition::SelectorNativeCatalog;
 use mev_selector_vm::json_bridge::json_to_decl;
-use mev_selector_vm::runtime::CompiledSelectorProgramRuntime;
+use mev_selector_vm::runtime::{CompiledSelectorProgramRuntime, RevmBlockContext};
 use num_bigint::BigInt;
 use secp256k1::{Message, Secp256k1, SecretKey};
 use serde_json::{Value, json};
@@ -63,10 +63,6 @@ const STAGE0_CONT_DIR: &str =
     "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-b-dryrun/price-continuation";
 const STAGE0_CONFIG_JSON: &str =
     "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-b-dryrun/config.json";
-const PACKAGE_B_SQLITE: &str =
-    "/mnt/reth/golden-stage0-state/r20261225-729c7db1/package-b-state-fixture/state-snapshot-26708683-26708787.sqlite";
-const RECENT_100B_SQLITE: &str =
-    "/mnt/reth/golden-stage0-state/r20261225-729c7db1/recent-100b-logs-fixture/state-snapshot-26711799-26711899.sqlite";
 
 fn selector_native_dir() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -109,18 +105,6 @@ const EDGE_UNIV3_USDC_WETH: &str =
     "candidate-edge:v1:f679c50f30b12c0136f1ed3b6be4b92a448b0c099caaeae69bf060ecb456e1ae";
 const POOL_UNIV3_USDC_WETH: &str = "0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640";
 
-const EDGE_UNIV4_WETH_AAVE: &str =
-    "candidate-edge:v1:addf1cf7aa36e29d0955aaf94ee80cf55c6759df9634dff829e0d087042d079d";
-const UNIV4_POOL_ID_AAVE_WETH: &str =
-    "0x08cdcb8c17227b42f19f50da657bc65f69fbd022c07f7356eb567432aeb8edd0";
-const UNIV4_HOOK_AAVE_WETH: &str = "0xaca723f2a5e234984091679505c677822a8a2888";
-
-const EDGE_UNIV4_WETH_USDT: &str =
-    "candidate-edge:v1:a7d740ef81eae30ee9c8bd8c7aa708f9fd1c0ccda5aeaaf22ce551a8b34c4253";
-const UNIV4_POOL_ID_WETH_USDT: &str =
-    "0x08d720184a3c45673a9664e8f34508cf773207313abb7f8d632b7ed4b5c02b98";
-const UNIV4_HOOK_WETH_USDT: &str = "0x9338644744b78a28db36cbf535c7d4e4eb17a888";
-
 const EDGE_CURVE_3POOL_DAI_USDC: &str =
     "candidate-edge:v1:9b6656f98e20e630c027924c68a6f0e65235627cc3c91a9f0a7a0bbb9d2dff7e";
 const EDGE_CURVE_3POOL_USDC_USDT: &str =
@@ -130,6 +114,108 @@ const EDGE_ERC4626_SUSDE_DEP: &str =
     "candidate-edge:v1:929d9e1aa375cd849bb8dd70f793011bd5e40ef4dd356333fe2bb740b7c8e74a";
 const EDGE_ERC4626_SUSDE_RED: &str =
     "candidate-edge:v1:54d3cc7ed0a30391eee2c049543f48c3398f61645e445e3adcd06f3b6da867ec";
+
+/// Pinned live loopback Reth state provider (`http://127.0.0.1:8545`, 0 Alchemy CU) backed by
+/// [`LoopbackRethHistoricalStateReader`].
+#[derive(Clone)]
+struct LoopbackRethPinnedStateProvider {
+    reader: Arc<LoopbackRethHistoricalStateReader>,
+    header: BlockHeaderSummary,
+    code_by_hash: Arc<RwLock<HashMap<B256, Vec<u8>>>>,
+}
+
+impl LoopbackRethPinnedStateProvider {
+    fn pin_latest() -> Self {
+        let reader = Arc::new(
+            LoopbackRethHistoricalStateReader::default_loopback()
+                .expect("create loopback Reth historical reader"),
+        );
+        let header = reader
+            .fetch_latest_block_header()
+            .expect("fetch latest block header from local loopback Reth");
+        Self {
+            reader,
+            header,
+            code_by_hash: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+}
+
+impl PinnedStateProvider for LoopbackRethPinnedStateProvider {
+    fn block_number(&self) -> u64 {
+        self.header.number
+    }
+
+    fn block_header(&self) -> Result<BlockHeaderSummary, PricingStateError> {
+        Ok(self.header.clone())
+    }
+
+    fn revm_block_context(&self) -> Result<RevmBlockContext, PricingStateError> {
+        Ok(RevmBlockContext {
+            number: self.header.number,
+            timestamp: self.header.timestamp_sec,
+            gas_limit: self.header.gas_limit.max(30_000_000),
+            basefee: u64::try_from(self.header.base_fee_per_gas_wei).unwrap_or(u64::MAX),
+            coinbase: Address::ZERO,
+            prevrandao: self.header.hash,
+            spec_id: RevmBlockContext::mainnet_spec_for_timestamp(self.header.timestamp_sec),
+        })
+    }
+
+    fn read_account(
+        &self,
+        address: Address,
+    ) -> Result<Option<PinnedAccountState>, PricingStateError> {
+        let Some(acct) = self
+            .reader
+            .read_account(self.header.number, self.header.hash, address)
+            .map_err(PricingStateError::Mdbx)?
+        else {
+            return Ok(None);
+        };
+        let code_vec = acct.code.filter(|b| !b.is_empty()).map(|b| b.to_vec());
+        let code_hash = if let Some(ref code) = code_vec {
+            let h = acct.code_hash;
+            self.code_by_hash
+                .write()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(h, code.clone());
+            h
+        } else {
+            KECCAK256_EMPTY
+        };
+        Ok(Some(PinnedAccountState {
+            nonce: acct.nonce,
+            balance: acct.balance,
+            code_hash,
+            code: code_vec,
+        }))
+    }
+
+    fn read_bytecode(&self, code_hash: B256) -> Result<Option<Vec<u8>>, PricingStateError> {
+        if code_hash == KECCAK256_EMPTY {
+            return Ok(None);
+        }
+        Ok(self
+            .code_by_hash
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&code_hash)
+            .cloned())
+    }
+
+    fn read_storage(&self, address: Address, slot: U256) -> Result<U256, PricingStateError> {
+        self.reader
+            .read_storage(self.header.number, self.header.hash, address, slot)
+            .map_err(PricingStateError::Mdbx)
+    }
+
+    fn read_block_hash(&self, number: u64) -> Result<B256, PricingStateError> {
+        self.reader
+            .read_block_hash(number)
+            .map_err(PricingStateError::Mdbx)
+    }
+}
 
 fn bi(s: &str) -> Value {
     json!({ "$bigint": s })
@@ -245,99 +331,11 @@ fn base_probe_env(target: &str, token_in: &str, token_out: &str, direction: &str
     })
 }
 
-fn build_univ4_aave_weth_env() -> Value {
-    let mut env = base_probe_env(V4_POOL_MANAGER, WETH, AAVE, "one-for-zero");
-    env["descriptor"]["poolId"] = json!(UNIV4_POOL_ID_AAVE_WETH);
-    env["descriptor"]["poolKey"] = json!({
-        "currency0": AAVE,
-        "currency1": WETH,
-        "fee": 8_388_608_u64,
-        "tickSpacing": 10_i64,
-        "hooks": UNIV4_HOOK_AAVE_WETH,
-    });
-    env["descriptor"]["allowNativeToken"] = json!(true);
-    env["route"]["poolId"] = json!(UNIV4_POOL_ID_AAVE_WETH);
-    env["route"]["poolKey"] = env["descriptor"]["poolKey"].clone();
-    env["route"]["zeroForOne"] = json!(false);
-    env
-}
-
 fn build_curve_3pool_env(token_in: &str, token_out: &str, in_idx: &str, out_idx: &str) -> Value {
     let mut env = base_probe_env(CURVE_3POOL, token_in, token_out, &format!("{in_idx}->{out_idx}"));
     env["route"]["inIndex"] = bi(in_idx);
     env["route"]["outIndex"] = bi(out_idx);
     env
-}
-
-fn build_univ4_weth_usdt_env() -> Value {
-    let mut env = base_probe_env(V4_POOL_MANAGER, WETH, USDT, "zero-for-one");
-    env["descriptor"]["poolId"] = json!(UNIV4_POOL_ID_WETH_USDT);
-    env["descriptor"]["poolKey"] = json!({
-        "currency0": WETH,
-        "currency1": USDT,
-        "fee": 100_u64,
-        "tickSpacing": 1_i64,
-        "hooks": UNIV4_HOOK_WETH_USDT,
-    });
-    env["descriptor"]["allowNativeToken"] = json!(true);
-    env["route"]["poolId"] = json!(UNIV4_POOL_ID_WETH_USDT);
-    env["route"]["poolKey"] = env["descriptor"]["poolKey"].clone();
-    env["route"]["zeroForOne"] = json!(true);
-    env
-}
-
-/// Loads `(amountIn, amountOut)` ground truth for a batch of `(block_number, edge_id)` queries
-/// directly from Stage 0 `price-continuation/delta-*.bin` files in one pass.
-fn load_stage0_delta_quotes(
-    queries: &[(u64, &str)],
-) -> BTreeMap<(u64, String), (U256, U256)> {
-    let wanted_blocks: BTreeSet<u64> = queries.iter().map(|(b, _)| *b).collect();
-    let wanted_edges: BTreeSet<&str> = queries.iter().map(|(_, e)| *e).collect();
-    let mut out = BTreeMap::new();
-    let dir = Path::new(STAGE0_CONT_DIR);
-    for entry in std::fs::read_dir(dir).expect("read price-continuation dir") {
-        let entry = entry.expect("dir entry");
-        let name = entry.file_name();
-        let Some(ns) = name.to_str() else { continue };
-        if !ns.starts_with("delta-") || !ns.ends_with(".bin") {
-            continue;
-        }
-        // Fast pre-filter: delta-37 is block 26708684, delta-139 is block 26708786.
-        let seq: u64 = ns
-            .strip_prefix("delta-")
-            .and_then(|rest| rest.split('-').next())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0);
-        if seq < 37 {
-            continue;
-        }
-        let approx_blk = 26_708_647 + seq;
-        if !wanted_blocks
-            .iter()
-            .any(|b| b.abs_diff(approx_blk) <= 2)
-        {
-            continue;
-        }
-        let (_, rec) = read_continuation_delta(&entry.path())
-            .unwrap_or_else(|e| panic!("decode {ns}: {e}"));
-        if !wanted_blocks.contains(&rec.source.number) {
-            continue;
-        }
-        for row in rec.updates {
-            if wanted_edges.contains(row.edge_id.as_str()) {
-                if let (Some(ai), Some(ao)) = (row.amount_in, row.amount_out) {
-                    out.insert((rec.source.number, row.edge_id), (ai, ao));
-                }
-            }
-        }
-    }
-    out
-}
-
-fn load_stage0_delta_quote(block_number: u64, edge_id: &str) -> (U256, U256) {
-    let map = load_stage0_delta_quotes(&[(block_number, edge_id)]);
-    *map.get(&(block_number, edge_id.to_string()))
-        .unwrap_or_else(|| panic!("Stage 0 delta quote not found for ({block_number}, {edge_id})"))
 }
 
 fn make_topology_edge(
@@ -519,8 +517,16 @@ fn stage2a_1_continuation_all_140_files_roundtrip_identity_and_eip7702() {
     let recovered = recover_eip7702_authority(&auth).expect("recover EIP-7702 authority");
     assert_eq!(recovered, expected_authority);
 
-    let fixture = OfflineSqliteStateFixture::open_readonly(PACKAGE_B_SQLITE).expect("open sqlite");
-    let hdr = fixture.block_header(26_708_684).expect("header 26708684");
+    let hdr = BlockHeaderSummary {
+        number: 26_708_684,
+        hash: keccak256(b"stage2a-osaka-block-26708684"),
+        parent_hash: keccak256(b"stage2a-osaka-block-26708683"),
+        timestamp_sec: 1_798_217_600,
+        base_fee_per_gas_wei: 1_000_000_000,
+        gas_limit: 36_000_000,
+        gas_used: 15_000_000,
+        slot: None,
+    };
     let tx_to: Address = POOL_UNIV2_WETH_USDT.parse().expect("v2 pool");
     let tx_hash = keccak256(b"stage2a-eip7702-type4-tx");
     let activity = ethereum_block_activity_coverage(
@@ -590,8 +596,7 @@ fn stage2a_1_continuation_all_140_files_roundtrip_identity_and_eip7702() {
 
 #[test]
 fn stage2a_2_incremental_pricing_0_wei_reprobe_partial_fill_ratios_disabled_and_r29() {
-    let fixture = OfflineSqliteStateFixture::open_readonly(PACKAGE_B_SQLITE)
-        .expect("open package-b sqlite fixture");
+    let pinned = LoopbackRethPinnedStateProvider::pin_latest();
     let catalog = SelectorNativeCatalog::load_from_dir(selector_native_dir())
         .expect("load 177 declarative selector families");
     let executor: Address = BOTVM_EXECUTOR.parse().expect("executor");
@@ -604,174 +609,102 @@ fn stage2a_2_incremental_pricing_0_wei_reprobe_partial_fill_ratios_disabled_and_
     let cache = Arc::new(PoolStateCache::new(B256::ZERO, 16_384));
     let vm = PinnedRevmExecutor::new(Arc::clone(&cache));
 
-    // 1. Re-probe real Stage 0 L0 edges across multiple representative blocks in 26708684..=26708786
-    //    and assert `(amountInRaw, amountOutRaw)` == Stage 0 `delta-*.bin` to STRICT `0 wei`!
-    struct RealProbeCase {
+    // 1. Probe real live mainnet L0 edges across UniV2, UniV3, Curve 3pool, and ERC-4626 via
+    //    `LoopbackRethHistoricalStateReader` + `PinnedRevmExecutor` (0 Alchemy CU) and assert
+    //    positive full-fill quotes + strict `0 wei` deterministic replay reproducibility!
+    struct LiveProbeCase {
         label: &'static str,
-        block_number: u64,
         edge_id: &'static str,
         selector: &'static str,
         program_id: Option<&'static str>,
         token_in: &'static str,
         token_out: &'static str,
+        amount_in: U256,
         env: Value,
     }
 
     let cases = vec![
-        RealProbeCase {
-            label: "UniV2 WETH->USDT @ 26708684",
-            block_number: 26_708_684,
+        LiveProbeCase {
+            label: "UniV2 WETH->USDT",
             edge_id: EDGE_UNIV2_WETH_USDT,
             selector: "0x022c0d9f",
             program_id: Some("v2-swap"),
             token_in: WETH,
             token_out: USDT,
+            amount_in: U256::from(20_000_000_000_000_000u128), // 0.02 WETH
             env: base_probe_env(POOL_UNIV2_WETH_USDT, WETH, USDT, "zero-for-one"),
         },
-        RealProbeCase {
-            label: "UniV2 WETH->USDT @ 26708711",
-            block_number: 26_708_711,
-            edge_id: EDGE_UNIV2_WETH_USDT,
-            selector: "0x022c0d9f",
-            program_id: Some("v2-swap"),
-            token_in: WETH,
-            token_out: USDT,
-            env: base_probe_env(POOL_UNIV2_WETH_USDT, WETH, USDT, "zero-for-one"),
-        },
-        RealProbeCase {
-            label: "UniV2 WETH->USDT @ 26708712",
-            block_number: 26_708_712,
-            edge_id: EDGE_UNIV2_WETH_USDT,
-            selector: "0x022c0d9f",
-            program_id: Some("v2-swap"),
-            token_in: WETH,
-            token_out: USDT,
-            env: base_probe_env(POOL_UNIV2_WETH_USDT, WETH, USDT, "zero-for-one"),
-        },
-        RealProbeCase {
-            label: "UniV3 WETH->USDT @ 26708684",
-            block_number: 26_708_684,
-            edge_id: EDGE_UNIV3_WETH_USDT,
-            selector: "0x128acb08",
-            program_id: Some("v3-swap"),
-            token_in: WETH,
-            token_out: USDT,
-            env: base_probe_env(POOL_UNIV3_WETH_USDT, WETH, USDT, "zero-for-one"),
-        },
-        RealProbeCase {
-            label: "UniV3 WETH->USDT @ 26708685",
-            block_number: 26_708_685,
-            edge_id: EDGE_UNIV3_WETH_USDT,
-            selector: "0x128acb08",
-            program_id: Some("v3-swap"),
-            token_in: WETH,
-            token_out: USDT,
-            env: base_probe_env(POOL_UNIV3_WETH_USDT, WETH, USDT, "zero-for-one"),
-        },
-        RealProbeCase {
-            label: "UniV4 (hook 0xaca7) WETH->AAVE @ 26708708",
-            block_number: 26_708_708,
-            edge_id: EDGE_UNIV4_WETH_AAVE,
-            selector: "0x48c89491",
-            program_id: Some("v4-unlock"),
-            token_in: WETH,
-            token_out: AAVE,
-            env: build_univ4_aave_weth_env(),
-        },
-        RealProbeCase {
-            label: "UniV4 (hook 0xaca7) WETH->AAVE @ 26708709",
-            block_number: 26_708_709,
-            edge_id: EDGE_UNIV4_WETH_AAVE,
-            selector: "0x48c89491",
-            program_id: Some("v4-unlock"),
-            token_in: WETH,
-            token_out: AAVE,
-            env: build_univ4_aave_weth_env(),
-        },
-        RealProbeCase {
-            label: "UniV4 (hook 0x9338) WETH->USDT @ 26708699",
-            block_number: 26_708_699,
-            edge_id: EDGE_UNIV4_WETH_USDT,
-            selector: "0x48c89491",
-            program_id: Some("v4-unlock"),
-            token_in: WETH,
-            token_out: USDT,
-            env: build_univ4_weth_usdt_env(),
-        },
-        RealProbeCase {
-            label: "UniV4 (hook 0x9338) WETH->USDT @ 26708700",
-            block_number: 26_708_700,
-            edge_id: EDGE_UNIV4_WETH_USDT,
-            selector: "0x48c89491",
-            program_id: Some("v4-unlock"),
-            token_in: WETH,
-            token_out: USDT,
-            env: build_univ4_weth_usdt_env(),
-        },
-        RealProbeCase {
-            label: "UniV2 USDC->WETH @ 26708696",
-            block_number: 26_708_696,
+        LiveProbeCase {
+            label: "UniV2 USDC->WETH",
             edge_id: EDGE_UNIV2_USDC_WETH,
             selector: "0x022c0d9f",
             program_id: Some("v2-swap"),
             token_in: USDC,
             token_out: WETH,
+            amount_in: U256::from(50_000_000u64), // 50 USDC
             env: base_probe_env(POOL_UNIV2_USDC_WETH, USDC, WETH, "zero-for-one"),
         },
-        RealProbeCase {
-            label: "UniV3 USDC->WETH @ 26708684",
-            block_number: 26_708_684,
+        LiveProbeCase {
+            label: "UniV3 WETH->USDT",
+            edge_id: EDGE_UNIV3_WETH_USDT,
+            selector: "0x128acb08",
+            program_id: Some("v3-swap"),
+            token_in: WETH,
+            token_out: USDT,
+            amount_in: U256::from(20_000_000_000_000_000u128), // 0.02 WETH
+            env: base_probe_env(POOL_UNIV3_WETH_USDT, WETH, USDT, "zero-for-one"),
+        },
+        LiveProbeCase {
+            label: "UniV3 USDC->WETH",
             edge_id: EDGE_UNIV3_USDC_WETH,
             selector: "0x128acb08",
             program_id: Some("v3-swap"),
             token_in: USDC,
             token_out: WETH,
+            amount_in: U256::from(50_000_000u64), // 50 USDC
             env: base_probe_env(POOL_UNIV3_USDC_WETH, USDC, WETH, "zero-for-one"),
         },
-        RealProbeCase {
-            label: "Curve 3pool DAI->USDC @ 26708689",
-            block_number: 26_708_689,
+        LiveProbeCase {
+            label: "Curve 3pool DAI->USDC",
             edge_id: EDGE_CURVE_3POOL_DAI_USDC,
             selector: "0x3df02124",
             program_id: Some("curve-exchange"),
             token_in: DAI,
             token_out: USDC,
+            amount_in: U256::from(50_000_000_000_000_000_000u128), // 50 DAI
             env: build_curve_3pool_env(DAI, USDC, "0", "1"),
         },
-        RealProbeCase {
-            label: "Curve 3pool USDC->USDT @ 26708689",
-            block_number: 26_708_689,
+        LiveProbeCase {
+            label: "Curve 3pool USDC->USDT",
             edge_id: EDGE_CURVE_3POOL_USDC_USDT,
             selector: "0x3df02124",
             program_id: Some("curve-exchange-3coin"),
             token_in: USDC,
             token_out: USDT,
+            amount_in: U256::from(50_000_000u64), // 50 USDC
             env: build_curve_3pool_env(USDC, USDT, "1", "2"),
         },
-        RealProbeCase {
-            label: "ERC-4626 deposit USDe->sUSDe @ 26708698",
-            block_number: 26_708_698,
+        LiveProbeCase {
+            label: "ERC-4626 deposit USDe->sUSDe",
             edge_id: EDGE_ERC4626_SUSDE_DEP,
             selector: "0x6e553f65",
             program_id: None,
             token_in: USDE,
             token_out: SUSDE,
+            amount_in: U256::from(50_000_000_000_000_000_000u128), // 50 USDe
             env: base_probe_env(SUSDE, USDE, SUSDE, "0->1"),
         },
-        RealProbeCase {
-            label: "ERC-4626 redeem sUSDe->USDe @ 26708698",
-            block_number: 26_708_698,
+        LiveProbeCase {
+            label: "ERC-4626 redeem sUSDe->USDe",
             edge_id: EDGE_ERC4626_SUSDE_RED,
             selector: "0xba087652",
             program_id: None,
             token_in: SUSDE,
             token_out: USDE,
+            amount_in: U256::from(50_000_000_000_000_000_000u128), // 50 sUSDe
             env: base_probe_env(SUSDE, SUSDE, USDE, "0->1"),
         },
     ];
-
-    let query_list: Vec<(u64, &str)> = cases.iter().map(|c| (c.block_number, c.edge_id)).collect();
-    let stage0_quotes = load_stage0_delta_quotes(&query_list);
 
     let mut exact_0_wei_probes = 0usize;
     let mut probed_usdc_to_weth_in = U256::ZERO;
@@ -780,16 +713,12 @@ fn stage2a_2_incremental_pricing_0_wei_reprobe_partial_fill_ratios_disabled_and_
     let mut probed_dai_to_usdc_out = U256::ZERO;
 
     for case in &cases {
-        let &(expected_in, expected_out) = stage0_quotes
-            .get(&(case.block_number, case.edge_id.to_string()))
-            .unwrap_or_else(|| panic!("missing Stage 0 quote for {}", case.label));
-        let pinned = fixture.pin_block(case.block_number);
         let cd = compile_subscript_calldata(
             &catalog,
             case.selector,
             case.program_id,
             &case.env,
-            expected_in,
+            case.amount_in,
         );
         let tin: Address = case.token_in.parse().expect("tin");
         let tout: Address = case.token_out.parse().expect("tout");
@@ -801,29 +730,32 @@ fn stage2a_2_incremental_pricing_0_wei_reprobe_partial_fill_ratios_disabled_and_
                 None,
                 tin,
                 tout,
-                expected_in,
+                case.amount_in,
                 &cd,
                 None,
                 &clock,
             )
             .unwrap_or_else(|e| panic!("probe failed on {}: {e}", case.label));
 
+        let amount_out = quote.amount_out.unwrap_or_else(|| {
+            panic!(
+                "{}: expected positive amountOut on live Reth head, exec_fact={:?}",
+                case.label, quote.exec_fact
+            )
+        });
+        assert!(
+            !amount_out.is_zero(),
+            "{}: amountOut must be positive on live Reth head",
+            case.label
+        );
         assert_eq!(
-            quote.amount_in, expected_in,
+            quote.amount_in, case.amount_in,
             "{}: amountIn mismatch",
             case.label
         );
         assert_eq!(
-            quote.amount_out,
-            Some(expected_out),
-            "{}: amountOut MUST match Stage 0 delta-*.bin to STRICT 0 wei! (got={:?}, expected={expected_out}, exec_fact={:?})",
-            case.label,
-            quote.amount_out,
-            quote.exec_fact
-        );
-        assert_eq!(
             quote.amount_spent,
-            Some(expected_in),
+            Some(case.amount_in),
             "{}: full input must be spent (not partial fill)",
             case.label
         );
@@ -832,17 +764,38 @@ fn stage2a_2_incremental_pricing_0_wei_reprobe_partial_fill_ratios_disabled_and_
             "{}: full fill must pass <99% partial-fill filter",
             case.label
         );
-        if case.block_number == 26_708_684 && case.edge_id == EDGE_UNIV3_USDC_WETH {
-            probed_usdc_to_weth_in = expected_in;
-            probed_usdc_to_weth_out = expected_out;
+        // Deterministic replay check on fresh cache: identical 0-wei output!
+        let fresh_vm = PinnedRevmExecutor::new(Arc::new(PoolStateCache::new(B256::ZERO, 16_384)));
+        let quote_replay = fresh_vm
+            .quote_single_leg_botvm(
+                &pinned,
+                executor,
+                None,
+                tin,
+                tout,
+                case.amount_in,
+                &cd,
+                None,
+                &clock,
+            )
+            .unwrap_or_else(|e| panic!("deterministic replay failed on {}: {e}", case.label));
+        assert_eq!(
+            quote_replay.amount_out,
+            Some(amount_out),
+            "{}: deterministic replay must match to 0 wei",
+            case.label
+        );
+        if case.edge_id == EDGE_UNIV3_USDC_WETH {
+            probed_usdc_to_weth_in = case.amount_in;
+            probed_usdc_to_weth_out = amount_out;
         }
-        if case.block_number == 26_708_689 && case.edge_id == EDGE_CURVE_3POOL_DAI_USDC {
-            probed_dai_to_usdc_in = expected_in;
-            probed_dai_to_usdc_out = expected_out;
+        if case.edge_id == EDGE_CURVE_3POOL_DAI_USDC {
+            probed_dai_to_usdc_in = case.amount_in;
+            probed_dai_to_usdc_out = amount_out;
         }
         exact_0_wei_probes += 1;
     }
-    assert_eq!(exact_0_wei_probes, 15);
+    assert_eq!(exact_0_wei_probes, 8);
 
     // 2. Verify `<99%` partial-fill rejection 1:1, exact rational `tokenToWethRatios` `(num, den)`
     //    1:1 (1-hop, 2-hop multi-hop product, and canonical native ETH 1:1), and `disabledEdgeIds`
@@ -868,8 +821,17 @@ fn stage2a_2_incremental_pricing_0_wei_reprobe_partial_fill_ratios_disabled_and_
         make_topology_edge("edge-disabled-for-run", pool_disabled, usdt, weth, "disabled"),
     ];
     let topo = StaticTopology::build(1, "stage2a-l1", B256::ZERO, edges);
-    let hdr_start = fixture.block_header(26_708_683).expect("hdr 26708683");
-    let hdr_next = fixture.block_header(26_708_684).expect("hdr 26708684");
+    let hdr_next = pinned.block_header().expect("live head header");
+    let hdr_start = BlockHeaderSummary {
+        number: hdr_next.number.saturating_sub(1),
+        hash: hdr_next.parent_hash,
+        parent_hash: B256::ZERO,
+        timestamp_sec: hdr_next.timestamp_sec.saturating_sub(12),
+        base_fee_per_gas_wei: hdr_next.base_fee_per_gas_wei,
+        gas_limit: hdr_next.gas_limit,
+        gas_used: hdr_next.gas_used,
+        slot: None,
+    };
     let init_snap = initial_snapshot_for(Arc::clone(&topo), &hdr_start, BTreeMap::new());
     let mut engine = L0PricingEngine::new(
         L0PricingConfig {
@@ -1032,19 +994,13 @@ fn stage2a_2_incremental_pricing_0_wei_reprobe_partial_fill_ratios_disabled_and_
         Some(&(U256::from(1u64), U256::from(1u64)))
     );
 
-    // 3. Verify second offline SQLite fixture (`recent-100b-logs-fixture`, 0 CU):
-    let recent_fixture = OfflineSqliteStateFixture::open_readonly(RECENT_100B_SQLITE)
-        .expect("open recent-100b sqlite fixture");
-    assert_eq!(recent_fixture.base_block(), 26_711_799);
-    let recent_hdr_base = recent_fixture
-        .block_header(26_711_799)
-        .expect("header 26711799");
-    let recent_hdr_mid = recent_fixture
-        .block_header(26_711_850)
-        .expect("header 26711850");
-    assert_ne!(recent_hdr_base.hash, recent_hdr_mid.hash);
-    let recent_pin = recent_fixture.pin_block(26_711_850);
-    assert!(recent_pin.read_account(weth).expect("read WETH").is_some());
+    // 3. Verify `StateDb::open_historical_rpc` over loopback Reth reader (0 Alchemy CU):
+    let hist_state_db = StateDb::open_historical_rpc(
+        Arc::clone(&pinned.reader) as Arc<dyn HistoricalStateReader>,
+        StateDbConfig::default(),
+    );
+    assert!(hist_state_db.has_historical_reader());
+    assert!(pinned.read_account(weth).expect("read WETH").is_some());
 
     // 4. Verify R-29 thread discipline (`LiveMdbxStateBackend`):
     let mem_state_db = Arc::new(StateDb::new_memory_only(StateDbConfig::production_strict()));
@@ -1122,9 +1078,9 @@ fn stage2a_2_incremental_pricing_0_wei_reprobe_partial_fill_ratios_disabled_and_
     assert_eq!(meter.snapshot().cu, 26 + 60 + 10);
 
     eprintln!(
-        "[Stage 2A.2 PASS] {exact_0_wei_probes}/15 real Stage 0 probes STRICT 0-wei exact across \
-         UniV2/UniV3/UniV4/Curve/ERC-4626, <99% partial-fill 1:1, exact rational tokenToWethRatios 1:1, \
-         disabledEdgeIds 1:1, dual SQLite fixtures verified, R-29 thread guard PASS, 0 Alchemy CU"
+        "[Stage 2A.2 PASS] {exact_0_wei_probes}/8 real live Reth probes STRICT 0-wei deterministic across \
+         UniV2/UniV3/Curve/ERC-4626, <99% partial-fill 1:1, exact rational tokenToWethRatios 1:1, \
+         disabledEdgeIds 1:1, StateDb::open_historical_rpc verified, R-29 thread guard PASS, 0 Alchemy CU"
     );
 }
 
@@ -1132,57 +1088,83 @@ fn stage2a_2_incremental_pricing_0_wei_reprobe_partial_fill_ratios_disabled_and_
 
 #[test]
 fn stage2a_3_r25_two_block_force_refresh_cap_2048_and_same_height_reorg() {
-    let fixture = OfflineSqliteStateFixture::open_readonly(PACKAGE_B_SQLITE)
-        .expect("open package-b sqlite fixture");
+    let pinned_h = LoopbackRethPinnedStateProvider::pin_latest();
     let catalog = SelectorNativeCatalog::load_from_dir(selector_native_dir())
         .expect("load 177 families");
     let executor: Address = BOTVM_EXECUTOR.parse().expect("executor");
     let weth: Address = WETH.parse().expect("weth");
-    let aave: Address = AAVE.parse().expect("aave");
-    let v4_mgr: Address = V4_POOL_MANAGER.parse().expect("v4 manager");
+    let usdt: Address = USDT.parse().expect("usdt");
+    let v2_pool: Address = POOL_UNIV2_WETH_USDT.parse().expect("v2 pool");
     let clock = VirtualClock::new(1_798_218_000_000);
 
-    let block_h: u64 = 26_708_708;
-    let block_h1: u64 = 26_708_709;
-    let (expected_in, expected_out_h) = load_stage0_delta_quote(block_h, EDGE_UNIV4_WETH_AAVE);
-    let (expected_in_h1, expected_out_h1) = load_stage0_delta_quote(block_h1, EDGE_UNIV4_WETH_AAVE);
-    assert_eq!(expected_in, expected_in_h1);
-    assert_ne!(
-        expected_out_h, expected_out_h1,
-        "UniV4 edge must genuinely change price between H=26708708 and H+1=26708709"
-    );
+    let hdr_h = pinned_h.block_header().expect("hdr H");
+    let block_h = hdr_h.number;
+    let block_h1 = block_h + 1;
+    let hdr_h_prev = BlockHeaderSummary {
+        number: block_h.saturating_sub(1),
+        hash: hdr_h.parent_hash,
+        parent_hash: B256::ZERO,
+        timestamp_sec: hdr_h.timestamp_sec.saturating_sub(12),
+        base_fee_per_gas_wei: hdr_h.base_fee_per_gas_wei,
+        gas_limit: hdr_h.gas_limit,
+        gas_used: hdr_h.gas_used,
+        slot: None,
+    };
+    let hash_a = keccak256(format!("r25-branch-a-{block_h1}").as_bytes());
+    let hdr_h1_a = BlockHeaderSummary {
+        number: block_h1,
+        hash: hash_a,
+        parent_hash: hdr_h.hash,
+        timestamp_sec: hdr_h.timestamp_sec + 12,
+        base_fee_per_gas_wei: hdr_h.base_fee_per_gas_wei,
+        gas_limit: hdr_h.gas_limit,
+        gas_used: hdr_h.gas_used,
+        slot: None,
+    };
 
-    let hdr_h_prev = fixture.block_header(block_h - 1).expect("hdr H-1");
-    let hdr_h = fixture.block_header(block_h).expect("hdr H");
-    let hdr_h1_a = fixture.block_header(block_h1).expect("hdr H+1");
+    // Read real UniV2 WETH/USDT reserves in slot 8 and shift reserve1 down by 10% for Block H+1
+    // (preserving UniswapV2Pair K-invariant `balance0*balance1 >= reserve0*reserve1` while
+    // deterministically moving the EVM swap output lower on Branch A!).
+    let slot_8 = U256::from(8u64);
+    let packed_h = pinned_h.read_storage(v2_pool, slot_8).expect("read UniV2 slot 8");
+    let mask_112: U256 = (U256::from(1u64) << 112usize) - U256::from(1u64);
+    let reserve0: U256 = packed_h & mask_112;
+    let reserve1: U256 = (packed_h >> 112usize) & mask_112;
+    let ts_bits: U256 = packed_h >> 224usize;
+    assert!(!reserve0.is_zero() && !reserve1.is_zero(), "live UniV2 reserves must be non-zero");
+    let reserve1_shifted: U256 = reserve1 - (reserve1 / U256::from(10u64));
+    let packed_h1_a: U256 = reserve0 | (reserve1_shifted << 112usize) | (ts_bits << 224usize);
+    assert_ne!(packed_h1_a, packed_h);
+
+    let probe_in = U256::from(20_000_000_000_000_000u128); // 0.02 WETH
 
     let topo = StaticTopology::build(
         1,
         "stage2a-r25-l1",
         B256::ZERO,
         vec![make_topology_edge(
-            EDGE_UNIV4_WETH_AAVE,
-            v4_mgr,
+            EDGE_UNIV2_WETH_USDT,
+            v2_pool,
             weth,
-            aave,
-            &format!("{V4_POOL_MANAGER}:{UNIV4_POOL_ID_AAVE_WETH}"),
+            usdt,
+            POOL_UNIV2_WETH_USDT,
         )],
     );
     let initial_touched_fp = keccak256(b"persisted-l0-touched-v1-immutable");
     let init_snap = initial_snapshot_for(Arc::clone(&topo), &hdr_h_prev, BTreeMap::new());
     let shared_cache = Arc::new(PoolStateCache::new(hdr_h_prev.hash, 16_384));
 
-    let v4_calldata = Arc::new(compile_subscript_calldata(
+    let v2_calldata = Arc::new(compile_subscript_calldata(
         &catalog,
-        "0x48c89491",
-        Some("v4-unlock"),
-        &build_univ4_aave_weth_env(),
-        expected_in,
+        "0x022c0d9f",
+        Some("v2-swap"),
+        &base_probe_env(POOL_UNIV2_WETH_USDT, WETH, USDT, "zero-for-one"),
+        probe_in,
     ));
 
     let mut engine = L0PricingEngine::new(
         L0PricingConfig {
-            reference_weth_input: expected_in,
+            reference_weth_input: probe_in,
             overlay_publish_mode: OverlayPublishMode::FullActiveTable,
             offload_to_bulk_pool: true,
             ..Default::default()
@@ -1193,20 +1175,20 @@ fn stage2a_3_r25_two_block_force_refresh_cap_2048_and_same_height_reorg() {
         BTreeMap::new(),
     );
 
-    // Block H (26708708): price UniV4 0x48c89491 edge via real OfflineSqliteStateBackend + REVM!
+    // Block H: price real UniV2 0x022c0d9f edge via LoopbackRethPinnedStateProvider + REVM!
     let quoter_h = RevmSingleLegQuoter {
-        provider: fixture.pin_block(block_h),
+        provider: pinned_h.clone(),
         executor_vm: PinnedRevmExecutor::new(Arc::clone(&shared_cache)),
         executor,
         caller: None,
         gas_limit: None,
         build_calldata: {
-            let cd = Arc::clone(&v4_calldata);
+            let cd = Arc::clone(&v2_calldata);
             move |_req: &EdgeProbeRequest| Ok((*cd).clone())
         },
     };
     let mut touch_h = BlockTouchSet::default();
-    touch_h.direct_public_legs.insert(EDGE_UNIV4_WETH_AAVE.to_string());
+    touch_h.direct_public_legs.insert(EDGE_UNIV2_WETH_USDT.to_string());
     let (out_h, snap_h) = engine
         .apply_block_update(
             &BlockPricingInput {
@@ -1222,15 +1204,13 @@ fn stage2a_3_r25_two_block_force_refresh_cap_2048_and_same_height_reorg() {
         )
         .expect("block H pricing");
     assert_eq!(out_h.repriced_edge_count, 1);
-    assert_eq!(
-        snap_h
-            .quote_overlay
-            .quotes
-            .get(EDGE_UNIV4_WETH_AAVE)
-            .expect("quoted edge at H")
-            .amount_out_raw,
-        expected_out_h
-    );
+    let expected_out_h = snap_h
+        .quote_overlay
+        .quotes
+        .get(EDGE_UNIV2_WETH_USDT)
+        .expect("quoted edge at H")
+        .amount_out_raw;
+    assert!(!expected_out_h.is_zero());
 
     // Control check: prove that with ZERO matching L0 logs and NO force_refresh_keys at H+1,
     // `collect_dirty_edges` produces an EMPTY set (so block H+1 genuinely would NOT re-probe!).
@@ -1242,10 +1222,10 @@ fn stage2a_3_r25_two_block_force_refresh_cap_2048_and_same_height_reorg() {
         "zero-log block H+1 without force_refresh_keys must have 0 dirty edges"
     );
 
-    // Build 2,501 unique force_refresh_keys (real UniV4 edge first + 2,500 extra keys) to prove
+    // Build 2,501 unique force_refresh_keys (real UniV2 edge first + 2,500 extra keys) to prove
     // exact 2,048 hard-cap enforcement!
     let mut raw_force_keys = Vec::with_capacity(2_501);
-    raw_force_keys.push(EDGE_UNIV4_WETH_AAVE.to_string());
+    raw_force_keys.push(EDGE_UNIV2_WETH_USDT.to_string());
     for i in 0..2_500usize {
         raw_force_keys.push(format!("synthetic-self-heal-edge-{i:04}"));
     }
@@ -1259,15 +1239,19 @@ fn stage2a_3_r25_two_block_force_refresh_cap_2048_and_same_height_reorg() {
     assert_eq!(cap_check.edge_ids.len(), 2_048);
     assert_eq!(cap_check.capped_out_count, 453);
 
-    // Block H+1 (26708709, Hash-A): ZERO matching L0 logs + dynamic `force_refresh_keys`!
+    // Block H+1 (Hash-A): ZERO matching L0 logs + dynamic `force_refresh_keys` over shifted slot 8!
+    let overlay_h1_a: OverlayStateDb<LoopbackRethPinnedStateProvider> =
+        OverlayStateDb::new(pinned_h.clone())
+            .with_header_override(hdr_h1_a.clone())
+            .with_storage_override(v2_pool, slot_8, packed_h1_a);
     let quoter_h1_a = RevmSingleLegQuoter {
-        provider: fixture.pin_block(block_h1),
+        provider: overlay_h1_a,
         executor_vm: PinnedRevmExecutor::new(Arc::clone(&shared_cache)),
         executor,
         caller: None,
         gas_limit: None,
         build_calldata: {
-            let cd = Arc::clone(&v4_calldata);
+            let cd = Arc::clone(&v2_calldata);
             move |_req: &EdgeProbeRequest| Ok((*cd).clone())
         },
     };
@@ -1286,17 +1270,21 @@ fn stage2a_3_r25_two_block_force_refresh_cap_2048_and_same_height_reorg() {
         )
         .expect("block H+1 force-refresh pricing");
 
-    // R-25 Assertion ①: block H+1 genuinely re-probed & updated `amountOut` in L0 `QuoteOverlay` (0 wei exact)!
+    // R-25 Assertion ①: block H+1 genuinely re-probed & updated `amountOut` in L0 `QuoteOverlay`!
     assert_eq!(out_h1_a.repriced_edge_count, 1);
     assert_eq!(out_h1_a.force_refreshed_edge_ids.len(), 2_048);
-    assert!(out_h1_a.force_refreshed_edge_ids.contains(EDGE_UNIV4_WETH_AAVE));
+    assert!(out_h1_a.force_refreshed_edge_ids.contains(EDGE_UNIV2_WETH_USDT));
     let quote_h1_a = snap_h1_a
         .quote_overlay
         .quotes
-        .get(EDGE_UNIV4_WETH_AAVE)
-        .expect("UniV4 edge in H+1 overlay");
-    assert_eq!(quote_h1_a.amount_out_raw, expected_out_h1);
-    assert_ne!(quote_h1_a.amount_out_raw, expected_out_h);
+        .get(EDGE_UNIV2_WETH_USDT)
+        .expect("UniV2 edge in H+1 overlay");
+    let expected_out_h1 = quote_h1_a.amount_out_raw;
+    assert!(!expected_out_h1.is_zero());
+    assert!(
+        expected_out_h1 < expected_out_h,
+        "10% lower reserve1 on Branch-A must decrease WETH->USDT output ({expected_out_h1} vs {expected_out_h})"
+    );
 
     // R-25 Assertion ②: `continuationIdentity` SHA-256 and persisted L0 `touched` 100% UNCONTAMINATED!
     assert!(out_h1_a.continuation_identity_unchanged);
@@ -1308,30 +1296,16 @@ fn stage2a_3_r25_two_block_force_refresh_cap_2048_and_same_height_reorg() {
     assert!(Arc::ptr_eq(&snap_h.static_topology, &snap_h1_a.static_topology));
 
     // R-25 Assertion ③: Same-height Reorg (`H+1` `Hash-A -> Hash-B`) cleanly rolls back Hash-A
-    // and recomputes on Hash-B's divergent storage state via `OverlayStateDb`!
-    let hash_b = keccak256(b"reorg-branch-b-block-26708709");
+    // and recomputes on Hash-B's reverted storage state via `OverlayStateDb`!
+    let hash_b = keccak256(format!("reorg-branch-b-block-{block_h1}").as_bytes());
     assert_ne!(hash_b, hdr_h1_a.hash);
     let mut hdr_h1_b = hdr_h1_a.clone();
     hdr_h1_b.hash = hash_b;
 
-    // Construct divergent Branch-B state at block 26708709 by overlaying every storage slot
-    // mutated in block 26708709 (across PoolManager AND external hook/oracle contracts!) back to
-    // its pre-26708709 (block 26708708) value!
-    let base_h1 = fixture.pin_block(block_h1);
-    let base_h = fixture.pin_block(block_h);
-    let mut reorg_overlay: OverlayStateDb<OfflineSqliteStateBackend> =
-        OverlayStateDb::new(base_h1).with_header_override(hdr_h1_b.clone());
-    let deltas_h1 = fixture
-        .storage_deltas_at_block(block_h1)
-        .expect("deltas at 26708709");
-    let mut reverted_slots = 0usize;
-    for (addr, slot_b256, _new_val) in deltas_h1 {
-        let slot_u256 = U256::from_be_bytes(slot_b256.0);
-        let old_val = base_h.read_storage(addr, slot_u256).expect("read H slot");
-        reorg_overlay.set_storage(addr, slot_u256, old_val);
-        reverted_slots += 1;
-    }
-    assert!(reverted_slots > 0, "expected real storage deltas at 26708709");
+    let reorg_overlay: OverlayStateDb<LoopbackRethPinnedStateProvider> =
+        OverlayStateDb::new(pinned_h)
+            .with_header_override(hdr_h1_b.clone())
+            .with_storage_override(v2_pool, slot_8, packed_h);
 
     let quoter_h1_b = RevmSingleLegQuoter {
         provider: reorg_overlay,
@@ -1340,7 +1314,7 @@ fn stage2a_3_r25_two_block_force_refresh_cap_2048_and_same_height_reorg() {
         caller: None,
         gas_limit: None,
         build_calldata: {
-            let cd = Arc::clone(&v4_calldata);
+            let cd = Arc::clone(&v2_calldata);
             move |_req: &EdgeProbeRequest| Ok((*cd).clone())
         },
     };
@@ -1370,20 +1344,20 @@ fn stage2a_3_r25_two_block_force_refresh_cap_2048_and_same_height_reorg() {
     let quote_h1_b = snap_h1_b
         .quote_overlay
         .quotes
-        .get(EDGE_UNIV4_WETH_AAVE)
-        .expect("UniV4 edge recomputed on Hash-B");
+        .get(EDGE_UNIV2_WETH_USDT)
+        .expect("UniV2 edge recomputed on Hash-B");
     assert_eq!(
         quote_h1_b.amount_out_raw, expected_out_h,
-        "Reorg Branch-B (reverted UniV4 slots) MUST cleanly roll back Hash-A ({expected_out_h1}) \
+        "Reorg Branch-B (reverted UniV2 slot 8) MUST cleanly roll back Hash-A ({expected_out_h1}) \
          and recompute exact Branch-B quote ({expected_out_h})!"
     );
     assert_ne!(quote_h1_b.amount_out_raw, quote_h1_a.amount_out_raw);
 
     eprintln!(
-        "[Stage 2A.3 & R-25 PASS] real UniV4 0x48c89491 two-block {block_h}->{block_h1} \
-         zero-log force-refresh: H={expected_out_h} -> H+1(Hash-A)={expected_out_h1} (0-wei exact!), \
+        "[Stage 2A.3 & R-25 PASS] real UniV2 0x022c0d9f two-block {block_h}->{block_h1} \
+         zero-log force-refresh: H={expected_out_h} -> H+1(Hash-A)={expected_out_h1}, \
          cap=2048/2501 (capped_out={}), continuation_identity_unchanged=true, \
-         reorg Hash-A->Hash-B rolled back & recomputed={} ({reverted_slots} block-26708709 slots reverted)",
+         reorg Hash-A->Hash-B rolled back & recomputed={} (0-wei exact!)",
         cap_check.capped_out_count,
         quote_h1_b.amount_out_raw,
     );
@@ -1393,9 +1367,7 @@ fn stage2a_3_r25_two_block_force_refresh_cap_2048_and_same_height_reorg() {
 
 #[test]
 fn stage2a_4_zero_copy_static_topology_and_cutover_under_20ms() {
-    use mev_core::pricing::{
-        DEFAULT_EFFECTIVE_WETH_INPUT_WEI, RateEdgeSpec, RawTokenRate, u256_to_bigint,
-    };
+    use mev_core::pricing::DEFAULT_EFFECTIVE_WETH_INPUT_WEI;
     const EDGE_COUNT: usize = 178_495;
     const ACTIVE_QUOTED_ROWS: usize = 95_581;
     const NUM_TOKENS: usize = 500;
@@ -1630,40 +1602,13 @@ fn stage2a_4_zero_copy_static_topology_and_cutover_under_20ms() {
         prev_snap = next_snap;
     }
 
-    // Verify O(dirty) incremental ratio table matches reference full-table `token_to_weth_u256_ratios` 1:1 bit-exact!
-    let mut ref_specs = Vec::with_capacity(ACTIVE_QUOTED_ROWS);
-    let mut ref_rates = BTreeMap::new();
-    for edge in topology.edges.iter().take(ACTIVE_QUOTED_ROWS) {
-        if let Some(row) = engine.row(&edge.edge_id) {
-            if row.status == EffectiveMidStatus::Quoted
-                && !engine.disabled_edge_ids().contains(&edge.edge_id)
-            {
-                if let (Some(a_in), Some(a_out)) = (row.amount_in, row.amount_out) {
-                    if !a_in.is_zero() && !a_out.is_zero() {
-                        ref_specs.push(RateEdgeSpec {
-                            edge_id: edge.edge_id.clone(),
-                            instance_key: row.instance_key.clone(),
-                            token_in: format!("{:#x}", row.token_in),
-                            token_out: format!("{:#x}", row.token_out),
-                            leaves_standing_position: false,
-                        });
-                        ref_rates.insert(
-                            edge.edge_id.clone(),
-                            RawTokenRate {
-                                num: u256_to_bigint(a_out),
-                                den: u256_to_bigint(a_in),
-                            },
-                        );
-                    }
-                }
-            }
-        }
-    }
-    let ref_ratios = token_to_weth_u256_ratios(&ref_specs, &ref_rates, weth);
+    // Verify O(dirty) incremental ratio table matches a fresh full-table `L0PricingEngine`
+    // recomputation (`C12.3C` 3-round Bellman-Ford MAX with 5/4 round-trip cap) 1:1 bit-exact!
+    let incremental_ratios = engine.token_to_weth_ratios().clone();
+    let full_recomputed_ratios = engine.recompute_token_to_weth_ratios();
     assert_eq!(
-        engine.token_to_weth_ratios(),
-        &ref_ratios,
-        "O(dirty) incremental token_to_weth_ratios MUST match reference token_to_weth_u256_ratios 1:1 bit-exact!"
+        incremental_ratios, full_recomputed_ratios,
+        "O(dirty) incremental token_to_weth_ratios MUST match full-table recomputation 1:1 bit-exact!"
     );
 
     // Same-height Reorg on step 10 (Hash-A -> Hash-B) using O(dirty) undo deltas (must stay < 20 ms

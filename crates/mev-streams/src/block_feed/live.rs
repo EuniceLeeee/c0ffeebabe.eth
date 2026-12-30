@@ -20,7 +20,8 @@ use std::time::{Duration, Instant};
 use alloy_primitives::B256;
 use futures_util::{SinkExt, StreamExt};
 use mev_contracts::{
-    BlockEvent, BlockFeed, BlockFeedSource, BlockHeaderSummary, BoxFuture, RuntimeClock, SystemClock,
+    AsyncInputJournalWriter, BlockEvent, BlockFeed, BlockFeedSource, BlockHeaderSummary, BoxFuture,
+    InputJournalRecordKind, InputJournalSource, RuntimeClock, SystemClock,
 };
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::CertificateDer;
@@ -54,7 +55,7 @@ fn lock_ok<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Configuration for [`LiveBlockFeed`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct LiveBlockFeedConfig {
     /// Base Beacon REST URL (e.g. `http://127.0.0.1:5052`) or full SSE URL (`/eth/v1/events?topics=head`).
     pub beacon_sse_url: Option<String>,
@@ -78,6 +79,26 @@ pub struct LiveBlockFeedConfig {
     pub custom_tls_ca_pem: Option<String>,
     /// Bounded event channel capacity between ingress tasks and `BlockFeed::next_event`.
     pub channel_capacity: usize,
+    /// Optional non-blocking raw-wire `InputJournal` writer tapped BEFORE decoding and on head arrival.
+    pub input_journal: Option<Arc<AsyncInputJournalWriter>>,
+}
+
+impl std::fmt::Debug for LiveBlockFeedConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LiveBlockFeedConfig")
+            .field("beacon_sse_url", &self.beacon_sse_url)
+            .field("reth_ws_url", &self.reth_ws_url)
+            .field("el_rpc_url", &self.el_rpc_url)
+            .field("reconnect_base_ms", &self.reconnect_base_ms)
+            .field("reconnect_max_ms", &self.reconnect_max_ms)
+            .field("handshake_timeout_ms", &self.handshake_timeout_ms)
+            .field("el_rpc_timeout_ms", &self.el_rpc_timeout_ms)
+            .field("ws_head_watchdog_ms", &self.ws_head_watchdog_ms)
+            .field("has_custom_tls_ca_pem", &self.custom_tls_ca_pem.is_some())
+            .field("channel_capacity", &self.channel_capacity)
+            .field("has_input_journal", &self.input_journal.is_some())
+            .finish()
+    }
 }
 
 impl Default for LiveBlockFeedConfig {
@@ -93,7 +114,15 @@ impl Default for LiveBlockFeedConfig {
             ws_head_watchdog_ms: 0,
             custom_tls_ca_pem: None,
             channel_capacity: DEFAULT_CHANNEL_CAPACITY,
+            input_journal: None,
         }
+    }
+}
+
+impl LiveBlockFeedConfig {
+    pub fn with_input_journal(mut self, writer: Arc<AsyncInputJournalWriter>) -> Self {
+        self.input_journal = Some(writer);
+        self
     }
 }
 
@@ -261,6 +290,7 @@ impl SerializedHeadDeliveryState {
 
 struct LiveSharedState {
     clock: Arc<dyn RuntimeClock>,
+    input_journal: Option<Arc<AsyncInputJournalWriter>>,
     execution_epoch: Arc<AtomicU64>,
     delivery: Mutex<SerializedHeadDeliveryState>,
     event_notify: Notify,
@@ -276,6 +306,15 @@ impl LiveSharedState {
             return;
         }
         let received_at_ms = self.clock.now_unix_ms();
+        if let Some(ref j) = self.input_journal {
+            let _ = j.record_head_arrival(
+                received_at_ms,
+                header.number,
+                header.hash,
+                header.parent_hash,
+                header.timestamp_sec,
+            );
+        }
         let mut notify_consumer = false;
         {
             let mut st = lock_ok(&self.delivery);
@@ -489,6 +528,7 @@ impl LiveBlockFeed {
 
         let shared = Arc::new(LiveSharedState {
             clock,
+            input_journal: config.input_journal.clone(),
             execution_epoch: Arc::clone(&execution_epoch),
             delivery: Mutex::new(SerializedHeadDeliveryState::new(cap)),
             event_notify: Notify::new(),
@@ -904,6 +944,14 @@ async fn run_beacon_sse_loop(
         seen_beacon_set.clear();
         shared.counters.beacon_connected.store(true, Ordering::Release);
         shared.counters.beacon_connects.fetch_add(1, Ordering::Relaxed);
+        if let Some(ref j) = shared.input_journal {
+            let _ = j.record_now(
+                shared.clock.now_unix_ms(),
+                InputJournalSource::BlockFeedBeaconSse,
+                InputJournalRecordKind::Connect,
+                Vec::new(),
+            );
+        }
 
         let mut parser = SseFrameParser::new();
         let mut byte_stream = resp.bytes_stream();
@@ -914,6 +962,14 @@ async fn run_beacon_sse_loop(
                 res = shutdown_rx.changed() => {
                     if res.is_err() || *shutdown_rx.borrow() {
                         shared.counters.beacon_connected.store(false, Ordering::Release);
+                        if let Some(ref j) = shared.input_journal {
+                            let _ = j.record_now(
+                                shared.clock.now_unix_ms(),
+                                InputJournalSource::BlockFeedBeaconSse,
+                                InputJournalRecordKind::Disconnect,
+                                Vec::new(),
+                            );
+                        }
                         return;
                     }
                     continue;
@@ -924,6 +980,14 @@ async fn run_beacon_sse_loop(
             let Some(Ok(bytes)) = chunk_opt else {
                 break;
             };
+            if let Some(ref j) = shared.input_journal {
+                let _ = j.record_now(
+                    shared.clock.now_unix_ms(),
+                    InputJournalSource::BlockFeedBeaconSse,
+                    InputJournalRecordKind::SseChunk,
+                    bytes.as_ref().to_vec(),
+                );
+            }
 
             let Ok(raw_events) = parser.push_bytes(&bytes) else {
                 break;
@@ -1023,6 +1087,14 @@ async fn run_beacon_sse_loop(
         }
 
         shared.counters.beacon_connected.store(false, Ordering::Release);
+        if let Some(ref j) = shared.input_journal {
+            let _ = j.record_now(
+                shared.clock.now_unix_ms(),
+                InputJournalSource::BlockFeedBeaconSse,
+                InputJournalRecordKind::Disconnect,
+                Vec::new(),
+            );
+        }
         if *shutdown_rx.borrow() || shared.shutdown_flag.load(Ordering::Acquire) {
             break;
         }
@@ -1187,8 +1259,17 @@ async fn run_reth_ws_loop(
         backoff_ms = base_backoff_ms;
         shared.counters.ws_connected.store(true, Ordering::Release);
         shared.counters.ws_connects.fetch_add(1, Ordering::Relaxed);
+        let connect_ms = shared.clock.now_unix_ms();
+        if let Some(ref j) = shared.input_journal {
+            let _ = j.record_now(
+                connect_ms,
+                InputJournalSource::BlockFeedNewHeads,
+                InputJournalRecordKind::Connect,
+                Vec::new(),
+            );
+        }
 
-        let mut last_business_head_ms = shared.clock.now_unix_ms();
+        let mut last_business_head_ms = connect_ms;
         let tick_ms = if watchdog_ms > 0 {
             (watchdog_ms / 4).clamp(5, 250)
         } else {
@@ -1207,6 +1288,14 @@ async fn run_reth_ws_loop(
                         let _ = write.send(Message::Close(None)).await;
                         let _ = write.flush().await;
                         shared.counters.ws_connected.store(false, Ordering::Release);
+                        if let Some(ref j) = shared.input_journal {
+                            let _ = j.record_now(
+                                shared.clock.now_unix_ms(),
+                                InputJournalSource::BlockFeedNewHeads,
+                                InputJournalRecordKind::Disconnect,
+                                Vec::new(),
+                            );
+                        }
                         return;
                     }
                 }
@@ -1240,16 +1329,34 @@ async fn run_reth_ws_loop(
                         // Control frames NEVER reset business head watchdog.
                     }
                     Some(Ok(Message::Text(txt))) => {
-                        if let Some(header) = parse_new_heads_notification(txt.as_str(), &sub_id) {
-                            last_business_head_ms = shared.clock.now_unix_ms();
+                        let now_ms = shared.clock.now_unix_ms();
+                        if let Some(ref j) = shared.input_journal {
+                            let _ = j.record_now(
+                                now_ms,
+                                InputJournalSource::BlockFeedNewHeads,
+                                InputJournalRecordKind::WsText,
+                                txt.as_bytes().to_vec(),
+                            );
+                        }
+                        if let Some(header) = parse_new_heads_notification(txt.as_str(), Some(&sub_id)) {
+                            last_business_head_ms = now_ms;
                             shared.counters.ws_heads_received.fetch_add(1, Ordering::Relaxed);
                             shared.publish_header(header, BlockFeedSource::RethNewHeads);
                         }
                     }
                     Some(Ok(Message::Binary(bin))) => {
+                        let now_ms = shared.clock.now_unix_ms();
+                        if let Some(ref j) = shared.input_journal {
+                            let _ = j.record_now(
+                                now_ms,
+                                InputJournalSource::BlockFeedNewHeads,
+                                InputJournalRecordKind::WsBinary,
+                                bin.as_ref().to_vec(),
+                            );
+                        }
                         if let Ok(txt) = std::str::from_utf8(bin.as_ref()) {
-                            if let Some(header) = parse_new_heads_notification(txt, &sub_id) {
-                                last_business_head_ms = shared.clock.now_unix_ms();
+                            if let Some(header) = parse_new_heads_notification(txt, Some(&sub_id)) {
+                                last_business_head_ms = now_ms;
                                 shared.counters.ws_heads_received.fetch_add(1, Ordering::Relaxed);
                                 shared.publish_header(header, BlockFeedSource::RethNewHeads);
                             }
@@ -1261,6 +1368,14 @@ async fn run_reth_ws_loop(
         }
 
         shared.counters.ws_connected.store(false, Ordering::Release);
+        if let Some(ref j) = shared.input_journal {
+            let _ = j.record_now(
+                shared.clock.now_unix_ms(),
+                InputJournalSource::BlockFeedNewHeads,
+                InputJournalRecordKind::Disconnect,
+                Vec::new(),
+            );
+        }
         if *shutdown_rx.borrow() || shared.shutdown_flag.load(Ordering::Acquire) {
             break;
         }
@@ -1307,7 +1422,13 @@ fn is_subscribe_error(raw: &str) -> bool {
     obj.get("id").and_then(Value::as_u64) == Some(1) && obj.contains_key("error")
 }
 
-fn parse_new_heads_notification(raw: &str, expected_sub_id: &str) -> Option<BlockHeaderSummary> {
+/// Parses a Reth WebSocket `eth_subscription` `newHeads` JSON-RPC message into a
+/// [`BlockHeaderSummary`]. When `expected_sub_id` is `Some`, strictly validates the subscription
+/// ID; pass `None` when replaying raw wire payloads without subscription handshake state.
+pub fn parse_new_heads_notification(
+    raw: &str,
+    expected_sub_id: Option<&str>,
+) -> Option<BlockHeaderSummary> {
     let parsed: Value = serde_json::from_str(raw).ok()?;
     let obj = parsed.as_object()?;
     if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
@@ -1317,8 +1438,10 @@ fn parse_new_heads_notification(raw: &str, expected_sub_id: &str) -> Option<Bloc
         return None;
     }
     let params = obj.get("params")?.as_object()?;
-    if params.get("subscription").and_then(Value::as_str) != Some(expected_sub_id) {
-        return None;
+    if let Some(expected) = expected_sub_id {
+        if params.get("subscription").and_then(Value::as_str) != Some(expected) {
+            return None;
+        }
     }
     let result = params.get("result")?;
     parse_eth_header_value(result).ok()

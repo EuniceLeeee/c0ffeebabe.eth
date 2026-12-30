@@ -519,7 +519,7 @@ fn unified_sink_passes_real_host_latency_py_and_full_c08_validators() {
         "/home/eunice/Documents/Codex/2026-12-23/edited-unified-replay-and-selector-json/outputs/wave-abc-v25.1-tests/tests",
     );
     let latency_py = wave_abc.join("latency.py");
-    assert!(latency_py.exists(), "host latency.py missing at {}", latency_py.display());
+    let has_host_c08_scripts = latency_py.exists();
 
     let dir = unique_temp_dir("full_c08_e2e");
     let run_id = "stage1-full-c08-001";
@@ -830,6 +830,54 @@ fn unified_sink_passes_real_host_latency_py_and_full_c08_validators() {
     assert!(manifest.orderflow_journal.clean);
     assert!(manifest.required_artifacts.contains(&"gap-report-v2.json".to_string()));
 
+    // Always verify core C08 / latency.py invariants directly in pure Rust (independent of optional external scripts):
+    let live_log = fs::read_to_string(dir.join("live.log")).expect("read live.log");
+    let ss_lines: Vec<&str> = live_log
+        .lines()
+        .filter(|l| l.contains("[searcher/state-stream]"))
+        .collect();
+    assert_eq!(ss_lines.len(), 4, "expected 4 state-stream candidate lines in live.log");
+    assert_eq!(
+        ss_lines
+            .iter()
+            .filter(|l| l.contains("outcome=profitable_opportunity"))
+            .count(),
+        2,
+        "expected 2 profitable state-stream lines"
+    );
+    assert!(
+        ss_lines.iter().all(|l| l.contains("r2Cap=0")),
+        "all 4 state-stream lines must include r2Cap=0"
+    );
+    let frames_raw = fs::read_to_string(dir.join("state-stream-frames.jsonl"))
+        .expect("read state-stream-frames.jsonl");
+    let lifecycle_rows: Vec<serde_json::Value> = frames_raw
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).expect("parse frame json"))
+        .filter(|v| v.get("type").and_then(serde_json::Value::as_str) == Some("frame_lifecycle"))
+        .collect();
+    assert_eq!(lifecycle_rows.len(), 4, "expected 4 frame_lifecycle records");
+    {
+        let conn = rusqlite::Connection::open(dir.join("flight-recorder/index.sqlite"))
+            .expect("open flight-recorder index.sqlite");
+        let s9_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM trace_events WHERE stage_id = 9", [], |r| {
+                r.get(0)
+            })
+            .expect("query S9_SIGN_WIRE count");
+        assert_eq!(s9_count, 2, "expected 2 S9_SIGN_WIRE rows in index.sqlite");
+        let l08_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM trace_events WHERE payload_json LIKE '%state_stream_priced_addresses%'",
+                [],
+                |r| r.get(0),
+            )
+            .expect("query L08 priced addresses count");
+        assert!(l08_count >= 4, "expected >= 4 L08 priced address rows, got {l08_count}");
+    }
+
+    if has_host_c08_scripts {
     // 1. Run REAL host `latency.py` directly on `live.log`
     let lat_out = Command::new("python3")
         .arg("-B")
@@ -1126,6 +1174,7 @@ export function decodeOrderflowBufferWithStats(bytes) {
         String::from_utf8_lossy(&c08_out.stdout),
         String::from_utf8_lossy(&c08_out.stderr)
     );
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }

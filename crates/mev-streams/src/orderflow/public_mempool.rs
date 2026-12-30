@@ -19,9 +19,9 @@ use alloy_primitives::{keccak256, Address, Bytes, B256, U256};
 use alloy_rlp::{Encodable, Header};
 use futures_util::{SinkExt, StreamExt};
 use mev_contracts::{
-    BoxFuture, HotPoolAdmissionConfig, HotPoolTier, OrderflowEvent, OrderflowFeed,
-    OrderflowPayload, OrderflowStreamKind, PublicMempoolTxPayload, RuntimeClock,
-    SimulatedCallPayload,
+    AsyncInputJournalWriter, BoxFuture, HotPoolAdmissionConfig, HotPoolTier,
+    InputJournalRecordKind, InputJournalSource, OrderflowEvent, OrderflowFeed, OrderflowPayload,
+    OrderflowStreamKind, PublicMempoolTxPayload, RuntimeClock, SimulatedCallPayload,
 };
 use serde_json::{json, Value};
 use tokio::sync::{watch, Notify, OwnedSemaphorePermit, Semaphore};
@@ -49,7 +49,7 @@ fn lock_ok<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 /// Configuration for [`PublicMempoolOrderflowFeed`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PublicMempoolFeedConfig {
     /// Local Reth WebSocket endpoint (`ws://127.0.0.1:8546` or `wss://...`).
     pub ws_url: String,
@@ -72,6 +72,29 @@ pub struct PublicMempoolFeedConfig {
     pub custom_tls_ca_pem: Option<String>,
     /// Optional shared counter of active `HighPriority` frames (for R-29 immediate shedding).
     pub high_priority_active: Option<Arc<AtomicUsize>>,
+    /// Optional non-blocking raw-wire `InputJournal` writer tapped BEFORE decoding.
+    pub input_journal: Option<Arc<AsyncInputJournalWriter>>,
+}
+
+impl std::fmt::Debug for PublicMempoolFeedConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PublicMempoolFeedConfig")
+            .field("ws_url", &self.ws_url)
+            .field("full_transactions", &self.full_transactions)
+            .field("el_rpc_url", &self.el_rpc_url)
+            .field("admission", &self.admission)
+            .field("high_watermark", &self.high_watermark)
+            .field("max_seen_hashes", &self.max_seen_hashes)
+            .field("watched_to_addresses", &self.watched_to_addresses)
+            .field("reconnect_base_ms", &self.reconnect_base_ms)
+            .field("reconnect_max_ms", &self.reconnect_max_ms)
+            .field("handshake_timeout_ms", &self.handshake_timeout_ms)
+            .field("el_rpc_timeout_ms", &self.el_rpc_timeout_ms)
+            .field("has_custom_tls_ca_pem", &self.custom_tls_ca_pem.is_some())
+            .field("has_high_priority_active", &self.high_priority_active.is_some())
+            .field("has_input_journal", &self.input_journal.is_some())
+            .finish()
+    }
 }
 
 impl Default for PublicMempoolFeedConfig {
@@ -93,7 +116,15 @@ impl Default for PublicMempoolFeedConfig {
             el_rpc_timeout_ms: DEFAULT_RPC_TIMEOUT_MS,
             custom_tls_ca_pem: None,
             high_priority_active: None,
+            input_journal: None,
         }
+    }
+}
+
+impl PublicMempoolFeedConfig {
+    pub fn with_input_journal(mut self, writer: Arc<AsyncInputJournalWriter>) -> Self {
+        self.input_journal = Some(writer);
+        self
     }
 }
 
@@ -124,6 +155,7 @@ type SimulatedCallSink = Arc<dyn Fn(SimulatedCallPayload) + Send + Sync>;
 
 struct MempoolSharedState {
     clock: Arc<dyn RuntimeClock>,
+    input_journal: Option<Arc<AsyncInputJournalWriter>>,
     best_effort_semaphore: Arc<Semaphore>,
     admission: HotPoolAdmissionConfig,
     high_watermark: usize,
@@ -425,6 +457,7 @@ impl PublicMempoolOrderflowFeed {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let shared = Arc::new(MempoolSharedState {
             clock,
+            input_journal: config.input_journal.clone(),
             best_effort_semaphore: Arc::new(Semaphore::new(permits)),
             admission: config.admission,
             high_watermark,
@@ -515,6 +548,39 @@ impl PublicMempoolOrderflowFeed {
         received_at_ms: u64,
     ) -> bool {
         self.shared.try_admit_payload(payload, received_at_ms)
+    }
+
+    /// Records a connection/reconnection lifecycle transition (shared by live WS & replay).
+    pub fn on_connect(&self) -> u64 {
+        let epoch = self.shared.connection_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.shared.connected.store(true, Ordering::Release);
+        epoch
+    }
+
+    /// Records a disconnection lifecycle transition (shared by live WS & replay).
+    pub fn on_disconnect(&self) {
+        self.shared.connected.store(false, Ordering::Release);
+    }
+
+    /// Directly ingests a raw Reth WS `eth_subscription` text frame through the exact live decoder
+    /// with an explicit `received_at_ms` timestamp (no wall-clock reads, no live RPC calls).
+    ///
+    /// Note: hash-only notifications without an inline tx object are ignored here because their
+    /// resolved `eth_getTransactionByHash` JSON-RPC response body is recorded separately and fed
+    /// via [`Self::ingest_raw_tx_rpc_response`].
+    pub fn ingest_raw_ws_text(&self, text: &str, received_at_ms: u64) -> bool {
+        decode_mempool_ws_text(&self.shared, text, None, received_at_ms, None)
+    }
+
+    /// Directly ingests a raw HTTP JSON-RPC response body from `eth_getTransactionByHash`
+    /// through the exact live decoder with an explicit `received_at_ms` timestamp.
+    pub fn ingest_raw_tx_rpc_response(&self, raw_json: &str, received_at_ms: u64) -> bool {
+        decode_tx_by_hash_rpc_response(&self.shared, raw_json, received_at_ms)
+    }
+
+    /// Non-blockingly pops the next admitted `OrderflowEvent` without starting background WS tasks.
+    pub fn try_pop_event(&self) -> Option<OrderflowEvent> {
+        self.shared.try_pop()
     }
 
     /// Parses a raw RPC pending transaction JSON object using [`parse_pending_tx_payload`] and admits it (`P0-07`).
@@ -807,6 +873,14 @@ async fn run_public_mempool_ws_loop(
         backoff_ms = base_backoff_ms;
         shared.connection_epoch.fetch_add(1, Ordering::AcqRel);
         shared.connected.store(true, Ordering::Release);
+        if let Some(ref j) = shared.input_journal {
+            let _ = j.record_now(
+                shared.clock.now_unix_ms(),
+                InputJournalSource::PublicMempool,
+                InputJournalRecordKind::Connect,
+                Vec::new(),
+            );
+        }
 
         loop {
             tokio::select! {
@@ -816,6 +890,14 @@ async fn run_public_mempool_ws_loop(
                         let _ = write.send(Message::Close(None)).await;
                         let _ = write.flush().await;
                         shared.connected.store(false, Ordering::Release);
+                        if let Some(ref j) = shared.input_journal {
+                            let _ = j.record_now(
+                                shared.clock.now_unix_ms(),
+                                InputJournalSource::PublicMempool,
+                                InputJournalRecordKind::Disconnect,
+                                Vec::new(),
+                            );
+                        }
                         return;
                     }
                 }
@@ -831,11 +913,41 @@ async fn run_public_mempool_ws_loop(
                     }
                     Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
                     Some(Ok(Message::Text(txt))) => {
-                        handle_mempool_message(&shared, txt.as_str(), &active_sub, el_rpc.as_ref());
+                        let now_ms = shared.clock.now_unix_ms();
+                        if let Some(ref j) = shared.input_journal {
+                            let _ = j.record_now(
+                                now_ms,
+                                InputJournalSource::PublicMempool,
+                                InputJournalRecordKind::WsText,
+                                txt.as_bytes().to_vec(),
+                            );
+                        }
+                        handle_mempool_message(
+                            &shared,
+                            txt.as_str(),
+                            &active_sub,
+                            now_ms,
+                            el_rpc.as_ref(),
+                        );
                     }
                     Some(Ok(Message::Binary(bin))) => {
+                        let now_ms = shared.clock.now_unix_ms();
+                        if let Some(ref j) = shared.input_journal {
+                            let _ = j.record_now(
+                                now_ms,
+                                InputJournalSource::PublicMempool,
+                                InputJournalRecordKind::WsBinary,
+                                bin.as_ref().to_vec(),
+                            );
+                        }
                         if let Ok(txt) = std::str::from_utf8(bin.as_ref()) {
-                            handle_mempool_message(&shared, txt, &active_sub, el_rpc.as_ref());
+                            handle_mempool_message(
+                                &shared,
+                                txt,
+                                &active_sub,
+                                now_ms,
+                                el_rpc.as_ref(),
+                            );
                         }
                     }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
@@ -844,6 +956,14 @@ async fn run_public_mempool_ws_loop(
         }
 
         shared.connected.store(false, Ordering::Release);
+        if let Some(ref j) = shared.input_journal {
+            let _ = j.record_now(
+                shared.clock.now_unix_ms(),
+                InputJournalSource::PublicMempool,
+                InputJournalRecordKind::Disconnect,
+                Vec::new(),
+            );
+        }
         if *shutdown_rx.borrow() || shared.stopped.load(Ordering::Acquire) {
             return;
         }
@@ -859,42 +979,75 @@ fn handle_mempool_message(
     shared: &Arc<MempoolSharedState>,
     raw: &str,
     expected_sub: &str,
+    received_at_ms: u64,
     el_rpc: Option<&(String, reqwest::Client)>,
 ) {
+    let _ = decode_mempool_ws_text(shared, raw, Some(expected_sub), received_at_ms, el_rpc);
+}
+
+fn decode_tx_by_hash_rpc_response(
+    shared: &MempoolSharedState,
+    raw_body: &str,
+    received_at_ms: u64,
+) -> bool {
+    let Ok(val) = serde_json::from_str::<Value>(raw_body) else {
+        return false;
+    };
+    let Some(tx_obj) = val.get("result").and_then(Value::as_object) else {
+        return false;
+    };
+    if let Some((payload, reconstructed)) = parse_pending_tx_payload_with_origin(tx_obj) {
+        shared.try_admit_payload_with_origin(payload, received_at_ms, reconstructed)
+    } else {
+        shared
+            .invalid_payloads_dropped
+            .fetch_add(1, Ordering::Relaxed);
+        false
+    }
+}
+
+fn decode_mempool_ws_text(
+    shared: &Arc<MempoolSharedState>,
+    raw: &str,
+    expected_sub: Option<&str>,
+    received_at_ms: u64,
+    el_rpc: Option<&(String, reqwest::Client)>,
+) -> bool {
     let Ok(parsed) = serde_json::from_str::<Value>(raw) else {
-        return;
+        return false;
     };
     let Some(obj) = parsed.as_object() else {
-        return;
+        return false;
     };
     if obj.get("method").and_then(Value::as_str) != Some("eth_subscription") {
-        return;
+        return false;
     }
     let Some(params) = obj.get("params").and_then(Value::as_object) else {
-        return;
+        return false;
     };
-    if params.get("subscription").and_then(Value::as_str) != Some(expected_sub) {
-        return;
+    if let Some(sub) = expected_sub {
+        if params.get("subscription").and_then(Value::as_str) != Some(sub) {
+            return false;
+        }
     }
     let Some(result) = params.get("result") else {
-        return;
+        return false;
     };
-    let now_ms = shared.clock.now_unix_ms();
 
     if let Some(tx_obj) = result.as_object() {
         if let Some((payload, reconstructed)) = parse_pending_tx_payload_with_origin(tx_obj) {
-            shared.try_admit_payload_with_origin(payload, now_ms, reconstructed);
+            return shared.try_admit_payload_with_origin(payload, received_at_ms, reconstructed);
         } else {
             shared
                 .invalid_payloads_dropped
                 .fetch_add(1, Ordering::Relaxed);
+            return false;
         }
-        return;
     }
 
     if let Some(hash_str) = result.as_str() {
         let Ok(tx_hash) = parse_b256(hash_str) else {
-            return;
+            return false;
         };
         if let Some((rpc_url, client)) = el_rpc {
             // R-29 bounded concurrency semaphore for hash -> tx resolution!
@@ -902,13 +1055,13 @@ fn handle_mempool_message(
                 shared
                     .dropped_high_priority_active
                     .fetch_add(1, Ordering::Relaxed);
-                return;
+                return false;
             }
             let Ok(permit) = Arc::clone(&shared.best_effort_semaphore).try_acquire_owned() else {
                 shared
                     .dropped_semaphore_saturated
                     .fetch_add(1, Ordering::Relaxed);
-                return;
+                return false;
             };
             let shared_c = Arc::clone(shared);
             let url_c = rpc_url.clone();
@@ -927,30 +1080,29 @@ fn handle_mempool_message(
                 if !resp.status().is_success() {
                     return;
                 }
-                let Ok(val) = resp.json::<Value>().await else {
+                let Ok(raw_body) = resp.text().await else {
                     return;
                 };
-                if let Some(tx_obj) = val.get("result").and_then(Value::as_object) {
-                    if let Some((payload, reconstructed)) =
-                        parse_pending_tx_payload_with_origin(tx_obj)
-                    {
-                        let ts = shared_c.clock.now_unix_ms();
-                        shared_c.try_admit_payload_with_origin(payload, ts, reconstructed);
-                    } else {
-                        shared_c
-                            .invalid_payloads_dropped
-                            .fetch_add(1, Ordering::Relaxed);
-                    }
+                let ts = shared_c.clock.now_unix_ms();
+                if let Some(ref j) = shared_c.input_journal {
+                    let _ = j.record_now(
+                        ts,
+                        InputJournalSource::PublicMempool,
+                        InputJournalRecordKind::RpcTxByHashJson,
+                        raw_body.as_bytes().to_vec(),
+                    );
                 }
+                let _ = decode_tx_by_hash_rpc_response(&shared_c, &raw_body, ts);
             });
-        } else {
-            // P0-07 fail-closed: hash-only notification without loopback EL RPC cannot yield
+        } else if expected_sub.is_some() {
+            // P0-07 fail-closed: live hash-only notification without loopback EL RPC cannot yield
             // either signed RLP `RawTx` or a valid `SimulatedCall`; drop instead of emitting empty `raw_tx`!
             shared
                 .invalid_payloads_dropped
                 .fetch_add(1, Ordering::Relaxed);
         }
     }
+    false
 }
 
 /// Strictly classifies an Ethereum RPC pending transaction object (`P0-07`):

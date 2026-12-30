@@ -26,6 +26,10 @@ pub use evaluator::{
     FrameR2QuoteProvider, ReplayDiscipline, UnifiedEvaluatorConfig, UnifiedEvaluatorMetrics,
     UnifiedOpportunityEvaluator,
 };
+pub use pricing::{
+    LoopbackRethHistoricalStateReader, DEFAULT_HISTORICAL_RPC_TIMEOUT,
+    DEFAULT_LOOPBACK_RETH_RPC_URL,
+};
 pub use searcher_core::{
     BlockHeadPricer, CutoverSegmentTimings, HeadPricingRequest, HeadPricingResult,
     L0EngineBlockPricer, SearcherCore, SearcherRunOptions, SearcherRunSummary,

@@ -18,8 +18,8 @@
 //!    `fallbackOnly` singleton manager exclusion, `r2Cap == 0`, zero poisoning of healthy public pools.
 //! 3. **Stage 2B.2** (`probe_exec`): R2 probes strictly on `HOT_POOL` (`HighPriority`, R-29),
 //!    witness cache preserving complete `touched_accounts` (R-06), `ExecFact` negative-cache gate
-//!    (R-05), R2/R3a override separation (R-12), `stale_tip:` -> `preempted` (R-23), pure-Rust
-//!    `StartupPrefixBatchProbe` compiler (`mev-selector-vm`), and offline SQLite state seeder.
+//!    (R-05), R2/R3a override separation (R-12), `stale_tip:` -> `preempted` (R-23), and pure-Rust
+//!    `StartupPrefixBatchProbe` compiler (`mev-selector-vm`).
 //! 4. **Stage 2B.3** (`quote_versions`): monotonic `QuoteVersionTracker` with `0`-sentinel (R-07),
 //!    used-edge-only wave pinning (R-08), keepalive/withdraw/disconnect semantics (R-09), `< 1 µs`
 //!    read-only validation, and guarded Bucket B `GuardedOverlayStore` (R-14).
@@ -66,10 +66,9 @@ pub use probe_exec::{
     l0_single_leg_recorder_address, merge_r2_overrides_with_state_diff, parse_canonical_hex_diff,
     resolve_aligned_fee_recipient, resolve_canonical_fee_recipient_address,
     split_r2_and_r3a_overrides, CompiledStartupPrefixProbe, L0DirtyEvmSingleLegDecoded,
-    OfflineFixtureHeader, OfflineSqliteBlockSnapshot, OfflineSqliteSeedStats,
-    OfflineSqliteStateFixture, R2ProbeBatchError, R2ProbeBatchOutput, R2ProbeBatchRequest,
-    R2ProbeExecutor, R2ProbeFailureClass, RegisteredProbeEntry, SharedErc20BalanceSlotMap,
-    SimRejectScope, SplitProbeOverrides, StartupPrefixLegSpec, BATCH_PROBE_RUN_BATCH_SELECTOR,
+    R2ProbeBatchError, R2ProbeBatchOutput, R2ProbeBatchRequest, R2ProbeExecutor,
+    R2ProbeFailureClass, RegisteredProbeEntry, SharedErc20BalanceSlotMap, SimRejectScope,
+    SplitProbeOverrides, StartupPrefixLegSpec, BATCH_PROBE_RUN_BATCH_SELECTOR,
     BOTVM_EXECUTE_SELECTOR, L0_PROBE_TX_GAS_LIMIT,
 };
 pub use quote_versions::{

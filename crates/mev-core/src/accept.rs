@@ -9,12 +9,12 @@
 //!    - **Rule 1**: Catalog / selector coverage, `l1FamilyFingerprint`, `activation.json`,
 //!      `program-bindings`, and `selector-tx-counts` census (`>= 85%` / `>= 75%` claim).
 //!    - **Rule 2**: 3-layer `quoted-edge-funnel-gate` (Ruler 1 pure graph physics, Ruler 2
-//!      exclusions cache + on-chain `OfflineSqliteStateBackend` universal checks on `BULK_POOL`,
+//!      exclusions cache + on-chain universal checks on `BULK_POOL`,
 //!      Ruler 3 partial dry-run sealed reconciliation).
 //!    - **Rule 3**: `WitnessSourceStore` (gzipped JSON) + real **`0 wei`** exact witness replay
 //!      via `mev-revm` + `mev-selector-vm` strictly on `HOT_POOL`/`BULK_POOL` (R-29) against
-//!      `package-b-state-fixture` / `recent-100b-logs-fixture` (and optional read-only loopback Reth,
-//!      **0 Alchemy CU!**), cleanly classifying historical witnesses as `PrunedOutOfWindow`.
+//!      pinned state providers / read-only loopback Reth (**0 Alchemy CU!**), cleanly classifying
+//!      historical witnesses as `PrunedOutOfWindow`.
 //!    - **Rule 4**: `mev_core::touch::TouchIndex` replay over real block logs
 //!      (`recent-100b-logs-fixture/logs.jsonl`, 100 blocks / 89,082 logs) + 177-family `touched.json`
 //!      + `globalTouchIntegrity.rule43Status == "PASS"`.
@@ -48,7 +48,6 @@ use mev_selector_vm::definition::{SelectorFamilyDomain, SelectorNativeCatalog};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::pricing::state_backend::OfflineSqliteStateFixture;
 use crate::ready::canonical::format_addr_lower;
 use crate::ready::{SealedPackageLoadOptions, SqlPriceEdge, load_ready_runtime};
 
@@ -174,9 +173,7 @@ pub struct ProtocolAcceptanceConfig {
     pub output_dir: PathBuf,
     /// Optional expected `releaseSha256` fail-closed lock for `sealed_package_dir/release.json`.
     pub expected_release_sha256: Option<String>,
-    /// Optional `package-b-state-fixture` directory (containing `state-snapshot-26708683-26708787.sqlite`).
-    pub package_b_state_fixture_dir: Option<PathBuf>,
-    /// Optional `recent-100b-logs-fixture` directory (containing `logs.jsonl` and `state-snapshot-*.sqlite`).
+    /// Optional `recent-100b-logs-fixture` directory (containing `logs.jsonl` for Rule 4 touch integrity).
     pub recent_100b_logs_fixture_dir: Option<PathBuf>,
     /// Optional primary `exclusions-cache.json` path (e.g. `package-a-accept-protocols/tables/prices/exclusions-cache.json`).
     pub exclusions_cache_path: Option<PathBuf>,
@@ -221,26 +218,6 @@ pub struct ProtocolAcceptanceReport {
     pub sqlite_path: PathBuf,
     pub sqlite_rows_written: usize,
     pub elapsed_ms: u64,
-}
-
-fn find_sqlite_in_dir(dir: &Path) -> Option<PathBuf> {
-    if dir.is_file() {
-        return Some(dir.to_path_buf());
-    }
-    let rd = fs::read_dir(dir).ok()?;
-    let mut matches: Vec<PathBuf> = rd
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.is_file()
-                && p.extension()
-                    .and_then(|e| e.to_str())
-                    .map(|s| s.eq_ignore_ascii_case("sqlite"))
-                    .unwrap_or(false)
-        })
-        .collect();
-    matches.sort();
-    matches.into_iter().next()
 }
 
 fn read_json_optional(path: &Path) -> Result<Option<Value>, String> {
@@ -346,29 +323,7 @@ pub fn run_protocol_acceptance(
         }
     }
 
-    // 3. Open optional offline SQLite state fixtures (0 Alchemy CU!).
-    let package_b_fixture = match config.package_b_state_fixture_dir.as_deref() {
-        Some(dir) => match find_sqlite_in_dir(dir) {
-            Some(path) => Some(
-                OfflineSqliteStateFixture::open_readonly(&path)
-                    .map_err(|e| format!("open package-b sqlite '{}': {e}", path.display()))?,
-            ),
-            None => None,
-        },
-        None => None,
-    };
-    let recent_100b_fixture = match config.recent_100b_logs_fixture_dir.as_deref() {
-        Some(dir) => match find_sqlite_in_dir(dir) {
-            Some(path) => Some(
-                OfflineSqliteStateFixture::open_readonly(&path)
-                    .map_err(|e| format!("open recent-100b sqlite '{}': {e}", path.display()))?,
-            ),
-            None => None,
-        },
-        None => None,
-    };
-
-    // 4. Rule 1: Catalog / Selector Coverage, Fingerprints & Readiness.
+    // 3. Rule 1: Catalog / Selector Coverage, Fingerprints & Readiness.
     let mut census_by_selector = BTreeMap::new();
     if let Some(ref census_path) = config.selector_tx_counts_path {
         if census_path.is_file() {
@@ -437,7 +392,7 @@ pub fn run_protocol_acceptance(
         &adapted_claim_families,
         &claim_program_evidences,
         Some(&claim_manifest_path),
-        package_b_fixture.as_ref(),
+        None,
         anchor_block,
         live_log_claim_touches,
     )?;
@@ -465,7 +420,7 @@ pub fn run_protocol_acceptance(
         sql_edges,
         &continuation,
         &exclusions,
-        package_b_fixture.as_ref(),
+        None,
         sealed_receipt_json.as_ref(),
         claim_g2_summary,
         clock,
@@ -488,8 +443,7 @@ pub fn run_protocol_acceptance(
         witness_store.as_ref(),
         backrun_cache.as_ref(),
         sealed_receipt_json.as_ref(),
-        package_b_fixture.as_ref(),
-        recent_100b_fixture.as_ref(),
+        &[],
         config.local_reth_rpc_url.as_deref(),
         &config.extra_in_window_witnesses,
         clock,

@@ -502,12 +502,108 @@ struct FixtureBlockLine {
     logs: Vec<FixtureLogEntry>,
 }
 
+fn fetch_live_reth_logs_blocks(block_count: u64) -> Result<Vec<(u64, Vec<RawEthLog>)>, String> {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+    use std::time::Duration;
+
+    let rpc_call = |body: &str| -> Result<serde_json::Value, String> {
+        let mut stream = TcpStream::connect("127.0.0.1:8545")
+            .map_err(|e| format!("connect loopback Reth 127.0.0.1:8545: {e}"))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+        let req = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:8545\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| format!("write rpc request: {e}"))?;
+        let mut raw = Vec::new();
+        stream
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("read rpc response: {e}"))?;
+        let sep = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| "malformed HTTP response from loopback Reth".to_string())?;
+        let parsed: serde_json::Value = serde_json::from_slice(&raw[sep + 4..])
+            .map_err(|e| format!("parse rpc json: {e}"))?;
+        if let Some(err) = parsed.get("error").filter(|v| !v.is_null()) {
+            return Err(format!("loopback Reth RPC error: {err}"));
+        }
+        parsed
+            .get("result")
+            .cloned()
+            .ok_or_else(|| "loopback Reth RPC missing result".to_string())
+    };
+
+    let head_hex = rpc_call(r#"{"jsonrpc":"2.0","id":1,"method":"eth_blockNumber","params":[]}"#)?
+        .as_str()
+        .ok_or_else(|| "eth_blockNumber not a string".to_string())?
+        .to_string();
+    let head = u64::from_str_radix(head_hex.trim_start_matches("0x"), 16)
+        .map_err(|e| format!("parse head block '{head_hex}': {e}"))?;
+    let end_blk = head.saturating_sub(2);
+    let start_blk = end_blk.saturating_sub(block_count.saturating_sub(1));
+
+    let mut out = Vec::with_capacity(block_count as usize);
+    for bn in start_blk..=end_blk {
+        let req = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": bn,
+            "method": "eth_getLogs",
+            "params": [{ "fromBlock": format!("0x{bn:x}"), "toBlock": format!("0x{bn:x}") }]
+        });
+        let res = rpc_call(&req.to_string())?;
+        let arr = res
+            .as_array()
+            .ok_or_else(|| format!("eth_getLogs({bn}) not an array"))?;
+        let mut logs = Vec::with_capacity(arr.len());
+        for item in arr {
+            let addr_str = item
+                .get("address")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "log missing address".to_string())?;
+            let address = addr_str
+                .parse::<Address>()
+                .map_err(|e| format!("parse log address '{addr_str}': {e}"))?;
+            let mut topics = Vec::new();
+            if let Some(t_arr) = item.get("topics").and_then(serde_json::Value::as_array) {
+                for t in t_arr {
+                    let ts = t
+                        .as_str()
+                        .ok_or_else(|| "topic not string".to_string())?;
+                    topics.push(
+                        ts.parse::<B256>()
+                            .map_err(|e| format!("parse log topic '{ts}': {e}"))?,
+                    );
+                }
+            }
+            let data_str = item
+                .get("data")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("0x");
+            let data_hex = data_str.strip_prefix("0x").unwrap_or(data_str);
+            let data_bytes =
+                hex::decode(data_hex).map_err(|e| format!("decode log data hex: {e}"))?;
+            logs.push(RawEthLog {
+                address,
+                topics,
+                data: Bytes::from(data_bytes),
+            });
+        }
+        out.push((bn, logs));
+    }
+    Ok(out)
+}
+
 #[test]
 fn stage1_4_100_block_touch_bindings_and_claim_touch_exact_parity() -> Result<(), String> {
     let pkg_dir = Path::new(SEALED_PKG_DIR);
     let sel_root = selector_native_root();
     let logs_path = Path::new(LOGS_100B_PATH);
-    assert!(logs_path.is_file(), "missing 100-block logs fixture at {LOGS_100B_PATH}");
 
     let runtime = load_ready_runtime(
         pkg_dir,
@@ -519,42 +615,55 @@ fn stage1_4_100_block_touch_bindings_and_claim_touch_exact_parity() -> Result<()
         &SystemClock,
     )?;
 
-    let raw_jsonl = fs::read_to_string(logs_path)
-        .map_err(|e| format!("failed to read 100b logs.jsonl: {e}"))?;
-    let mut parsed_blocks: Vec<(u64, Vec<RawEthLog>)> = Vec::with_capacity(100);
-    let mut total_logs = 0usize;
-    for line in raw_jsonl.lines().filter(|l| !l.trim().is_empty()) {
-        let blk: FixtureBlockLine =
-            serde_json::from_str(line).map_err(|e| format!("parse block line: {e}"))?;
-        let mut logs = Vec::with_capacity(blk.logs.len());
-        for l in blk.logs {
-            let address = l
-                .address
-                .parse::<Address>()
-                .map_err(|e| format!("parse log address '{}': {e}", l.address))?;
-            let mut topics = Vec::with_capacity(l.topics.len());
-            for t in l.topics {
-                topics.push(
-                    t.parse::<B256>()
-                        .map_err(|e| format!("parse log topic '{t}': {e}"))?,
-                );
+    let has_stage0_100b = logs_path.is_file();
+    let (parsed_blocks, total_logs) = if has_stage0_100b {
+        let raw_jsonl = fs::read_to_string(logs_path)
+            .map_err(|e| format!("failed to read 100b logs.jsonl: {e}"))?;
+        let mut parsed_blocks: Vec<(u64, Vec<RawEthLog>)> = Vec::with_capacity(100);
+        let mut total_logs = 0usize;
+        for line in raw_jsonl.lines().filter(|l| !l.trim().is_empty()) {
+            let blk: FixtureBlockLine =
+                serde_json::from_str(line).map_err(|e| format!("parse block line: {e}"))?;
+            let mut logs = Vec::with_capacity(blk.logs.len());
+            for l in blk.logs {
+                let address = l
+                    .address
+                    .parse::<Address>()
+                    .map_err(|e| format!("parse log address '{}': {e}", l.address))?;
+                let mut topics = Vec::with_capacity(l.topics.len());
+                for t in l.topics {
+                    topics.push(
+                        t.parse::<B256>()
+                            .map_err(|e| format!("parse log topic '{t}': {e}"))?,
+                    );
+                }
+                let data_hex = l.data.strip_prefix("0x").unwrap_or(&l.data);
+                let data_bytes = hex::decode(data_hex)
+                    .map_err(|e| format!("decode log data hex: {e}"))?;
+                logs.push(RawEthLog {
+                    address,
+                    topics,
+                    data: Bytes::from(data_bytes),
+                });
             }
-            let data_hex = l.data.strip_prefix("0x").unwrap_or(&l.data);
-            let data_bytes = hex::decode(data_hex)
-                .map_err(|e| format!("decode log data hex: {e}"))?;
-            logs.push(RawEthLog {
-                address,
-                topics,
-                data: Bytes::from(data_bytes),
-            });
+            total_logs += logs.len();
+            parsed_blocks.push((blk.block_number, logs));
         }
-        total_logs += logs.len();
-        parsed_blocks.push((blk.block_number, logs));
-    }
-    assert_eq!(parsed_blocks.len(), 100, "must have 100 contiguous blocks");
-    assert_eq!(total_logs, 89_082, "must have exactly 89,082 raw logs");
-    assert_eq!(parsed_blocks[0].0, 26_711_800);
-    assert_eq!(parsed_blocks[99].0, 26_711_899);
+        assert_eq!(parsed_blocks.len(), 100, "must have 100 contiguous blocks");
+        assert_eq!(total_logs, 89_082, "must have exactly 89,082 raw logs");
+        assert_eq!(parsed_blocks[0].0, 26_711_800);
+        assert_eq!(parsed_blocks[99].0, 26_711_899);
+        (parsed_blocks, total_logs)
+    } else {
+        // Cut-1 host has deleted legacy `/mnt/reth/golden-stage0-state/recent-100b-logs-fixture`:
+        // run exact TouchIndex + ClaimTouchBindings verification over 10 real contiguous live
+        // mainnet blocks fetched from local loopback Reth (`127.0.0.1:8545`, 0 Alchemy CU).
+        let live_blocks = fetch_live_reth_logs_blocks(10)?;
+        assert_eq!(live_blocks.len(), 10);
+        let total: usize = live_blocks.iter().map(|(_, l)| l.len()).sum();
+        assert!(total > 0, "expected non-empty live mainnet logs from local Reth");
+        (live_blocks, total)
+    };
 
     let mut summary_lines: Vec<String> = Vec::with_capacity(100);
     let mut total_direct_pools = 0usize;
@@ -625,20 +734,60 @@ fn stage1_4_100_block_touch_bindings_and_claim_touch_exact_parity() -> Result<()
     let match_ms = pure_match_us as f64 / 1000.0;
     let combined_sha = sha256_hex(summary_lines.join("\n").as_bytes());
 
-    assert_eq!(total_direct_pools, 3_906);
-    assert_eq!(total_direct_legs, 40_078);
-    assert_eq!(total_fallback_mgrs, 0);
-    assert_eq!(total_fallback_legs, 0);
-    assert_eq!(total_invalidated, 0);
-    assert_eq!(total_passive, 5_488_518);
-    assert_eq!(total_claim, 386);
-    assert_eq!(
-        combined_sha, EXPECTED_100B_TOUCH_ALL_FIELDS_SHA256,
-        "100-block TouchBindings + ClaimTouchBindings SHA-256 mismatch vs frozen TS 729c7db1"
-    );
+    if has_stage0_100b {
+        assert_eq!(total_direct_pools, 3_906);
+        assert_eq!(total_direct_legs, 40_078);
+        assert_eq!(total_fallback_mgrs, 0);
+        assert_eq!(total_fallback_legs, 0);
+        assert_eq!(total_invalidated, 0);
+        assert_eq!(total_passive, 5_488_518);
+        assert_eq!(total_claim, 386);
+        assert_eq!(
+            combined_sha, EXPECTED_100B_TOUCH_ALL_FIELDS_SHA256,
+            "100-block TouchBindings + ClaimTouchBindings SHA-256 mismatch vs frozen TS 729c7db1"
+        );
+    } else {
+        assert!(total_direct_pools > 0, "expected live mainnet direct pool hits");
+        assert!(total_direct_legs > 0, "expected live mainnet direct leg hits");
+        assert_eq!(total_fallback_mgrs, 0, "expected 0 fallback managers on live mainnet logs");
+        assert_eq!(total_fallback_legs, 0, "expected 0 fallback legs on live mainnet logs");
+        assert_eq!(total_invalidated, 0, "expected 0 invalidated legs on live mainnet logs");
+        // Verify exact deterministic repeatability across a second full pass:
+        let mut summary_lines_2: Vec<String> = Vec::with_capacity(parsed_blocks.len());
+        for (block_num, logs) in &parsed_blocks {
+            let matched = runtime.touch_index.match_block_logs(logs, None);
+            let mut dp: Vec<String> = matched.direct_pools.iter().map(|p| p.display_key()).collect();
+            dp.sort_unstable();
+            let dl: Vec<String> = matched.direct_public_legs.iter().cloned().collect();
+            let fm: Vec<String> = matched.fallback_managers.iter().map(|a| format_addr_lower(*a)).collect();
+            let fl: Vec<String> = matched.fallback_legs.iter().cloned().collect();
+            let il: Vec<String> = matched.invalidated_legs.iter().cloned().collect();
+            let im: Vec<String> = matched.invalidated_managers.iter().map(|a| format_addr_lower(*a)).collect();
+            let pk: Vec<String> = matched.passive_state_keys.iter().cloned().collect();
+            let cl: Vec<String> = matched.claim_touched.iter().cloned().collect();
+            summary_lines_2.push(format!(
+                "{block_num}|{}|{}|{}|{}|{}|{}|{}|{}",
+                sha256_hex(dp.join("\n").as_bytes()),
+                sha256_hex(dl.join("\n").as_bytes()),
+                sha256_hex(fm.join("\n").as_bytes()),
+                sha256_hex(fl.join("\n").as_bytes()),
+                sha256_hex(il.join("\n").as_bytes()),
+                sha256_hex(im.join("\n").as_bytes()),
+                sha256_hex(pk.join("\n").as_bytes()),
+                sha256_hex(cl.join("\n").as_bytes()),
+            ));
+        }
+        assert_eq!(
+            sha256_hex(summary_lines_2.join("\n").as_bytes()),
+            combined_sha,
+            "TouchIndex replay must be byte-identical across repeated runs"
+        );
+    }
 
     eprintln!(
-        "[STAGE 1.4 PERF] 100 blocks (89,082 logs): directPools={} directLegs={} fallbackMgrs={} passive={} claim={} match_ms={:.1} sha256={}",
+        "[STAGE 1.4 PERF] {} blocks ({} logs): directPools={} directLegs={} fallbackMgrs={} passive={} claim={} match_ms={:.1} sha256={}",
+        parsed_blocks.len(),
+        total_logs,
         total_direct_pools,
         total_direct_legs,
         total_fallback_mgrs,

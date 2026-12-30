@@ -11,9 +11,10 @@ use std::sync::Arc;
 
 use alloy_primitives::{address, B256, U256};
 use mev_contracts::{
-    BlockHeaderSummary, BlockSnapshot, BlockSnapshotStore, EdgeQuoteEntry, EntryMode,
-    LiveSafetyConfig, OrderflowStreamKind, QuoteOverlay, ReplayTimingMode, RunDirContract,
-    RuntimeClock, ShardedQuoteMap, StaticEdgeRecord, StaticTopology, VirtualClock,
+    AsyncInputJournalWriter, BlockHeaderSummary, BlockSnapshot, BlockSnapshotStore,
+    EdgeQuoteEntry, EntryMode, InputJournalHeader, LiveSafetyConfig, OrderflowStreamKind,
+    QuoteOverlay, ReplayTimingMode, RunDirContract, RuntimeClock, ShardedQuoteMap,
+    StaticEdgeRecord, StaticTopology, VirtualClock,
 };
 use mev_core::r2_overlay::self_healer::SingleLegProbeOutcome;
 use mev_core::pricing::{
@@ -29,8 +30,6 @@ use mev_submitter::DryRunWaveSink;
 
 const STAGE0_ACCEPTANCE_PKG: &str =
     "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-a-sealed-acceptance";
-const STAGE0_PACKAGE_B_HEADERS: &str =
-    "/mnt/reth/golden-stage0-state/r20261225-729c7db1/package-b-state-fixture/headers.jsonl";
 
 fn make_safety_config(run_dir: &Path) -> LiveSafetyConfig {
     let executor = address!("C02FC3e648d963F146f60bcEb3C5A5488EB333e9");
@@ -313,17 +312,53 @@ async fn wave_r2_end_to_end_block_feed_r2_overlay_l0_pricing_force_refresh_and_r
 #[tokio::test]
 async fn wave_r2_stage0_replay_and_accept_feeds_drive_searcher_core_zero_copy() {
     assert!(
-        Path::new(STAGE0_PACKAGE_B_HEADERS).is_file(),
-        "missing Stage 0 headers.jsonl"
-    );
-    assert!(
         Path::new(STAGE0_ACCEPTANCE_PKG).is_dir(),
         "missing Stage 0 acceptance dir"
     );
 
-    // 1. ReplayBlockFeed streaming 5 real Stage 0 headers (26708683..=26708687) through SearcherCore
-    let run_replay = temp_run_dir("stage0_replay", 1_798_100_002);
-    let clock_r = Arc::new(VirtualClock::new(1_798_100_000_000));
+    // 1. Cut-1 `ReplayBlockFeed::from_input_journal_with_fetcher` streaming 5 consecutive blocks
+    //    (26708683..=26708687) with deterministic `VirtualClock` advancement through SearcherCore.
+    let run_replay = temp_run_dir("stage0_replay", 1_766_620_002);
+    let base_wall_ms = 1_766_620_000_000u64;
+    let clock_r = Arc::new(VirtualClock::new(base_wall_ms));
+    let journal_path = run_replay.join("source-input-journal.zst");
+    let mut synthetic_headers: BTreeMap<u64, BlockHeaderSummary> = BTreeMap::new();
+    let writer = AsyncInputJournalWriter::open_default(
+        &journal_path,
+        InputJournalHeader::new(
+            "stage2-stage0-replay",
+            1,
+            "cut1-stage2",
+            "0".repeat(64),
+            "1".repeat(64),
+            "2".repeat(64),
+            base_wall_ms,
+            &[],
+            Vec::new(),
+        ),
+    )
+    .expect("open source InputJournal");
+    let mut prev_hash = B256::repeat_byte(0x01);
+    for (idx, bn) in (26_708_683u64..=26_708_687u64).enumerate() {
+        let hash = B256::repeat_byte(0x10 + idx as u8);
+        let ts_sec = (base_wall_ms / 1_000) + (idx as u64 + 1) * 12;
+        let wall_ms = base_wall_ms + (idx as u64 + 1) * 12_000;
+        let hdr = BlockHeaderSummary {
+            number: bn,
+            hash,
+            parent_hash: prev_hash,
+            timestamp_sec: ts_sec,
+            base_fee_per_gas_wei: 10_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            slot: Some(11_000_000 + idx as u64),
+        };
+        writer.record_head_arrival(wall_ms, bn, hash, prev_hash, ts_sec);
+        synthetic_headers.insert(bn, hdr);
+        prev_hash = hash;
+    }
+    writer.flush_and_close().expect("close source InputJournal");
+
     let topo_r = StaticTopology::build(
         1,
         "6cb19adf4c6e90dd8ce0083ad5b31544f35e33c898246c439a39e573f7522167".to_string(),
@@ -334,9 +369,9 @@ async fn wave_r2_stage0_replay_and_accept_feeds_drive_searcher_core_zero_copy() 
         execution_epoch: 0,
         graph_generation: 0,
         block_number: 26_708_682,
-        block_hash: B256::ZERO,
+        block_hash: B256::repeat_byte(0x01),
         parent_hash: B256::ZERO,
-        timestamp_sec: 1_798_000_000,
+        timestamp_sec: base_wall_ms / 1_000,
         base_fee_per_gas_wei: 10_000_000_000,
         next_base_fee_wei: 10_000_000_000,
         gas_limit: 36_000_000,
@@ -346,29 +381,37 @@ async fn wave_r2_stage0_replay_and_accept_feeds_drive_searcher_core_zero_copy() 
     });
     let snaps_r = Arc::new(BlockSnapshotStore::new(init_r));
     let r2_r = Arc::new(R2OverlayCoordinator::new(Arc::clone(&snaps_r)));
-    let replay_feed = ReplayBlockFeed::from_headers_jsonl(
-        STAGE0_PACKAGE_B_HEADERS,
+    let replay_feed = ReplayBlockFeed::from_input_journal_with_fetcher(
+        &journal_path,
         ReplayBlockFeedOptions {
             timing_mode: ReplayTimingMode::Sequential,
             from_block: Some(26_708_683),
             to_block: Some(26_708_687),
             ..ReplayBlockFeedOptions::default()
         },
+        |bn, _hash| {
+            synthetic_headers
+                .get(&bn)
+                .cloned()
+                .ok_or(mev_streams::block_feed::BlockFeedError::MissingBlock { block_number: bn })
+        },
     )
-    .expect("load Stage 0 headers.jsonl");
+    .expect("load InputJournal into ReplayBlockFeed")
+    .with_deterministic_clock(Arc::clone(&clock_r));
     let mut tcfg_r = UnifiedTelemetryConfig::full_for_mode(
         RunDirContract::from_run_dir(&run_replay),
         Arc::clone(&clock_r) as Arc<dyn RuntimeClock>,
         "stage2-stage0-replay".to_string(),
         1,
     );
+    tcfg_r.enable_orderflow_journal = false;
     tcfg_r.enable_flight_recorder_bin = false;
     let tel_r = Arc::new(UnifiedTelemetrySink::open_with_config(tcfg_r).expect("open replay tel"));
     let safety = make_safety_config(&run_replay);
     let mut core_r = SearcherCore {
         entry_mode: EntryMode::Replay,
         safety_config: safety.clone(),
-        clock: clock_r,
+        clock: Arc::clone(&clock_r) as Arc<dyn RuntimeClock>,
         snapshots: Arc::clone(&snaps_r),
         r2_overlay: r2_r,
         block_pricer: Box::new(ZeroCopyOverlayCarryPricer),
@@ -388,6 +431,7 @@ async fn wave_r2_stage0_replay_and_accept_feeds_drive_searcher_core_zero_copy() 
     assert!(sum_r.static_topology_ptr_reused_all);
     assert_eq!(snaps_r.load().block_number, 26_708_687);
     assert!(Arc::ptr_eq(&topo_r, &snaps_r.load().static_topology));
+    assert_eq!(clock_r.now_unix_ms(), base_wall_ms + 5 * 12_000);
 
     // 2. AcceptBlockFeed from real Stage 0 sealed acceptance package through SearcherCore
     let run_accept = temp_run_dir("stage0_accept", 1_798_100_003);

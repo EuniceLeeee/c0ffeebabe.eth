@@ -13,8 +13,11 @@ use serde::{Deserialize, Serialize};
 use crate::feeds::{OrderflowEvent, OrderflowPayload, SimulatedCallPayload};
 use crate::wave_sink::WaveDisposition;
 
-/// Exact 8 artifact families exclusively owned by `mev-searcher` inside `<run_dir>` (Stage 6.5.4).
-pub const SEARCHER_OWNED_ARTIFACTS: [&str; 8] = [
+/// Canonical filename for the single-file zstd-compressed raw InputJournal inside `<run_dir>`.
+pub const INPUT_JOURNAL_FILENAME: &str = "input-journal.zst";
+
+/// Exact 9 artifact families exclusively owned by `mev-searcher` inside `<run_dir>`.
+pub const SEARCHER_OWNED_ARTIFACTS: [&str; 9] = [
     "live.log",
     "state-stream-frames.jsonl",
     "orderflow-journal",
@@ -23,6 +26,7 @@ pub const SEARCHER_OWNED_ARTIFACTS: [&str; 8] = [
     "routes.jsonl",
     "price-continuation",
     "state-stream-shadow.jsonl",
+    INPUT_JOURNAL_FILENAME,
 ];
 
 /// Companion lock/receipt paths written inside `mev-searcher`'s 8 owned families.
@@ -69,7 +73,7 @@ impl ShutdownPhase {
     ];
 }
 
-/// Concrete resolved paths for all 8 `mev-searcher`-owned artifact families under `run_dir`.
+/// Concrete resolved paths for all 9 `mev-searcher`-owned artifact families under `run_dir`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunDirContract {
     pub run_dir: PathBuf,
@@ -84,6 +88,7 @@ pub struct RunDirContract {
     pub routes_jsonl_lock: PathBuf,
     pub price_continuation_dir: PathBuf,
     pub shadow_jsonl: PathBuf,
+    pub input_journal: PathBuf,
 }
 
 impl RunDirContract {
@@ -102,6 +107,7 @@ impl RunDirContract {
             routes_jsonl_lock: root.join("routes.jsonl.lock"),
             price_continuation_dir: root.join("price-continuation"),
             shadow_jsonl: root.join("state-stream-shadow.jsonl"),
+            input_journal: root.join(INPUT_JOURNAL_FILENAME),
             run_dir: root,
         }
     }
@@ -111,8 +117,8 @@ impl RunDirContract {
         HARNESS_OWNED_ARTIFACTS.contains(&rel_name)
     }
 
-    /// Returns all 8 owned family root paths in canonical order.
-    pub fn owned_artifact_paths(&self) -> [&Path; 8] {
+    /// Returns all 9 owned family root paths in canonical order.
+    pub fn owned_artifact_paths(&self) -> [&Path; 9] {
         [
             &self.live_log,
             &self.state_stream_frames_base,
@@ -122,6 +128,7 @@ impl RunDirContract {
             &self.routes_jsonl,
             &self.price_continuation_dir,
             &self.shadow_jsonl,
+            &self.input_journal,
         ]
     }
 }

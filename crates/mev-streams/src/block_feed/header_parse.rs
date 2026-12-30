@@ -26,7 +26,6 @@ pub enum BlockFeedError {
     InvalidUrl(String),
     NonLoopbackRpcRejected(String),
     IoError(String),
-    SqliteError(String),
     JsonParseError(String),
     InvalidHeaderField {
         field: &'static str,
@@ -58,7 +57,6 @@ impl fmt::Display for BlockFeedError {
                 )
             }
             Self::IoError(msg) => write!(f, "block feed io error: {msg}"),
-            Self::SqliteError(msg) => write!(f, "block feed sqlite error: {msg}"),
             Self::JsonParseError(msg) => write!(f, "block feed json parse error: {msg}"),
             Self::InvalidHeaderField { field, detail } => {
                 write!(f, "invalid header field `{field}`: {detail}")

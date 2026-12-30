@@ -18,7 +18,7 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 
-use mev_contracts::{EntryMode, RunDirContract};
+use mev_contracts::{EntryMode, InputJournalReader, RunDirContract, INPUT_JOURNAL_FILENAME};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -263,6 +263,11 @@ pub fn build_run_artifacts_manifest(
         }
     };
     let of_count = of_files.len();
+    let has_orderflow_artifacts = orderflow_enabled
+        || orderflow_receipt.is_some()
+        || !of_files.is_empty()
+        || contract.orderflow_journal_dir.is_dir()
+        || contract.orderflow_journal_close_receipt.is_file();
     let (of_clean, of_queued, of_written, of_flush_errs, of_overflow) = match orderflow_receipt {
         Some(r) => (
             r.clean,
@@ -271,6 +276,9 @@ pub fn build_run_artifacts_manifest(
             r.flush_errors,
             r.dropped_by_overflow,
         ),
+        // When legacy `orderflow-journal` was intentionally not written (Cut-1 `input-journal.zst`),
+        // do not mark the run unclean for its absence.
+        None if !has_orderflow_artifacts => (true, 0, 0, 0, 0),
         None => (false, 0, 0, 0, 0),
     };
 
@@ -278,7 +286,12 @@ pub fn build_run_artifacts_manifest(
     let mut required_set: BTreeSet<String> = BTreeSet::new();
     required_set.insert("live.log".to_string());
     required_set.insert("flight-recorder/index.sqlite".to_string());
-    required_set.insert("orderflow-journal-close-receipt.json".to_string());
+    if has_orderflow_artifacts {
+        required_set.insert("orderflow-journal-close-receipt.json".to_string());
+    }
+    if contract.input_journal.is_file() {
+        required_set.insert(INPUT_JOURNAL_FILENAME.to_string());
+    }
 
     for seg_file in &ss_files {
         required_set.insert(seg_file.clone());
@@ -492,6 +505,18 @@ pub fn verify_run_artifacts_manifest(run_dir: &Path) -> Result<RunArtifactsManif
                 "verify_run_artifacts_manifest failed: required file '{}' is not a regular file",
                 rel
             ));
+        } else if rel == INPUT_JOURNAL_FILENAME {
+            if meta.len() == 0 {
+                return Err(format!(
+                    "verify_run_artifacts_manifest failed: '{INPUT_JOURNAL_FILENAME}' is empty (0 bytes)"
+                ));
+            }
+            InputJournalReader::peek_metadata(&full).map_err(|e| {
+                format!(
+                    "verify_run_artifacts_manifest failed: invalid '{INPUT_JOURNAL_FILENAME}' ({}): {e}",
+                    full.display()
+                )
+            })?;
         }
     }
 
@@ -556,46 +581,55 @@ pub fn verify_run_artifacts_manifest(run_dir: &Path) -> Result<RunArtifactsManif
     }
 
     // 3. Verify orderflow-journal close receipt + segment files + binary integrity
+    //    (optional when Cut-1 `input-journal.zst` replaces legacy `orderflow-journal` inputs).
     let receipt_path = run_dir.join("orderflow-journal-close-receipt.json");
-    let receipt_meta = fs::symlink_metadata(&receipt_path).map_err(|e| {
-        format!(
-            "verify_run_artifacts_manifest failed: missing '{}': {e}",
-            receipt_path.display()
+    let receipt_required = seen_req.contains("orderflow-journal-close-receipt.json")
+        || seen_req.contains("orderflow-journal")
+        || manifest.orderflow_journal.segment_count > 0
+        || manifest.orderflow_journal.records_queued > 0
+        || manifest.orderflow_journal.records_written > 0
+        || receipt_path.exists();
+    if receipt_required {
+        let receipt_meta = fs::symlink_metadata(&receipt_path).map_err(|e| {
+            format!(
+                "verify_run_artifacts_manifest failed: missing '{}': {e}",
+                receipt_path.display()
+            )
+        })?;
+        if receipt_meta.file_type().is_symlink() || !receipt_meta.file_type().is_file() {
+            return Err(
+                "verify_run_artifacts_manifest failed: orderflow-journal-close-receipt.json must be a regular file"
+                    .to_string(),
+            );
+        }
+        let receipt: OrderflowJournalCloseReceipt = serde_json::from_slice(
+            &fs::read(&receipt_path)
+                .map_err(|e| format!("read orderflow-journal-close-receipt.json: {e}"))?,
         )
-    })?;
-    if receipt_meta.file_type().is_symlink() || !receipt_meta.file_type().is_file() {
-        return Err(
-            "verify_run_artifacts_manifest failed: orderflow-journal-close-receipt.json must be a regular file"
-                .to_string(),
-        );
-    }
-    let receipt: OrderflowJournalCloseReceipt = serde_json::from_slice(
-        &fs::read(&receipt_path)
-            .map_err(|e| format!("read orderflow-journal-close-receipt.json: {e}"))?,
-    )
-    .map_err(|e| format!("parse orderflow-journal-close-receipt.json: {e}"))?;
-    if receipt.schema != ORDERFLOW_CLOSE_RECEIPT_SCHEMA {
-        return Err(format!(
-            "verify_run_artifacts_manifest failed: unexpected orderflow receipt schema '{}'",
-            receipt.schema
-        ));
-    }
-    if receipt.run_id != manifest.run_id {
-        return Err(format!(
-            "verify_run_artifacts_manifest failed: orderflow receipt runId '{}' != manifest runId '{}'",
-            receipt.run_id, manifest.run_id
-        ));
-    }
-    if receipt.clean != manifest.orderflow_journal.clean
-        || receipt.records_queued != manifest.orderflow_journal.records_queued
-        || receipt.records_written != manifest.orderflow_journal.records_written
-        || receipt.flush_errors != manifest.orderflow_journal.flush_errors
-        || receipt.dropped_by_overflow != manifest.orderflow_journal.dropped_by_overflow
-    {
-        return Err(
-            "verify_run_artifacts_manifest failed: orderflow-journal-close-receipt.json disagrees with manifest orderflowJournal summary"
-                .to_string(),
-        );
+        .map_err(|e| format!("parse orderflow-journal-close-receipt.json: {e}"))?;
+        if receipt.schema != ORDERFLOW_CLOSE_RECEIPT_SCHEMA {
+            return Err(format!(
+                "verify_run_artifacts_manifest failed: unexpected orderflow receipt schema '{}'",
+                receipt.schema
+            ));
+        }
+        if receipt.run_id != manifest.run_id {
+            return Err(format!(
+                "verify_run_artifacts_manifest failed: orderflow receipt runId '{}' != manifest runId '{}'",
+                receipt.run_id, manifest.run_id
+            ));
+        }
+        if receipt.clean != manifest.orderflow_journal.clean
+            || receipt.records_queued != manifest.orderflow_journal.records_queued
+            || receipt.records_written != manifest.orderflow_journal.records_written
+            || receipt.flush_errors != manifest.orderflow_journal.flush_errors
+            || receipt.dropped_by_overflow != manifest.orderflow_journal.dropped_by_overflow
+        {
+            return Err(
+                "verify_run_artifacts_manifest failed: orderflow-journal-close-receipt.json disagrees with manifest orderflowJournal summary"
+                    .to_string(),
+            );
+        }
     }
     if manifest.orderflow_journal.segment_files.len() != manifest.orderflow_journal.segment_count {
         return Err(format!(
@@ -709,4 +743,92 @@ pub fn verify_run_artifacts_manifest(run_dir: &Path) -> Result<RunArtifactsManif
     }
 
     Ok(manifest)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::telemetry::FlightRecorderSqlite;
+    use mev_contracts::{AsyncInputJournalWriter, InputJournalHeader};
+
+    #[test]
+    fn manifest_recognizes_input_journal_zst_without_legacy_orderflow_journal() {
+        let dir = std::env::temp_dir().join(format!(
+            "mev_manifest_input_journal_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let contract = RunDirContract::from_run_dir(&dir);
+        fs::write(&contract.live_log, "ok\n").expect("write live.log");
+        let sqlite = FlightRecorderSqlite::open(&contract.flight_recorder_sqlite)
+            .expect("open flight-recorder sqlite");
+        sqlite.flush_and_checkpoint().expect("checkpoint");
+        drop(sqlite);
+
+        let header = InputJournalHeader::new(
+            "run-input-journal-test",
+            1,
+            "deadbeef",
+            "rel-sha",
+            "cfg-hash",
+            "ready-hash",
+            1_798_500_000_000,
+            &[],
+            Vec::new(),
+        );
+        let writer =
+            AsyncInputJournalWriter::open_default(&contract.input_journal, header).expect("open");
+        writer.flush_and_close().expect("close");
+
+        let manifest = build_run_artifacts_manifest(
+            EntryMode::Live,
+            "run-input-journal-test",
+            1,
+            1_798_500_001_000,
+            &contract,
+            false,
+            false,
+            false,
+            &BTreeSet::new(),
+            None,
+            None,
+            0,
+            0,
+            false,
+            &[],
+        )
+        .expect("build manifest");
+        assert!(
+            manifest
+                .required_artifacts
+                .contains(&INPUT_JOURNAL_FILENAME.to_string()),
+            "required_artifacts must include input-journal.zst: {:?}",
+            manifest.required_artifacts
+        );
+        assert!(
+            !manifest
+                .required_artifacts
+                .iter()
+                .any(|a| a.starts_with("orderflow-journal")),
+            "required_artifacts must not require deleted orderflow-journal files when unwritten: {:?}",
+            manifest.required_artifacts
+        );
+        assert!(manifest.orderflow_journal.clean);
+        assert!(!manifest.had_gap);
+
+        write_run_artifacts_manifest(&dir, &manifest, "test-1").expect("write manifest");
+        let verified = verify_run_artifacts_manifest(&dir).expect("verify manifest");
+        assert_eq!(verified.run_id, "run-input-journal-test");
+
+        // Fail-closed: corrupting input-journal.zst must fail verification.
+        fs::write(&contract.input_journal, b"not-a-valid-zstd-journal").expect("corrupt");
+        assert!(
+            verify_run_artifacts_manifest(&dir).is_err(),
+            "corrupted input-journal.zst must fail manifest verification"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

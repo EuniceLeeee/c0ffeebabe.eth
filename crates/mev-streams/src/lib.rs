@@ -12,7 +12,10 @@ pub mod state_stream_codec;
 pub mod state_stream_contracts;
 pub mod ws_stream;
 
-pub use block_feed::{AcceptBlockFeed, LiveBlockFeed, ReplayBlockFeed};
+pub use block_feed::{
+    AcceptBlockFeed, LiveBlockFeed, ReplayBlockFeed, ReplayCommittedHeadGate,
+    Wall1xFirstBlockReadyGate,
+};
 pub use orderflow::{
     ClaimOrderflowFeed, MevBlockerOrderflowFeed, MevBlockerWsSendError, MevBlockerWsSender,
     MevShareOrderflowFeed, PublicMempoolOrderflowFeed, ReplayOrderflowFeed, ServoOrderflowFeed,

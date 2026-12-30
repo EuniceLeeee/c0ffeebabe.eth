@@ -5,7 +5,7 @@
 //!   (`txDiscoveryPct >= 75.0%` AND `fullTxDiscoveryPct >= 75.0%`).
 //! - **Gate 2 (Anchor Cold Readiness & Bindings)**: verifies all 207 Stage 0 claim instances
 //!   against all 205 bindings (`claim-bindings.json`), asserts `>= 85.0%` bound coverage, and
-//!   verifies contract bytecode presence for bound claim targets on `OfflineSqliteStateFixture`
+//!   verifies contract bytecode presence for bound claim targets on an optional [`PinnedStateProvider`]
 //!   via `BULK_POOL` (R-29).
 //! - **Gate 3 (Conservation & Natural Witness Verification)**: exact port of
 //!   `evaluateClaimConservation`, verifying `naturalSurplus >= actualClaimed > 0` within
@@ -27,7 +27,7 @@ use mev_revm::shared_bulk_pool;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::pricing::state_backend::{OfflineSqliteStateFixture, PinnedStateProvider};
+use crate::pricing::state_backend::PinnedStateProvider;
 use crate::ready::canonical::format_addr_lower;
 use crate::ready::LoadedReadyRuntime;
 
@@ -388,15 +388,15 @@ fn parse_claim_census_from_manifest(
 
 /// Runs all 4 `claim-acceptance-gates` against the sealed Ready package's claim instances,
 /// bindings, touch bindings, manifest census, real per-program Gate 3 verification evidence (P0-19),
-/// and optional `OfflineSqliteStateFixture`.
+/// and optional pinned [`PinnedStateProvider`].
 #[allow(clippy::too_many_arguments)]
 pub fn evaluate_claim_acceptance_gates(
     ready_runtime: &LoadedReadyRuntime,
     adapted_claim_families: &[&AdaptedFamilyInfo],
     program_evidences: &[ClaimProgramVerificationEvidence],
     claim_manifest_path: Option<&Path>,
-    state_fixture: Option<&Arc<OfflineSqliteStateFixture>>,
-    anchor_block: u64,
+    state_provider: Option<&Arc<dyn PinnedStateProvider>>,
+    _anchor_block: u64,
     live_log_claim_touches: usize,
 ) -> Result<ClaimAcceptanceReport, String> {
     let instances = &ready_runtime.topology.claim_instances;
@@ -527,18 +527,12 @@ pub fn evaluate_claim_acceptance_gates(
         ));
     }
 
-    // Verify bytecode presence on `OfflineSqliteStateFixture` inside `BULK_POOL` (R-29).
-    let (targets_checked_onchain, targets_with_code_onchain) = match state_fixture {
-        Some(fixture) if !bound_targets.is_empty() => {
+    // Verify bytecode presence on optional `PinnedStateProvider` inside `BULK_POOL` (R-29).
+    let (targets_checked_onchain, targets_with_code_onchain) = match state_provider {
+        Some(provider) if !bound_targets.is_empty() => {
             let targets_vec: Vec<Address> = bound_targets.into_iter().collect();
-            let fixture_cloned = Arc::clone(fixture);
-            let blk = if fixture_cloned.block_header(anchor_block).is_ok() {
-                anchor_block
-            } else {
-                fixture_cloned.base_block()
-            };
+            let pinned = Arc::clone(provider);
             shared_bulk_pool().install(move || {
-                let pinned = fixture_cloned.pin_block(blk);
                 let mut checked = 0usize;
                 let mut with_code = 0usize;
                 for addr in targets_vec {

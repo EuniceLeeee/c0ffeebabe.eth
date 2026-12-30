@@ -23,7 +23,7 @@ pub struct Cli {
 pub enum Command {
     /// Live real-time searcher (Beacon SSE + Reth newHeads + 6 orderflow streams + 4-channel WaveSink)
     Live(Box<LiveArgs>),
-    /// Offline 0-CU deterministic / wall-1x preemptive replay against frozen Stage 0 corpora
+    /// Offline 0-CU deterministic / wall-1x preemptive replay against recorded `input-journal.zst`
     Replay(Box<ReplayArgs>),
     /// Offline 0-CU 177-family protocol acceptance harness (full 95k+ quoted edges)
     Accept(Box<AcceptArgs>),
@@ -159,9 +159,6 @@ pub struct LiveArgs {
     /// BlockScan pricing source mode (`fresh-prices` | `shared-live-journal` | `live-continuation`)
     #[arg(long)]
     pub blockscan_pricing_source: Option<String>,
-    /// Explicit `orderflow-journal/` output directory
-    #[arg(long)]
-    pub orderflow_journal_dir: Option<PathBuf>,
     /// Explicit shadow JSONL output path
     #[arg(long)]
     pub shadow_log: Option<PathBuf>,
@@ -189,242 +186,93 @@ pub struct LiveArgs {
     /// Comma-separated selector hexes to force-refresh
     #[arg(long)]
     pub refresh_selectors: Option<String>,
-    /// Record a self-contained persistent tape directory (`state-snapshot.sqlite`,
-    /// `state-stream-frames*.jsonl`, `orderflow-journal/`, `live.log`, `manifest.json`)
-    #[arg(long)]
-    pub record_tape_dir: Option<PathBuf>,
     /// Deterministic stop cap on committed blocks (runs orderly 5-step shutdown after N blocks)
     #[arg(long)]
     pub max_blocks: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum CliReplayDiscipline {
-    #[value(name = "deterministic-parity")]
-    DeterministicParity,
-    #[value(name = "live-equivalent")]
-    LiveEquivalent,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum CliReplayMode {
-    Sequential,
+    #[value(name = "deterministic", alias = "sequential")]
+    Deterministic,
     #[value(name = "wall-1x")]
     Wall1x,
-    #[value(name = "event-overlap")]
-    EventOverlap,
 }
 
 impl From<CliReplayMode> for ReplayTimingMode {
     fn from(value: CliReplayMode) -> Self {
         match value {
-            CliReplayMode::Sequential => ReplayTimingMode::Sequential,
+            CliReplayMode::Deterministic => ReplayTimingMode::Sequential,
             CliReplayMode::Wall1x => ReplayTimingMode::Wall1x,
-            CliReplayMode::EventOverlap => ReplayTimingMode::EventOverlap,
         }
     }
 }
 
+/// Strictly wired replay CLI surface (Cut 1: zero legacy tape/sqlite/frames/orderflow flags,
+/// zero unwired overrides — unknown flags fail fast via clap!).
 #[derive(Debug, Clone, Args)]
 pub struct ReplayArgs {
-    #[command(flatten)]
-    pub common: CommonBootstrapArgs,
-    /// Replay timing discipline (`sequential`, `wall-1x`, or `event-overlap`)
+    /// Path to recorded `input-journal.zst` (or run directory containing `input-journal.zst`)
+    #[arg(long)]
+    pub input_journal: Option<PathBuf>,
+    /// Sealed release package directory (`--release` / `--release-dir` / `--ready-dir`)
+    #[arg(long = "release", visible_alias = "release-dir", visible_alias = "ready-dir")]
+    pub release: Option<PathBuf>,
+    /// Replay timing & execution mode (`deterministic` [alias: `sequential`] or `wall-1x`)
     #[arg(long, value_enum)]
     pub mode: Option<CliReplayMode>,
-    /// Standardized persistent tape directory (honors `MEV_TEST_TAPE_DIR`, defaulting to
-    /// `/opt/mev-cloud/golden-stage0/tapes/latest` when invoked without explicit sub-paths)
-    #[arg(long)]
-    pub tape_dir: Option<PathBuf>,
-    /// Replay execution discipline (`deterministic-parity` | `live-equivalent`)
-    #[arg(long, value_enum)]
-    pub replay_discipline: Option<CliReplayDiscipline>,
-    /// Alias matching TS `--state-stream-timing` (`sequential`, `wall-1x`, or `event-overlap`)
-    #[arg(long)]
-    pub state_stream_timing: Option<String>,
-    /// Optional Stage 0 corpus directory (e.g. `package-b-dryrun`)
-    #[arg(long)]
-    pub corpus_dir: Option<PathBuf>,
-    /// Directory containing recorded `state-stream-frames*.jsonl` segments for offline replay
-    #[arg(long)]
-    pub replay_frames_dir: Option<PathBuf>,
-    /// Offline Stage 0 `package-b-state-fixture` directory (0 Alchemy CU replay state fixture)
-    #[arg(long)]
-    pub package_b_state_fixture: Option<PathBuf>,
-    /// Local Reth MDBX database path for historical replay against local Reth (`SEARCHER_RETH_MDBX_PATH` / `RETH_MDBX_PATH`)
-    #[arg(long)]
-    pub mdbx_path: Option<PathBuf>,
-    /// Seed L0 prices / continuation state from existing `price-continuation` directory
-    #[arg(long)]
-    pub seed_continuation_dir: Option<PathBuf>,
-    /// Emit `gap-report-v2.json` alongside the 8 owned artifacts + `run-artifacts-manifest.json`
-    #[arg(long, default_value_t = false)]
-    pub emit_gap_report: bool,
-    /// Emit `wide-cap-2000-recall.json` alongside replay artifacts
-    #[arg(long, default_value_t = false)]
-    pub emit_wide_cap_recall: bool,
-    /// Run the offline 5-frame Stage 7A real-tool contract smoke harness into `--run-dir`
-    #[arg(long, default_value_t = false)]
-    pub stage7a_smoke: bool,
-    /// Replay execution discipline (`production` | `adapter` | `diagnostic` | `benchmark`)
-    #[arg(long)]
-    pub replay_mode: Option<String>,
-    /// Runtime code source mode (`workspace` | `release`)
-    #[arg(long)]
-    pub runtime_source: Option<String>,
-    /// Output directory alias (`--out-dir`)
-    #[arg(long)]
+    /// Output directory for replay logs & artifacts (`--out-dir` / `--run-dir`)
+    #[arg(long = "out-dir", visible_alias = "run-dir")]
     pub out_dir: Option<PathBuf>,
-    /// Single target block to replay
+    /// External fail-closed SHA-256 identity lock for `<release>/release.json`
     #[arg(long)]
-    pub target_block: Option<u64>,
-    /// Replay through block height
-    #[arg(long)]
-    pub through_block: Option<u64>,
-    /// Replay window start block
-    #[arg(long)]
-    pub from_block: Option<u64>,
-    /// Replay window end block
-    #[arg(long)]
-    pub to_block: Option<u64>,
-    /// Enforce strict block cutoff
+    pub expected_release_sha256: Option<String>,
+    /// Explicit local/dev opt-in allowing unpinned sealed release loading without
+    /// `--expected-release-sha256` / `MEV_EXPECTED_RELEASE_SHA256`
     #[arg(long, default_value_t = false)]
-    pub strict_cutoff: bool,
-    /// Prefix replay through transaction index
+    pub allow_unpinned_release: bool,
+    /// Declarative selector-native venues root directory
     #[arg(long)]
-    pub prefix_through_index: Option<u32>,
-    /// Comma-separated ascending transaction indices for prefix replay
+    pub venues_root: Option<PathBuf>,
+    /// Local loopback Reth JSON-RPC URL (`http://127.0.0.1:8545`, 0 Alchemy CU)
+    #[arg(long = "reth-rpc-url", visible_alias = "rpc-url")]
+    pub reth_rpc_url: Option<String>,
+    /// Optional pure first-block L0 cold-start cache directory (deletable anytime)
     #[arg(long)]
-    pub prefix_tx_indices: Option<String>,
-    /// Victim transaction hash for backrun replay
-    #[arg(long)]
-    pub backrun_victim_tx: Option<String>,
-    /// Backrun channel override
-    #[arg(long)]
-    pub backrun_channel: Option<String>,
-    /// Backrun evaluation budget in ms (diagnostic override)
-    #[arg(long)]
-    pub backrun_eval_budget_ms: Option<u64>,
-    /// Ignore block prefix transactions during backrun replay (diagnostic override)
-    #[arg(long, default_value_t = false)]
-    pub backrun_ignore_block_prefix: bool,
-    /// Replay observed victims from orderflow journal
-    #[arg(long, default_value_t = false)]
-    pub replay_observed_victims: bool,
-    /// Warm state only without executing replays
-    #[arg(long, default_value_t = false)]
-    pub warm_only: bool,
-    /// Disable shared live state reuse
-    #[arg(long, default_value_t = false)]
-    pub no_shared_live_state: bool,
-    /// Shared live state directory
-    #[arg(long)]
-    pub shared_live_state_dir: Option<PathBuf>,
-    /// Seed state directory
-    #[arg(long)]
-    pub seed_state_dir: Option<PathBuf>,
-    /// Comma-separated selector hexes to refresh (diagnostic override)
-    #[arg(long)]
-    pub refresh_selectors: Option<String>,
-    /// Comma-separated selector hexes to disable (diagnostic override)
-    #[arg(long)]
-    pub disable_selectors: Option<String>,
-    /// Block window JSON file
-    #[arg(long)]
-    pub window_file: Option<PathBuf>,
-    /// State-stream replay file path
-    #[arg(long)]
-    pub state_stream_replay_file: Option<PathBuf>,
-    /// State-stream frames JSONL file path
-    #[arg(long)]
-    pub state_stream_frames_file: Option<PathBuf>,
-    /// MEV-Share frames JSONL file path
-    #[arg(long)]
-    pub mev_share_frames_file: Option<PathBuf>,
-    /// Disable state-stream replay
-    #[arg(long, default_value_t = false)]
-    pub no_state_stream_replay: bool,
-    /// Specific transaction hash(es) to replay (repeatable)
-    #[arg(long)]
-    pub tx: Vec<String>,
-    /// File containing transaction hashes to replay
-    #[arg(long)]
-    pub tx_file: Option<PathBuf>,
-    /// Target contract/pool address filter
-    #[arg(long)]
-    pub address: Option<String>,
-    /// Shadow log file path
-    #[arg(long)]
-    pub shadow_log: Option<PathBuf>,
-    /// Live run identifier or directory path (`--live-run`)
-    #[arg(long)]
-    pub live_run: Option<String>,
-    /// Victim selection mode (`--victim-mode`)
-    #[arg(long)]
-    pub victim_mode: Option<String>,
-    /// Root directory containing live runs
-    #[arg(long)]
-    pub live_runs_root: Option<PathBuf>,
-    /// Orderflow journal directory
-    #[arg(long)]
-    pub orderflow_journal_dir: Option<PathBuf>,
-    /// Orderflow window binary path
-    #[arg(long)]
-    pub orderflow_window: Option<PathBuf>,
-    /// Expected run ID lock for fail-closed verification
-    #[arg(long)]
-    pub expected_run_id: Option<String>,
-    /// Include filtered drops during orderflow analysis
-    #[arg(long, default_value_t = false)]
-    pub include_filtered_drops: bool,
-    /// Limit number of processed items
-    #[arg(long)]
-    pub limit: Option<u64>,
-    /// Address-to-block mapping anchor
-    #[arg(long)]
-    pub address_to_block: Option<u64>,
-    /// Skip replay execution
-    #[arg(long, default_value_t = false)]
-    pub no_replay: bool,
-    /// Analyze recorded artifacts only
-    #[arg(long, default_value_t = false)]
-    pub analyze_only: bool,
-    /// Run competitor triage only
-    #[arg(long, default_value_t = false)]
-    pub triage_only: bool,
-    /// Generate `gap-report-v2.json`
-    #[arg(long, default_value_t = false)]
-    pub gap_report: bool,
-    /// Filter by strategy kind (`BLOCKSCAN` | `BACKRUN` | `EXCLUDED`)
-    #[arg(long)]
-    pub strategy_kind: Option<String>,
-    /// Filter by backrun source (`public-mempool` | `mev-blocker` | `servo` | `mev-share` | `state-stream`)
-    #[arg(long)]
-    pub backrun_source: Option<String>,
-    /// Compare against prior run directory/report
-    #[arg(long)]
-    pub compare_run: Option<PathBuf>,
-    /// Export regression fixture to path
-    #[arg(long)]
-    pub export_regression_fixture: Option<PathBuf>,
-    /// Maximum blocks to scan/replay
+    pub l0_cache_dir: Option<PathBuf>,
+    /// Optional deterministic committed-block stop cap
     #[arg(long)]
     pub max_blocks: Option<u64>,
-    /// Ready pool directory
+    /// Replay window start block (inclusive)
     #[arg(long)]
-    pub ready_pool_dir: Option<PathBuf>,
-    /// Ready window size in blocks
+    pub from_block: Option<u64>,
+    /// Replay window end block (inclusive)
     #[arg(long)]
-    pub ready_window_blocks: Option<u64>,
-    /// Disable automatic Ready build
+    pub to_block: Option<u64>,
+    /// Ethereum chain ID (mainnet = 1)
+    #[arg(long)]
+    pub chain_id: Option<u64>,
+    /// Deployed BotVM executor address (`0x...`)
+    #[arg(long)]
+    pub botvm_address: Option<String>,
+    /// Deployed BotVM owner address (`0x...`)
+    #[arg(long)]
+    pub botvm_owner: Option<String>,
+    /// Maximum hop depth for enumeration (`2..=6`)
+    #[arg(long)]
+    pub max_hops: Option<u32>,
+    /// Emit structured JSON summary to stdout
     #[arg(long, default_value_t = false)]
-    pub no_auto_build_ready: bool,
-    /// Allow stale Ready package
+    pub json: bool,
+    /// Stage 1 Ready + Telemetry smoke verification without replaying journal records
     #[arg(long, default_value_t = false)]
-    pub allow_stale_ready: bool,
-    /// Maximum number of replays to execute
+    pub verify_ready_only: bool,
+    /// Optional bounded wait (ms) before natural exit so OS `SIGTERM` graceful drain can be tested cleanly
     #[arg(long)]
-    pub max_replays: Option<u64>,
+    pub hold_for_signal_ms: Option<u64>,
+    /// Run the offline 5-frame Stage 7A real-tool contract smoke harness into `--out-dir`/`--run-dir`
+    #[arg(long, default_value_t = false)]
+    pub stage7a_smoke: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -449,10 +297,7 @@ pub struct AcceptArgs {
     /// Seed isolated tables/prices from existing continuation directory
     #[arg(long)]
     pub seed_continuation_dir: Option<PathBuf>,
-    /// Offline Stage 0 `package-b-state-fixture` directory (0 Alchemy CU Rule 2/3 witness replay)
-    #[arg(long)]
-    pub package_b_state_fixture: Option<PathBuf>,
-    /// Offline Stage 0 `recent-100b-logs-fixture` directory (0 Alchemy CU Rule 4 100-block touch replay)
+    /// Optional 100-block logs fixture directory (`logs.jsonl`) for Rule 4 touch integrity
     #[arg(long)]
     pub recent_100b_logs_fixture: Option<PathBuf>,
     /// Parquet store root directory

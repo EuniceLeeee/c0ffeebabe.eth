@@ -176,6 +176,10 @@ pub struct SearcherRunOptions {
     /// When `Some(n)` (`n > 0`), once `n` blocks have committed and the next head arrives,
     /// `SearcherCore` stops ingress cleanly and executes orderly 5-step shutdown!
     pub max_blocks: Option<u64>,
+    /// When `true` (deterministic replay mode), disables wall-clock (`Instant`) queue expiry
+    /// checks so pending tasks are never dropped based on host CPU speed. Live and Wall1x keep
+    /// `false` (exact live deadline behavior).
+    pub disable_wall_deadlines: bool,
 }
 
 /// Output produced by [`BlockHeadPricer::price_block`] for atomic publication via
@@ -962,6 +966,7 @@ struct UnifiedDispatchCore {
     independent_defer_state_stream_threshold: Option<usize>,
     independent_queue_cap: usize,
     independent_queue_deadline_override_ms: Option<u64>,
+    disable_wall_deadlines: bool,
 }
 
 impl UnifiedDispatchCore {
@@ -969,6 +974,7 @@ impl UnifiedDispatchCore {
         mode: DispatchExecutionMode,
         runtime: SharedEvalRuntime,
         source_profiles: SourceExecutionProfileTable,
+        disable_wall_deadlines: bool,
     ) -> Arc<Self> {
         Arc::new(
             Self::build_with_options(
@@ -979,6 +985,7 @@ impl UnifiedDispatchCore {
                 None,
                 default_independent_max_in_flight(),
                 default_independent_defer_state_stream_threshold(),
+                disable_wall_deadlines,
             )
             .with_source_profiles(source_profiles),
         )
@@ -1001,9 +1008,11 @@ impl UnifiedDispatchCore {
             Some(independent_queue_deadline_ms.max(1)),
             independent_max_in_flight,
             independent_defer_state_stream_threshold,
+            false,
         ))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_with_options(
         mode: DispatchExecutionMode,
         runtime: SharedEvalRuntime,
@@ -1012,11 +1021,14 @@ impl UnifiedDispatchCore {
         independent_queue_deadline_override_ms: Option<u64>,
         independent_max_in_flight: usize,
         independent_defer_state_stream_threshold: Option<usize>,
+        disable_wall_deadlines: bool,
     ) -> Self {
         let best_effort_max_in_flight = shared_hot_pool_dispatcher()
             .config()
             .best_effort_max_in_flight
             .max(1);
+        let effective_disable_wall_deadlines =
+            disable_wall_deadlines && runtime.entry_mode != EntryMode::Live;
         let scheduler = Arc::clone(shared_compute_scheduler());
         Self {
             mode,
@@ -1051,6 +1063,7 @@ impl UnifiedDispatchCore {
             independent_defer_state_stream_threshold,
             independent_queue_cap: independent_queue_cap.max(1),
             independent_queue_deadline_override_ms,
+            disable_wall_deadlines: effective_disable_wall_deadlines,
         }
     }
 
@@ -1313,6 +1326,9 @@ impl UnifiedDispatchCore {
         source: OpportunitySource,
         task_received_at_ms: u64,
     ) -> u64 {
+        if self.disable_wall_deadlines {
+            return u64::MAX;
+        }
         let now_ms = self.runtime.clock.now_unix_ms();
         let base_ms = if task_received_at_ms > 0
             && task_received_at_ms <= now_ms
@@ -1348,6 +1364,9 @@ impl UnifiedDispatchCore {
                 .is_none()
         {
             return true;
+        }
+        if self.disable_wall_deadlines {
+            return false;
         }
         let source_deadline_ms = self.effective_queue_deadline_ms(pending.task.source);
         now_ms >= pending.deadline_at_ms
@@ -2607,18 +2626,20 @@ struct UnifiedEvalDispatcher<'a> {
 impl<'a> UnifiedEvalDispatcher<'a> {
     fn new_serial(runtime: SharedEvalRuntime, evaluator: &'a dyn OpportunityEvaluator) -> Self {
         let profiles = evaluator.source_execution_profiles().unwrap_or_default();
-        Self::new_serial_with_source_profiles(runtime, evaluator, profiles)
+        Self::new_serial_with_source_profiles(runtime, evaluator, profiles, false)
     }
 
     fn new_serial_with_source_profiles(
         runtime: SharedEvalRuntime,
         evaluator: &'a dyn OpportunityEvaluator,
         source_profiles: SourceExecutionProfileTable,
+        disable_wall_deadlines: bool,
     ) -> Self {
         let core = UnifiedDispatchCore::new_with_source_profiles(
             DispatchExecutionMode::SerialDrain,
             runtime,
             source_profiles,
+            disable_wall_deadlines,
         );
         Self {
             core,
@@ -2633,19 +2654,21 @@ impl<'a> UnifiedEvalDispatcher<'a> {
         evaluator: Arc<E>,
     ) -> Self {
         let profiles = evaluator.source_execution_profiles().unwrap_or_default();
-        Self::new_concurrent_with_source_profiles(runtime, evaluator, profiles)
+        Self::new_concurrent_with_source_profiles(runtime, evaluator, profiles, false)
     }
 
     fn new_concurrent_with_source_profiles<E: OpportunityEvaluator + ?Sized + 'static>(
         runtime: SharedEvalRuntime,
         evaluator: Arc<E>,
         source_profiles: SourceExecutionProfileTable,
+        disable_wall_deadlines: bool,
     ) -> Self {
         let dyn_eval: Arc<dyn OpportunityEvaluator> = Arc::new(ArcEvaluatorAdapter(evaluator));
         let core = UnifiedDispatchCore::new_with_source_profiles(
             DispatchExecutionMode::ConcurrentLive,
             runtime,
             source_profiles,
+            disable_wall_deadlines,
         );
         let workers = ConcurrentCoordWorkers::new(Arc::clone(&core), dyn_eval);
         Self {
@@ -3132,6 +3155,7 @@ impl SearcherCore {
                 async_hot_pool_dispatch,
                 allow_cutover_preemption,
                 max_blocks: None,
+                disable_wall_deadlines: false,
             },
         )
         .await
@@ -3174,12 +3198,14 @@ impl SearcherCore {
                 runtime,
                 evaluator,
                 source_profiles,
+                options.disable_wall_deadlines,
             )
         } else {
             UnifiedEvalDispatcher::new_serial_with_source_profiles(
                 runtime,
                 &serial_adapter,
                 source_profiles,
+                options.disable_wall_deadlines,
             )
         };
         self.run_event_loop(
@@ -10451,6 +10477,7 @@ mod tests {
                         async_hot_pool_dispatch,
                         allow_cutover_preemption: false,
                         max_blocks: None,
+                        disable_wall_deadlines: false,
                     },
                 )
                 .await
@@ -11523,6 +11550,7 @@ mod tests {
                     async_hot_pool_dispatch: true,
                     allow_cutover_preemption: true,
                     max_blocks: None,
+                    disable_wall_deadlines: false,
                 },
             )
             .await

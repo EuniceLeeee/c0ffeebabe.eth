@@ -2,9 +2,8 @@
 //! Live-First Synchronized 3-Entrypoint `BlockFeed` (`LiveBlockFeed`, `ReplayBlockFeed`, `AcceptBlockFeed`).
 //!
 //! 0 Alchemy CU: all live network tests run against real local `127.0.0.1:0` TCP mock servers
-//! (Beacon SSE + EL JSON-RPC + Reth WS `newHeads`), and all offline fixture tests read directly
-//! from frozen Stage 0 artifacts under `/mnt/reth/golden-stage0-state/r20261225-729c7db1/` and
-//! `/opt/mev-cloud/golden-stage0/r20261225-729c7db1/`.
+//! (Beacon SSE + EL JSON-RPC + Reth WS `newHeads`), and offline replay tests run against real
+//! `input-journal.zst` files (zero legacy `headers.jsonl` or SQLite replay loaders).
 
 #![forbid(unsafe_code)]
 
@@ -17,12 +16,13 @@ use std::time::{Duration, Instant};
 use alloy_primitives::B256;
 use futures_util::{SinkExt, StreamExt};
 use mev_contracts::{
-    BlockEvent, BlockFeed, BlockFeedSource, BlockHeaderSummary, RebasedWall1xClock,
-    ReplayTimingMode, RuntimeClock, SystemClock, VirtualClock,
+    AsyncInputJournalWriter, BlockEvent, BlockFeed, BlockFeedSource, BlockHeaderSummary,
+    InputJournalHeader, InputJournalRecord, InputJournalRecordKind, InputJournalSource,
+    RebasedWall1xClock, ReplayTimingMode, RuntimeClock, SystemClock, VirtualClock,
 };
 use mev_streams::block_feed::{
-    is_recoverable_snapshot_incompatibility_error, AcceptBlockFeed, BlockFeedError, LiveBlockFeed,
-    LiveBlockFeedConfig, ReplayBlockFeed, ReplayBlockFeedOptions,
+    AcceptBlockFeed, BlockFeedError, LiveBlockFeed, LiveBlockFeedConfig, ReplayBlockFeed,
+    ReplayBlockFeedOptions,
 };
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -30,16 +30,6 @@ use tokio::net::TcpListener;
 use tokio::sync::{broadcast, Notify};
 use tokio_tungstenite::tungstenite::protocol::Message;
 
-const PACKAGE_B_HEADERS_JSONL: &str =
-    "/mnt/reth/golden-stage0-state/r20261225-729c7db1/package-b-state-fixture/headers.jsonl";
-const PACKAGE_B_SQLITE: &str =
-    "/mnt/reth/golden-stage0-state/r20261225-729c7db1/package-b-state-fixture/state-snapshot-26708683-26708787.sqlite";
-const RECENT_100B_HEADERS_JSONL: &str =
-    "/mnt/reth/golden-stage0-state/r20261225-729c7db1/recent-100b-logs-fixture/headers.jsonl";
-const RECENT_100B_SQLITE: &str =
-    "/mnt/reth/golden-stage0-state/r20261225-729c7db1/recent-100b-logs-fixture/state-snapshot-26711799-26711899.sqlite";
-const RECENT_100B_PARENT_HEADER: &str =
-    "/mnt/reth/golden-stage0-state/r20261225-729c7db1/recent-100b-logs-fixture/parent-header.json";
 const SEALED_ACCEPTANCE_DIR: &str =
     "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-a-sealed-acceptance";
 
@@ -376,6 +366,7 @@ async fn live_beacon_sse_and_ws_new_heads_race_dedup_first_arrival_wins() {
         ws_head_watchdog_ms: 0,
         custom_tls_ca_pem: None,
         channel_capacity: 64,
+        ..LiveBlockFeedConfig::default()
     };
     let mut feed = LiveBlockFeed::with_config(cfg, Arc::clone(&clock) as Arc<dyn RuntimeClock>);
     feed.start().expect("start live block feed");
@@ -506,6 +497,7 @@ async fn live_same_height_reorg_and_parent_hash_discontinuity_emit_immediate_reo
         ws_head_watchdog_ms: 0,
         custom_tls_ca_pem: None,
         channel_capacity: 64,
+        ..LiveBlockFeedConfig::default()
     };
     let mut feed = LiveBlockFeed::with_config(cfg, Arc::clone(&clock) as Arc<dyn RuntimeClock>);
     feed.start().expect("start feed");
@@ -745,6 +737,7 @@ async fn live_disconnect_and_exponential_backoff_reconnect_both_beacon_sse_and_w
             ws_head_watchdog_ms: 0,
             custom_tls_ca_pem: None,
             channel_capacity: 32,
+            ..LiveBlockFeedConfig::default()
         },
         Arc::clone(&clock) as Arc<dyn RuntimeClock>,
     );
@@ -781,6 +774,7 @@ async fn live_disconnect_and_exponential_backoff_reconnect_both_beacon_sse_and_w
             ws_head_watchdog_ms: 0,
             custom_tls_ca_pem: None,
             channel_capacity: 32,
+            ..LiveBlockFeedConfig::default()
         },
         Arc::clone(&clock) as Arc<dyn RuntimeClock>,
     );
@@ -921,6 +915,7 @@ async fn live_ws_rfc6455_ping_pong_under_5ms_and_never_resets_business_watchdog_
             ws_head_watchdog_ms: 180, // MUST trip even though server sends Pings every 4ms under load!
             custom_tls_ca_pem: None,
             channel_capacity: 32,
+            ..LiveBlockFeedConfig::default()
         },
         Arc::clone(&clock) as Arc<dyn RuntimeClock>,
     );
@@ -979,6 +974,7 @@ async fn live_ws_rfc6455_ping_pong_under_5ms_and_never_resets_business_watchdog_
             ws_head_watchdog_ms: 0,
             custom_tls_ca_pem: None,
             channel_capacity: 16,
+            ..LiveBlockFeedConfig::default()
         },
         Arc::clone(&vclock) as Arc<dyn RuntimeClock>,
     );
@@ -1019,6 +1015,7 @@ async fn live_graceful_cancellation_via_shutdown_signal() {
             ws_head_watchdog_ms: 0,
             custom_tls_ca_pem: None,
             channel_capacity: 32,
+            ..LiveBlockFeedConfig::default()
         },
         Arc::clone(&clock) as Arc<dyn RuntimeClock>,
     );
@@ -1082,29 +1079,97 @@ async fn live_graceful_cancellation_via_shutdown_signal() {
 }
 
 #[tokio::test]
-async fn replay_stage0_package_b_105_headers_jsonl_and_sqlite_exact_parity() {
-    assert!(
-        Path::new(PACKAGE_B_HEADERS_JSONL).is_file(),
-        "missing Stage 0 fixture {PACKAGE_B_HEADERS_JSONL}"
-    );
-    assert!(
-        Path::new(PACKAGE_B_SQLITE).is_file(),
-        "missing Stage 0 SQLite {PACKAGE_B_SQLITE}"
+async fn replay_input_journal_roundtrip_via_live_tap_and_loopback_reth_rpc() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "mev-stage2-input-journal-block-feed-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+    let journal_path = tmp_dir.join("input-journal.zst");
+
+    let h1 = make_header(26_800_100, 0x21, 0x20, Some(12_100_100));
+    let h2 = make_header(26_800_101, 0x22, 0x21, Some(12_100_101));
+    let h3 = make_header(26_800_102, 0x23, 0x22, Some(12_100_102));
+
+    let map = Arc::new(Mutex::new(HashMap::from([
+        (h1.hash, h1.clone()),
+        (h2.hash, h2.clone()),
+        (h3.hash, h3.clone()),
+    ])));
+    let latest = Arc::new(Mutex::new(Some(h3.clone())));
+    let (el_url, _calls, el_handle) = spawn_mock_el_rpc(map, latest).await;
+    let (ws_url, ws_tx, _wc, ws_ready, ws_handle) = spawn_mock_ws_new_heads().await;
+
+    let live_clock = Arc::new(VirtualClock::new(1_798_500_000_000));
+    let writer = Arc::new(
+        AsyncInputJournalWriter::open_default(
+            &journal_path,
+            InputJournalHeader::new(
+                "stage2-live-tap",
+                1,
+                "deadbeef",
+                "rel",
+                "cfg",
+                "ready",
+                1_798_500_000_000,
+                &[],
+                Vec::new(),
+            ),
+        )
+        .expect("open input journal"),
     );
 
-    let clock = VirtualClock::new(1_798_214_459_000);
+    // 1. LiveBlockFeed records raw WS newHeads + HeadArrival into input-journal.zst.
+    let mut live_feed = LiveBlockFeed::with_config(
+        LiveBlockFeedConfig {
+            reth_ws_url: Some(ws_url),
+            input_journal: Some(Arc::clone(&writer)),
+            ..LiveBlockFeedConfig::default()
+        },
+        Arc::clone(&live_clock) as Arc<dyn RuntimeClock>,
+    );
+    live_feed.start().expect("start live");
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while !live_feed.metrics().ws_connected {
+            ws_ready.notified().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("ws connected");
 
-    // 1. Stream all 105 hash-chained headers from headers.jsonl (26708683..26708787)
-    let mut jsonl_feed = ReplayBlockFeed::from_headers_jsonl(
-        PACKAGE_B_HEADERS_JSONL,
-        ReplayBlockFeedOptions::default(),
+    for (idx, hdr) in [&h1, &h2, &h3].iter().enumerate() {
+        live_clock.set_unix_ms(1_798_500_000_100 + (idx as u64) * 500);
+        let _ = ws_tx.send(header_to_rpc_json(hdr));
+        let ev = tokio::time::timeout(Duration::from_secs(2), live_feed.next_event(live_clock.as_ref()))
+            .await
+            .expect("live head timeout")
+            .expect("live head");
+        assert!(matches!(ev, BlockEvent::NewHead { ref header, .. } if header.number == hdr.number));
+    }
+    live_feed.shutdown();
+    writer.flush_and_close().expect("flush input journal");
+
+    // 2. ReplayBlockFeed::from_input_journal fetches canonical headers from loopback Reth RPC
+    //    and restores exact recorded arrival wall_ms while advancing deterministic VirtualClock!
+    let replay_clock = Arc::new(VirtualClock::new(1_798_500_000_000));
+    let mut replay_feed = ReplayBlockFeed::from_input_journal(
+        &journal_path,
+        &el_url,
+        ReplayBlockFeedOptions {
+            expected_first_parent_hash: Some(h1.parent_hash),
+            ..ReplayBlockFeedOptions::default()
+        },
     )
-    .expect("load package-b headers.jsonl");
-    assert_eq!(jsonl_feed.remaining_headers(), 105);
+    .await
+    .expect("load ReplayBlockFeed from input-journal.zst + mock Reth RPC")
+    .with_deterministic_clock(Arc::clone(&replay_clock));
+    assert_eq!(replay_feed.remaining_headers(), 3);
 
-    let mut jsonl_headers = Vec::with_capacity(105);
+    let mut replayed = Vec::new();
     let mut saw_eos = false;
-    while let Some(ev) = jsonl_feed.next_event(&clock).await {
+    while let Some(ev) = replay_feed.next_event(replay_clock.as_ref()).await {
         match ev {
             BlockEvent::NewHead {
                 header,
@@ -1113,9 +1178,9 @@ async fn replay_stage0_package_b_105_headers_jsonl_and_sqlite_exact_parity() {
                 received_at_ms,
             } => {
                 assert_eq!(source, BlockFeedSource::ReplayDisk);
-                assert_eq!(execution_epoch, (jsonl_headers.len() + 1) as u64);
-                assert_eq!(received_at_ms, clock.now_unix_ms());
-                jsonl_headers.push(header);
+                assert_eq!(execution_epoch, (replayed.len() + 1) as u64);
+                assert_eq!(replay_clock.now_unix_ms(), received_at_ms);
+                replayed.push((header, received_at_ms));
             }
             BlockEvent::EndOfStream { reason } => {
                 assert_eq!(reason, "replay_blocks_exhausted");
@@ -1125,107 +1190,106 @@ async fn replay_stage0_package_b_105_headers_jsonl_and_sqlite_exact_parity() {
         }
     }
     assert!(saw_eos);
-    assert_eq!(jsonl_headers.len(), 105);
-    assert_eq!(jsonl_headers.first().map(|h| h.number), Some(26_708_683));
-    assert_eq!(jsonl_headers.last().map(|h| h.number), Some(26_708_787));
-    for pair in jsonl_headers.windows(2) {
-        assert_eq!(pair[1].number, pair[0].number + 1);
-        assert_eq!(pair[1].parent_hash, pair[0].hash);
-    }
+    assert_eq!(replayed.len(), 3);
+    assert_eq!(replayed[0].0.number, h1.number);
+    assert_eq!(replayed[0].0.hash, h1.hash);
+    assert_eq!(replayed[0].1, 1_798_500_000_100);
+    assert_eq!(replayed[1].0.number, h2.number);
+    assert_eq!(replayed[1].1, 1_798_500_000_600);
+    assert_eq!(replayed[2].0.number, h3.number);
+    assert_eq!(replayed[2].1, 1_798_500_001_100);
 
-    // 2. Stream exact same window from Stage 0 SQLite `headers` table and verify 105/105 exact parity!
-    let mut sqlite_feed = ReplayBlockFeed::from_sqlite(
-        PACKAGE_B_SQLITE,
-        ReplayBlockFeedOptions {
-            from_block: Some(26_708_683),
-            to_block: Some(26_708_787),
-            ..ReplayBlockFeedOptions::default()
-        },
+    // Non-loopback Reth RPC must fail closed (0 Alchemy CU invariant).
+    let non_local_err = ReplayBlockFeed::from_input_journal(
+        &journal_path,
+        "https://eth-mainnet.g.alchemy.com/v2/secret",
+        ReplayBlockFeedOptions::default(),
     )
-    .expect("load package-b sqlite headers");
-    let mut sqlite_headers = Vec::with_capacity(105);
-    while let Some(ev) = sqlite_feed.next_event(&clock).await {
-        if let BlockEvent::NewHead { header, .. } = ev {
-            sqlite_headers.push(header);
-        }
-    }
-    assert_eq!(sqlite_headers.len(), 105);
-    assert_eq!(
-        sqlite_headers, jsonl_headers,
-        "105/105 SQLite headers must match headers.jsonl bit-for-bit!"
-    );
+    .await
+    .err()
+    .expect("must reject non-loopback Reth RPC");
+    assert!(matches!(non_local_err, BlockFeedError::NonLoopbackRpcRejected(_)));
 
-    // 3. Also verify all 361 headers (256 lookback + 105 window) in SQLite form an unbroken parent chain
-    let full_sqlite_feed =
-        ReplayBlockFeed::from_sqlite(PACKAGE_B_SQLITE, ReplayBlockFeedOptions::default())
-            .expect("full 361-block sqlite chain must validate cleanly");
-    assert_eq!(full_sqlite_feed.remaining_headers(), 361);
+    ws_handle.abort();
+    el_handle.abort();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 #[tokio::test]
-async fn replay_stage0_recent_100b_headers_jsonl_and_sqlite_exact_parity() {
-    assert!(
-        Path::new(RECENT_100B_HEADERS_JSONL).is_file(),
-        "missing Stage 0 fixture {RECENT_100B_HEADERS_JSONL}"
-    );
-    assert!(
-        Path::new(RECENT_100B_SQLITE).is_file(),
-        "missing Stage 0 SQLite {RECENT_100B_SQLITE}"
-    );
+async fn replay_input_journal_from_to_block_window_and_fetcher_parity() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "mev-stage2-input-journal-window-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+    let journal_path = tmp_dir.join("input-journal.zst");
 
-    let expected_parent: B256 =
-        "0x034acd04ddea0f62ef0b9d0e638bfc368f4ed2ac3c5ff0511d3e8b2271ba2698"
-            .parse()
-            .expect("parent hash");
-    let clock = VirtualClock::new(1_798_252_067_000);
-
-    let mut jsonl_feed = ReplayBlockFeed::from_headers_jsonl(
-        RECENT_100B_HEADERS_JSONL,
-        ReplayBlockFeedOptions {
-            expected_first_parent_hash: Some(expected_parent),
-            ..ReplayBlockFeedOptions::default()
-        },
+    let headers: Vec<BlockHeaderSummary> = (0..5u64)
+        .map(|i| make_header(26_810_000 + i, 0x30 + i as u8, 0x2f + i as u8, None))
+        .collect();
+    let writer = AsyncInputJournalWriter::open_default(
+        &journal_path,
+        InputJournalHeader::new(
+            "stage2-window",
+            1,
+            "sha",
+            "rel",
+            "cfg",
+            "ready",
+            1_798_600_000_000,
+            &[],
+            Vec::new(),
+        ),
     )
-    .expect("load recent-100b headers.jsonl with parent anchor check");
-    assert_eq!(jsonl_feed.remaining_headers(), 100);
-
-    let mut jsonl_headers = Vec::with_capacity(100);
-    let mut saw_eos = false;
-    while let Some(ev) = jsonl_feed.next_event(&clock).await {
-        match ev {
-            BlockEvent::NewHead { header, .. } => jsonl_headers.push(header),
-            BlockEvent::EndOfStream { .. } => saw_eos = true,
-            other => panic!("unexpected event: {other:?}"),
-        }
+    .expect("open journal");
+    for (idx, h) in headers.iter().enumerate() {
+        writer.try_record(InputJournalRecord {
+            mono_ns: (idx as u64 + 1) * 10_000_000,
+            wall_ms: 1_798_600_000_000 + (idx as u64 + 1) * 100,
+            source: InputJournalSource::BlockHeadArrival,
+            kind: InputJournalRecordKind::HeadArrival {
+                block_number: h.number,
+                block_hash: h.hash,
+                parent_hash: h.parent_hash,
+                timestamp: h.timestamp_sec,
+            },
+            payload: Vec::new(),
+        });
     }
-    assert!(saw_eos);
-    assert_eq!(jsonl_headers.len(), 100);
-    assert_eq!(jsonl_headers.first().map(|h| h.number), Some(26_711_800));
-    assert_eq!(jsonl_headers.last().map(|h| h.number), Some(26_711_899));
-    assert_eq!(jsonl_headers[0].parent_hash, expected_parent);
+    writer.flush_and_close().expect("flush");
 
-    // SQLite parity across 26711800..=26711899
-    let mut sqlite_feed = ReplayBlockFeed::from_sqlite(
-        RECENT_100B_SQLITE,
+    let lookup: HashMap<(u64, B256), BlockHeaderSummary> = headers
+        .iter()
+        .map(|h| ((h.number, h.hash), h.clone()))
+        .collect();
+    let clock = VirtualClock::new(1_798_600_000_000);
+    let mut feed = ReplayBlockFeed::from_input_journal_with_fetcher(
+        &journal_path,
         ReplayBlockFeedOptions {
-            from_block: Some(26_711_800),
-            to_block: Some(26_711_899),
-            expected_first_parent_hash: Some(expected_parent),
+            from_block: Some(26_810_001),
+            to_block: Some(26_810_003),
+            expected_first_parent_hash: Some(headers[0].hash),
             ..ReplayBlockFeedOptions::default()
         },
+        |num, hash| {
+            lookup
+                .get(&(num, hash))
+                .cloned()
+                .ok_or(BlockFeedError::MissingBlock { block_number: num })
+        },
     )
-    .expect("load recent-100b sqlite headers");
-    let mut sqlite_headers = Vec::with_capacity(100);
-    while let Some(ev) = sqlite_feed.next_event(&clock).await {
+    .expect("windowed journal feed");
+    assert_eq!(feed.remaining_headers(), 3);
+
+    let mut nums = Vec::new();
+    while let Some(ev) = feed.next_event(&clock).await {
         if let BlockEvent::NewHead { header, .. } = ev {
-            sqlite_headers.push(header);
+            nums.push(header.number);
         }
     }
-    assert_eq!(sqlite_headers.len(), 100);
-    assert_eq!(
-        sqlite_headers, jsonl_headers,
-        "100/100 recent-100b SQLite headers must match headers.jsonl bit-for-bit!"
-    );
+    assert_eq!(nums, vec![26_810_001, 26_810_002, 26_810_003]);
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 #[tokio::test]
@@ -1300,81 +1364,62 @@ async fn replay_parent_chain_fail_closed_synthetic_reorg_and_timing_modes() {
         elapsed >= Duration::from_millis(35),
         "Wall1x should pace >= 2*20ms (~40ms), got {elapsed:?}"
     );
-
-    // 4. Replay recovery classifier parity (`replay-recovery-orchestrator.ts`)
-    assert!(is_recoverable_snapshot_incompatibility_error(
-        "ContinuationMismatchError: live continuation anchor reorged"
-    ));
-    assert!(!is_recoverable_snapshot_incompatibility_error(
-        "HTTP 429 rate limit exceeded"
-    ));
-    assert!(!is_recoverable_snapshot_incompatibility_error(
-        "victim_reverted during simulation"
-    ));
 }
 
 #[tokio::test]
-async fn accept_block_feed_sealed_metadata_sqlite_and_local_rpc_zero_alchemy_cu() {
+async fn accept_block_feed_sealed_metadata_header_json_and_local_rpc_zero_alchemy_cu() {
     let clock = VirtualClock::new(1_798_700_000_000);
 
-    // 1. From Stage 0 `package-a-sealed-acceptance/` metadata
-    assert!(
-        Path::new(SEALED_ACCEPTANCE_DIR).is_dir(),
-        "missing Stage 0 dir {SEALED_ACCEPTANCE_DIR}"
-    );
-    let mut sealed_feed = AcceptBlockFeed::from_sealed_acceptance_dir(SEALED_ACCEPTANCE_DIR)
-        .expect("load sealed acceptance anchor");
-    let expected_sealed_hash: B256 =
-        "0xf4d61361229d84736b7ee1cb94dcc5068b1c79b8d5b81f7a4ca62d24a6bc9784"
-            .parse()
-            .expect("hash");
-    assert_eq!(sealed_feed.anchor().map(|a| a.number), Some(26_656_516));
-    assert_eq!(
-        sealed_feed.anchor().map(|a| a.hash),
-        Some(expected_sealed_hash)
-    );
-    let ev1 = sealed_feed.next_event(&clock).await.expect("anchor head");
-    assert!(matches!(
-        ev1,
-        BlockEvent::NewHead {
-            ref header,
-            source: BlockFeedSource::AcceptAnchor,
-            execution_epoch: 1,
-            received_at_ms: 1_798_700_000_000,
-        } if header.number == 26_656_516 && header.hash == expected_sealed_hash
-    ));
-    let ev2 = sealed_feed.next_event(&clock).await.expect("eos");
-    assert!(matches!(
-        ev2,
-        BlockEvent::EndOfStream { ref reason } if reason == "accept_anchor_completed"
-    ));
-    assert!(sealed_feed.next_event(&clock).await.is_none());
+    // 1. From Stage 0 `package-a-sealed-acceptance/` metadata (when present on host)
+    if Path::new(SEALED_ACCEPTANCE_DIR).is_dir() {
+        let mut sealed_feed = AcceptBlockFeed::from_sealed_acceptance_dir(SEALED_ACCEPTANCE_DIR)
+            .expect("load sealed acceptance anchor");
+        let expected_sealed_hash: B256 =
+            "0xf4d61361229d84736b7ee1cb94dcc5068b1c79b8d5b81f7a4ca62d24a6bc9784"
+                .parse()
+                .expect("hash");
+        assert_eq!(sealed_feed.anchor().map(|a| a.number), Some(26_656_516));
+        assert_eq!(
+            sealed_feed.anchor().map(|a| a.hash),
+            Some(expected_sealed_hash)
+        );
+        let ev1 = sealed_feed.next_event(&clock).await.expect("anchor head");
+        assert!(matches!(
+            ev1,
+            BlockEvent::NewHead {
+                ref header,
+                source: BlockFeedSource::AcceptAnchor,
+                execution_epoch: 1,
+                received_at_ms: 1_798_700_000_000,
+            } if header.number == 26_656_516 && header.hash == expected_sealed_hash
+        ));
+        let ev2 = sealed_feed.next_event(&clock).await.expect("eos");
+        assert!(matches!(
+            ev2,
+            BlockEvent::EndOfStream { ref reason } if reason == "accept_anchor_completed"
+        ));
+        assert!(sealed_feed.next_event(&clock).await.is_none());
+    }
 
-    // 2. From offline Stage 0 SQLite fixture (`26708786`) & standalone `parent-header.json` (`26711799`)
-    let mut sqlite_accept =
-        AcceptBlockFeed::from_sqlite_block(PACKAGE_B_SQLITE, 26_708_786).expect("sqlite anchor");
-    let expected_26708786: B256 =
-        "0xf78260a035a655b7c8ed24ae0b79ff9c530b4a936701a402ddc25756918e73ef"
-            .parse()
-            .expect("hash");
-    let sev1 = sqlite_accept.next_event(&clock).await.expect("sqlite head");
-    assert!(matches!(
-        sev1,
-        BlockEvent::NewHead { ref header, .. } if header.number == 26_708_786 && header.hash == expected_26708786 && header.gas_used > 0
+    // 2. From standalone header JSON file (self-contained temp file, zero sqlite)
+    let hdr_file = std::env::temp_dir().join(format!(
+        "mev-stage2-accept-hdr-{}.json",
+        std::process::id()
     ));
-    assert!(matches!(
-        sqlite_accept.next_event(&clock).await,
-        Some(BlockEvent::EndOfStream { .. })
-    ));
-    assert!(sqlite_accept.next_event(&clock).await.is_none());
-
-    let mut json_accept = AcceptBlockFeed::from_header_json_file(RECENT_100B_PARENT_HEADER)
-        .expect("parent-header.json");
+    let json_hdr = make_header(26_711_799, 0x88, 0x87, None);
+    std::fs::write(&hdr_file, header_to_rpc_json(&json_hdr).to_string()).expect("write hdr json");
+    let mut json_accept =
+        AcceptBlockFeed::from_header_json_file(&hdr_file).expect("header json file");
     let jev = json_accept.next_event(&clock).await.expect("json head");
     assert!(matches!(
         jev,
-        BlockEvent::NewHead { ref header, .. } if header.number == 26_711_799
+        BlockEvent::NewHead { ref header, .. } if header.number == 26_711_799 && header.hash == json_hdr.hash
     ));
+    assert!(matches!(
+        json_accept.next_event(&clock).await,
+        Some(BlockEvent::EndOfStream { .. })
+    ));
+    let _ = std::fs::remove_file(&hdr_file);
 
     // 3. From loopback mock Reth RPC (and fail-closed rejection of non-loopback / Alchemy RPC!)
     let err = AcceptBlockFeed::from_local_reth_rpc(
@@ -1493,6 +1538,7 @@ async fn e2e6_p0_07_full_queue_dual_source_no_loss_and_concurrent_monotonic_orde
         ws_head_watchdog_ms: 0,
         custom_tls_ca_pem: None,
         channel_capacity: 2,
+        ..LiveBlockFeedConfig::default()
     };
     let mut feed = LiveBlockFeed::with_config(cfg, Arc::clone(&clock) as Arc<dyn RuntimeClock>);
     feed.start().expect("start live block feed");

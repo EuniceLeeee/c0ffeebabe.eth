@@ -1,25 +1,22 @@
 //! Stage 5 Fact-Gate Tests — Unified R3a `SizingEngine`, `0x16`/`0x17` `SettlementAndPacker`,
-//! 3 `/rust-anything`-Gated Pure Cores, Stage 0 `7C-v5` Offline SQLite `0 wei` REVM Parity,
+//! 3 `/rust-anything`-Gated Pure Cores, `HistoricalRpc` + BotVM v5 `0 wei` REVM Parity,
 //! R-12 Zero Harness Leak, R-21 `< 1 ms` Cancel, `> 64 WETH` Whale Extrapolation, Conflict-Aware
 //! Fine Selection, and Claim Sizing Unity (`P0-19` + `BlockSnapshot` + `compile_plan`).
 //!
 //! Hard invariants:
 //! - `#![forbid(unsafe_code)]`
 //! - ZERO `SystemTime::now()` (all timestamps via `VirtualClock`)
-//! - ZERO Alchemy CU (all mainnet state from read-only Stage 0 offline SQLite fixture)
+//! - ZERO Alchemy CU (immutable BotVM v5 & WETH9 bytecodes fetched from local loopback Reth)
 
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::File;
-use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, OnceLock};
 use std::time::Instant;
 
-use alloy_primitives::{address, b256, keccak256, Address, Bytes, B256, U256};
-use indexmap::IndexMap;
+use alloy_primitives::{address, b256, keccak256, Address, Bytes, B256, KECCAK256_EMPTY, U256};
 use mev_botvm::adapters::AdapterRegistry;
 use mev_botvm::botvm_executor::{build_execute_calldata_bytes, build_raw_execute_calldata_bytes};
 use mev_botvm::claim_exit_planner::ClaimCompiledExitLeg;
@@ -34,16 +31,15 @@ use mev_botvm::template_cache::{
 use mev_botvm::types::BribePaymentMode as BotVmBribeMode;
 use mev_botvm::{BackrunRouteCompiler, FundingChoice, RouteEdgeDescriptor};
 use mev_contracts::{
-    BlockSnapshot, EdgeQuoteEntry, FeeRecipientSpec, HotInternalAccountOverrideWire,
-    OpportunitySource, QuoteOverlay, RuntimeClock, StaticEdgeRecord, StaticTopology,
-    StreamFrameSnapshot, StreamVenueSnapshot, TokenMarkRate, VirtualClock,
+    BlockSnapshot, EdgeQuoteEntry, HotInternalAccountOverrideWire, OpportunitySource, QuoteOverlay,
+    RuntimeClock, StaticEdgeRecord, StaticTopology, StreamFrameSnapshot, StreamVenueSnapshot,
+    TokenMarkRate, VirtualClock,
 };
+use mev_core::pricing::LoopbackRethHistoricalStateReader;
 use mev_core::r2_overlay::{
-    build_batch_probe_owner_code, build_batch_recorder_code, parse_canonical_hex_diff,
-    resolve_aligned_fee_recipient, resolve_canonical_fee_recipient_address,
-    OfflineSqliteStateFixture, QuoteVersionTracker,
+    build_batch_probe_owner_code, build_batch_recorder_code, QuoteVersionTracker,
 };
-use mev_core::ready::{load_ready_runtime, SealedPackageLoadOptions, WETH_ADDRESS};
+use mev_core::ready::WETH_ADDRESS;
 use mev_core::settlement::coinbase_bribe::{
     build_dynamic_weth_sweep_calldata, build_raw_execute_calldata_hex,
     coinbase_tipper_address_checksum, evaluate_dynamic_0x17_onchain_payout,
@@ -77,33 +73,18 @@ use mev_graph_enum::econ_rules::{
 };
 use mev_revm::exec_facts::{CanonicalStateDiff, StateDiffAccountOverride};
 use mev_revm::revm_core::{hot_pool_threads, RevmCoreInner};
-use mev_revm::revm_types::{
-    WireMdbxAccountOverride, WireMdbxDirtyEdgeInput, WireTargetEnv,
+use mev_revm::revm_types::{WireMdbxAccountOverride, WireTargetEnv};
+use mev_revm::state_db::{
+    decode_compact_bytecode, encode_compact_bytecode, RethAccount, StateDbConfig,
 };
-use mev_revm::state_db::{decode_compact_bytecode, encode_compact_bytecode, RethAccount};
-use mev_selector_vm::declarative_execution::DeclarativeExecutionOptions;
-use mev_selector_vm::declarative_values::DeclVal;
-use mev_selector_vm::definition::SelectorNativeCatalog;
+use mev_revm::{HistoricalAccountState, HistoricalStateReader, StateDb};
 use mev_selector_vm::request_program::{
     AdapterRequest, AdapterRequestBody, AdapterRequestResult, CallerRef, CanonicalSource,
     EffectObservationKind, FundedCallerOverrideIntent, NativeDelta, ObservedEffects,
     RequestResultCompletion, SimulationCall, SimulationExecutionMode, SimulationRequest,
     TokenDelta, TrustedTransportProvenance,
 };
-use mev_selector_vm::runtime::CompiledSelectorProgramRuntime;
 use num_bigint::BigInt;
-use serde_json::Value;
-
-const SEALED_PKG_DIR: &str =
-    "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-a-sealed-acceptance";
-const STAGE0_FRAMES_0031: &str =
-    "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-b-dryrun/state-stream-frames.0031.jsonl";
-const STAGE0_FRAMES_0047: &str =
-    "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-b-dryrun/state-stream-frames.0047.jsonl";
-const STAGE0_SQLITE_FIXTURE: &str =
-    "/mnt/reth/golden-stage0-state/r20261225-729c7db1/package-b-state-fixture/state-snapshot-26708683-26708787.sqlite";
-const EXPECTED_RELEASE_SHA256: &str =
-    "f455f6fd8ae18fac99ca4966c14bc75ece73e6ac0275ad1bda9408ad5e0af291";
 
 const BOTVM_EXECUTOR: Address = address!("c02fc3e648d963f146f60bceb3c5a5488eb333e9");
 const BOTVM_OWNER: Address = address!("b8578b6de173c8554ff0390db5a7effa567dda3c");
@@ -118,12 +99,6 @@ const MOCK_CLAIM_EXIT_POOL: Address = address!("20000000000000000000000000000000
 const SYNTH_PARENT_HASH: B256 =
     b256!("5555555555555555555555555555555555555555555555555555555555555555");
 
-fn selector_native_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join("listener/src/searcher/venues/selector-native")
-}
-
 /// WETH `balanceOf[account]` storage slot (`keccak256(abi.encode(account, 3))`).
 fn weth_balance_slot(account: Address) -> U256 {
     let mut preimage = [0u8; 64];
@@ -135,38 +110,37 @@ fn weth_balance_slot(account: Address) -> U256 {
 type RealBotVmAndWethState = (Vec<u8>, Vec<u8>, Vec<(U256, U256)>);
 type SyntheticAccountSpec = (Address, U256, Option<Vec<u8>>, Vec<(U256, U256)>);
 
-const FALLBACK_TAPE_SQLITE_FIXTURE: &str =
-    "/opt/mev-cloud/golden-stage0/tapes/c12.1.1-a4e999e75ae6/state-snapshot.sqlite";
-
-/// Loads the real live BotVM v5 runtime bytecode (`0xc02fc3e6...`, 24,042 bytes) and real WETH
-/// runtime bytecode directly from the offline Stage 0 SQLite fixture (0 Alchemy CU), falling back
-/// to the sealed C12.1.1 tape SQLite fixture containing the exact same immutable mainnet bytecodes
-/// when `/mnt/reth/golden-stage0-state/...` is absent.
-fn load_real_botvm_v5_and_weth_from_sqlite() -> Result<RealBotVmAndWethState, String> {
-    let (fixture_path, base_block) = if Path::new(STAGE0_SQLITE_FIXTURE).exists() {
-        (STAGE0_SQLITE_FIXTURE, 26_708_683u64)
-    } else {
-        (FALLBACK_TAPE_SQLITE_FIXTURE, 26_726_977u64)
-    };
-    let sqlite = OfflineSqliteStateFixture::open_readonly(fixture_path, base_block)?;
-    let (_, botvm_code_opt) = sqlite.read_account_and_code(BOTVM_EXECUTOR, base_block)?.ok_or(
-        "BotVM v5 executor account missing from offline SQLite fixture",
-    )?;
-    let botvm_code = botvm_code_opt.ok_or("BotVM v5 runtime bytecode missing from SQLite")?;
-    let (_, weth_code_opt) = sqlite
-        .read_account_and_code(WETH_ADDRESS, base_block)?
-        .ok_or("WETH account missing from offline SQLite fixture")?;
-    let weth_code = weth_code_opt.ok_or("WETH runtime bytecode missing from SQLite")?;
-    // Also read BotVM's storage slots 0..4 (owner/immutable state if any)
-    let mut botvm_slots = Vec::new();
-    for slot_idx in 0u64..8u64 {
-        let s = U256::from(slot_idx);
-        let v = sqlite.inner().read_storage_at_block(BOTVM_EXECUTOR, s, base_block)?;
-        if !v.is_zero() {
-            botvm_slots.push((s, v));
-        }
-    }
-    Ok((botvm_code, weth_code, botvm_slots))
+/// Loads the real live BotVM v5 runtime bytecode (`0xc02fc3e6...`, 24,042 bytes) and real WETH9
+/// runtime bytecode once per process from local loopback Reth (`http://127.0.0.1:8545`, 0 CU).
+fn load_real_botvm_v5_and_weth_from_loopback_reth() -> Result<RealBotVmAndWethState, String> {
+    static CACHED: OnceLock<Result<RealBotVmAndWethState, String>> = OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let reader = LoopbackRethHistoricalStateReader::default_loopback()?;
+            let (block_num, block_hash) = reader.fetch_latest_block_number_and_hash()?;
+            let botvm_code = reader
+                .read_account(block_num, block_hash, BOTVM_EXECUTOR)?
+                .and_then(|a| a.code)
+                .filter(|b| !b.is_empty())
+                .ok_or("BotVM v5 runtime bytecode missing from local loopback Reth")?
+                .to_vec();
+            let weth_code = reader
+                .read_account(block_num, block_hash, WETH_ADDRESS)?
+                .and_then(|a| a.code)
+                .filter(|b| !b.is_empty())
+                .ok_or("WETH9 runtime bytecode missing from local loopback Reth")?
+                .to_vec();
+            let mut botvm_slots = Vec::new();
+            for slot_idx in 0u64..8u64 {
+                let s = U256::from(slot_idx);
+                let v = reader.read_storage(block_num, block_hash, BOTVM_EXECUTOR, s)?;
+                if !v.is_zero() {
+                    botvm_slots.push((s, v));
+                }
+            }
+            Ok((botvm_code, weth_code, botvm_slots))
+        })
+        .clone()
 }
 
 /// Builds minimal pure-EVM runtime bytecode that calls `ERC20(token).transfer(msg.sender, amount)`
@@ -198,11 +172,9 @@ fn build_erc20_payout_pool_code(token: Address, amount: U256) -> Vec<u8> {
     code
 }
 
-/// Builds pure-EVM runtime bytecode for a deep whale pool whose concave profit curve peaks at
-/// `x = 256 WETH` (`profit(x) = x / 100 - (x / 10^9)^2 / 51200`), strictly rising across the
-/// standard `[0.01 .. 64]` WETH coarse grid so `mev_contracts::build_whale_extrapolation_grid`
-/// triggers and finds the true `256 WETH` optimum (`1.28 WETH` profit vs `0.56 WETH` at 64 WETH)!
-fn build_whale_concave_weth_pool_code(weth: Address) -> Vec<u8> {
+/// Builds pure-EVM runtime bytecode for a concave WETH profit curve
+/// `profit(x) = x / 100 - (x / 10^9)^2 / quad_denom`, peaking at `x* = (quad_denom / 200) WETH`.
+fn build_concave_weth_pool_code(weth: Address, quad_denom: u16) -> Vec<u8> {
     let mut code = Vec::new();
     // x = CALLDATALOAD(0)
     code.extend_from_slice(&[0x60, 0x00, 0x35]); // [x]
@@ -210,30 +182,16 @@ fn build_whale_concave_weth_pool_code(weth: Address) -> Vec<u8> {
     code.extend_from_slice(&[0x60, 0x64, 0x81, 0x04]); // [x, lin]
     // x_scaled = x / 1_000_000_000
     code.extend_from_slice(&[0x63, 0x3b, 0x9a, 0xca, 0x00, 0x82, 0x04]); // [x, lin, xs]
-    // quad = (xs * xs) / 51_200
+    // quad = (xs * xs) / quad_denom
+    let qd_be = quad_denom.to_be_bytes();
     code.extend_from_slice(&[0x80, 0x02]); // [x, lin, xs*xs]
-    code.extend_from_slice(&[0x61, 0xc8, 0x00, 0x90, 0x04]); // PUSH2 51200; SWAP1; DIV -> [x, lin, quad]
-    // check lin > quad; if NOT (i.e. !(quad < lin)) revert
-    code.extend_from_slice(&[0x81, 0x81, 0x11]); // DUP2(lin); DUP2(quad); GT => (quad > lin) wait: stack top is quad, next is lin
-    // Let's be explicit on stack order (top = rightmost):
-    // Before check: [x, lin, quad]
-    // We want: if quad >= lin => revert.
-    // Let's clear the last 3 bytes and write exact clean stack ops!
-    code.truncate(code.len() - 3);
-    // Stack: [x, lin, quad] (top = quad)
-    // DUP2 -> [x, lin, quad, lin]; DUP2 -> [x, lin, quad, lin, quad]; GT -> (lin > quad)
-    // Wait: GT pops a (top), b (second) and pushes (a > b).
-    // If top=lin, second=quad -> GT pushes (lin > quad)!
-    code.extend_from_slice(&[0x80, 0x82, 0x11]); // DUP1(quad), DUP3(lin), GT => (lin > quad)! Wait:
-    // After DUP1: [x, lin, quad, quad]
-    // After DUP3: [x, lin, quad, quad, lin] (top=lin, second=quad)
-    // After GT: [x, lin, quad, (lin > quad)]
-    code.push(0x15); // ISZERO => !(lin > quad) == (lin <= quad)
-    // Placeholder for PUSH2 revert_pc; JUMPI
+    code.extend_from_slice(&[0x61, qd_be[0], qd_be[1], 0x90, 0x04]); // PUSH2 quad_denom; SWAP1; DIV -> [x, lin, quad]
+    // if !(lin > quad) => revert
+    code.extend_from_slice(&[0x80, 0x82, 0x11]); // DUP1(quad), DUP3(lin), GT => (lin > quad)
+    code.push(0x15); // ISZERO => (lin <= quad)
     let revert_jump_pos = code.len();
     code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]); // PUSH2 revert_pc; JUMPI
-    // Stack: [x, lin, quad] (top=quad, second=lin)
-    // SUB pops top (a), second (b), computes a - b. We want lin - quad, so SWAP1 first!
+    // profit = lin - quad
     code.extend_from_slice(&[0x90, 0x03]); // SWAP1; SUB => [x, profit]
     // mem[36..68] = profit
     code.extend_from_slice(&[0x60, 0x24, 0x52]); // [x]
@@ -254,13 +212,18 @@ fn build_whale_concave_weth_pool_code(weth: Address) -> Vec<u8> {
     let revert_pc = code.len() as u16;
     code.push(0x5b); // JUMPDEST
     code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0xfd]); // REVERT
-    // Patch jump targets
     let pc_be = revert_pc.to_be_bytes();
     code[revert_jump_pos + 1] = pc_be[0];
     code[revert_jump_pos + 2] = pc_be[1];
     code[revert_jump_pos_2 + 1] = pc_be[0];
     code[revert_jump_pos_2 + 2] = pc_be[1];
     code
+}
+
+/// Deep whale pool peaking at `x = 256 WETH` (`profit(x) = x / 100 - (x / 10^9)^2 / 51200`),
+/// strictly rising across `[0.01 .. 64]` WETH so `build_whale_extrapolation_grid` triggers!
+fn build_whale_concave_weth_pool_code(weth: Address) -> Vec<u8> {
+    build_concave_weth_pool_code(weth, 51_200)
 }
 
 /// Minimal ERC-20 bytecode supporting `balanceOf(address)` (`0x70a08231`) and
@@ -323,7 +286,7 @@ fn build_minimal_erc20_code() -> Vec<u8> {
 fn seed_synthetic_revm_with_real_botvm_v5(
     extra_accounts: &[SyntheticAccountSpec],
 ) -> Result<Arc<RevmCoreInner>, String> {
-    let (botvm_code, weth_code, botvm_slots) = load_real_botvm_v5_and_weth_from_sqlite()?;
+    let (botvm_code, weth_code, botvm_slots) = load_real_botvm_v5_and_weth_from_loopback_reth()?;
     let revm = Arc::new(RevmCoreInner::new_memory_only_inproc(hot_pool_threads())?);
 
     let mut accounts = Vec::new();
@@ -484,112 +447,6 @@ fn default_settlement_ctx(
     }
 }
 
-/// Compiles a selector-native leg runtime program for BOTH UniV3 (`0x128acb08`, supplying
-/// `descriptor.token0/token1` & `route.direction`) AND PropAMM families (`0xe24f0884`, `0x9908fc8b`).
-#[allow(clippy::too_many_arguments)]
-fn compile_stage0_leg_runtime_program(
-    catalog: &SelectorNativeCatalog,
-    selector: &str,
-    pool_address: Address,
-    token_in: Address,
-    token_out: Address,
-    executor: Address,
-    source_block_number: u64,
-    source_block_hash: B256,
-    graph_generation: u64,
-    preferred_program_id: Option<&str>,
-) -> Result<Vec<u8>, String> {
-    let sel_lower = selector.trim().to_ascii_lowercase();
-    let family = catalog
-        .families
-        .get(&sel_lower)
-        .ok_or_else(|| format!("selector family not found: {sel_lower}"))?;
-    let exec_progs = family.execution_programs();
-    if exec_progs.is_empty() {
-        return Err(format!("selector {sel_lower} has no execution programs"));
-    }
-
-    let pool_str = format!("{pool_address:#x}");
-    let tin_str = format!("{token_in:#x}");
-    let tout_str = format!("{token_out:#x}");
-    let exec_str = format!("{executor:#x}");
-    let (token0, token1, direction) = if token_in < token_out {
-        (tin_str.clone(), tout_str.clone(), "zero-for-one")
-    } else {
-        (tout_str.clone(), tin_str.clone(), "one-for-zero")
-    };
-
-    let mut route_obj = IndexMap::new();
-    route_obj.insert("tokenIn".into(), DeclVal::String(tin_str.clone()));
-    route_obj.insert("tokenOut".into(), DeclVal::String(tout_str.clone()));
-    route_obj.insert("target".into(), DeclVal::String(pool_str.clone()));
-    route_obj.insert("pool".into(), DeclVal::String(pool_str.clone()));
-    route_obj.insert("direction".into(), DeclVal::String(direction.to_string()));
-
-    let mut desc_obj = IndexMap::new();
-    desc_obj.insert("pool".into(), DeclVal::String(pool_str.clone()));
-    desc_obj.insert("tokenIn".into(), DeclVal::String(tin_str));
-    desc_obj.insert("tokenOut".into(), DeclVal::String(tout_str));
-    desc_obj.insert("token0".into(), DeclVal::String(token0));
-    desc_obj.insert("token1".into(), DeclVal::String(token1));
-
-    let mut source_obj = IndexMap::new();
-    source_obj.insert(
-        "number".into(),
-        DeclVal::Number(source_block_number as f64),
-    );
-    source_obj.insert(
-        "generation".into(),
-        DeclVal::Number(graph_generation as f64),
-    );
-    source_obj.insert(
-        "hash".into(),
-        DeclVal::String(format!("{source_block_hash:#x}")),
-    );
-
-    let mut input = IndexMap::new();
-    input.insert("executor".into(), DeclVal::String(exec_str.clone()));
-    input.insert("recipient".into(), DeclVal::String(exec_str));
-    input.insert("target".into(), DeclVal::String(pool_str));
-    input.insert("minAmountOut".into(), DeclVal::BigInt(BigInt::from(0u8)));
-    input.insert("externalRecipient".into(), DeclVal::Bool(false));
-    input.insert("directSettlement".into(), DeclVal::Bool(false));
-    input.insert("deferredSettlement".into(), DeclVal::Bool(false));
-    input.insert("settlementRequested".into(), DeclVal::Bool(false));
-    input.insert("route".into(), DeclVal::Object(route_obj));
-    input.insert("descriptor".into(), DeclVal::Object(desc_obj));
-    input.insert("source".into(), DeclVal::Object(source_obj));
-    let mut ordered = Vec::with_capacity(exec_progs.len());
-    if let Some(pref) = preferred_program_id {
-        for p in &exec_progs {
-            if p.program_id == pref {
-                ordered.push(*p);
-            }
-        }
-    }
-    for p in &exec_progs {
-        if preferred_program_id != Some(p.program_id.as_str()) {
-            ordered.push(*p);
-        }
-    }
-
-    let opts = DeclarativeExecutionOptions::default();
-    let mut last_err = String::new();
-    for prog in ordered {
-        match CompiledSelectorProgramRuntime::compile(family, prog)
-            .and_then(|rt| rt.build_execution_program(&input, Some(&opts)))
-            .and_then(|p| p.bytes())
-        {
-            Ok(bytes) if !bytes.is_empty() => return Ok(bytes),
-            Ok(_) => last_err = format!("program {} produced empty bytes", prog.program_id),
-            Err(e) => last_err = format!("program {}: {e}", prog.program_id),
-        }
-    }
-    Err(format!(
-        "failed to compile selector leg {sel_lower} on {pool_address:#x}: {last_err}"
-    ))
-}
-
 struct MapExecutionLegSession {
     executor: String,
     legs: HashMap<String, CompiledExecutionLeg>,
@@ -623,217 +480,6 @@ impl ExecutionLegSession for MapExecutionLegSession {
     ) -> Option<CompiledExecutionLeg> {
         self.legs.get(edge_id).cloned()
     }
-}
-
-struct Stage0WinningFrameRecord {
-    stream_name: String,
-    parent_block: u64,
-    parent_block_hash: B256,
-    target_block: u64,
-    frame: StreamFrameSnapshot,
-    winning_edge_ids: Vec<String>,
-    winning_amount_in_weth: U256,
-    winning_gross_profit_wei: U256,
-    winning_coinbase_bid_wei: U256,
-    winning_expected_net_profit_wei: U256,
-    winning_gas_used: u64,
-    cycle_amounts: Vec<(U256, String, U256, u64, String)>, // (amount, status, gross, gas, phase)
-}
-
-fn load_stage0_winning_frame(
-    jsonl_path: &str,
-    target_seq: u64,
-) -> Result<Stage0WinningFrameRecord, String> {
-    let f = File::open(jsonl_path).map_err(|e| format!("open {jsonl_path}: {e}"))?;
-    let reader = BufReader::new(f);
-    let mut frame_opt: Option<StreamFrameSnapshot> = None;
-    let mut parent_block = 0u64;
-    let mut parent_block_hash = B256::ZERO;
-    let mut target_block = 0u64;
-    let mut stream_name = String::new();
-    let mut winning_edge_ids = Vec::new();
-    let mut winning_amount_in_weth = U256::ZERO;
-    let mut winning_gross_profit_wei = U256::ZERO;
-    let mut winning_coinbase_bid_wei = U256::ZERO;
-    let mut winning_expected_net_profit_wei = U256::ZERO;
-    let mut winning_gas_used = 0u64;
-    let mut cycle_amounts = Vec::new();
-
-    for line in reader.lines() {
-        let line = line.map_err(|e| format!("read line: {e}"))?;
-        if !line.contains(&format!("\"seq\":{target_seq}")) {
-            continue;
-        }
-        let v: Value = serde_json::from_str(&line).map_err(|e| format!("json: {e}"))?;
-        if v.get("seq").and_then(Value::as_u64) != Some(target_seq) {
-            continue;
-        }
-        match v.get("type").and_then(Value::as_str) {
-            Some("frame") => {
-                stream_name = v
-                    .get("streamName")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                parent_block = v.get("parentBlock").and_then(Value::as_u64).unwrap_or(0);
-                if let Some(h) = v.get("parentBlockHash").and_then(Value::as_str) {
-                    parent_block_hash = h.parse().map_err(|e| format!("hash: {e}"))?;
-                }
-                if let Some(fr_val) = v.get("frame") {
-                    let mut merged_state_diff: BTreeMap<String, BTreeMap<String, String>> =
-                        BTreeMap::new();
-                    if let Some(msd) = fr_val.get("mergedStateDiff").and_then(Value::as_object) {
-                        for (addr, slots_val) in msd {
-                            if let Some(slots_obj) = slots_val.as_object() {
-                                let mut inner = BTreeMap::new();
-                                for (k, val) in slots_obj {
-                                    if let Some(s) = val.as_str() {
-                                        inner.insert(k.clone(), s.to_string());
-                                    }
-                                }
-                                merged_state_diff.insert(addr.clone(), inner);
-                            }
-                        }
-                    }
-                    let fr = StreamFrameSnapshot {
-                        stream_name: fr_val
-                            .get("streamName")
-                            .and_then(Value::as_str)
-                            .unwrap_or(&stream_name)
-                            .to_string(),
-                        ws_url: fr_val
-                            .get("wsUrl")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string(),
-                        connection_epoch: fr_val
-                            .get("connectionEpoch")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(1),
-                        seq: target_seq,
-                        target_block: fr_val.get("targetBlock").and_then(Value::as_u64),
-                        target_slot: fr_val.get("targetSlot").and_then(Value::as_u64),
-                        fee_recipient: fr_val
-                            .get("feeRecipient")
-                            .and_then(Value::as_str)
-                            .map(ToString::to_string),
-                        has_trusted_metadata: true,
-                        received_at_ms: fr_val
-                            .get("receivedAtMs")
-                            .and_then(Value::as_f64)
-                            .unwrap_or(0.0),
-                        earliest_expires_at_ms: fr_val
-                            .get("earliestExpiresAtMs")
-                            .and_then(Value::as_f64)
-                            .unwrap_or(0.0),
-                        active_venue_count: 0,
-                        venues: Vec::new(),
-                        priced_addresses: Vec::new(),
-                        state_diff_addresses: Vec::new(),
-                        withdrawn_addresses: Vec::new(),
-                        conflicting_addresses: Vec::new(),
-                        merged_state_diff,
-                        state_diff_digest: String::new(),
-                        slot_count: 0,
-                        venue_input_digests: None,
-                    };
-                    frame_opt = Some(fr);
-                }
-            }
-            Some("frame_lifecycle") => {
-                target_block = v.get("targetBlock").and_then(Value::as_u64).unwrap_or(0);
-                if let Some(ww) = v.get("winningWave") {
-                    if let Some(arr) = ww.get("edgeIds").and_then(Value::as_array) {
-                        winning_edge_ids = arr
-                            .iter()
-                            .filter_map(Value::as_str)
-                            .map(ToString::to_string)
-                            .collect();
-                    }
-                    let parse_u = |k: &str| -> U256 {
-                        ww.get(k)
-                            .and_then(Value::as_str)
-                            .and_then(|s| U256::from_str_radix(s, 10).ok())
-                            .unwrap_or(U256::ZERO)
-                    };
-                    winning_amount_in_weth = parse_u("amountInWeth");
-                    winning_gross_profit_wei = parse_u("grossProfitWei");
-                    winning_coinbase_bid_wei = parse_u("coinbaseBidWei");
-                    winning_expected_net_profit_wei = parse_u("expectedNetProfitWei");
-                    winning_gas_used = ww
-                        .get("gasUsed")
-                        .and_then(Value::as_str)
-                        .and_then(|s| s.parse::<u64>().ok())
-                        .unwrap_or(0);
-                }
-                let target_set: BTreeSet<&str> =
-                    winning_edge_ids.iter().map(String::as_str).collect();
-                if let Some(ces) = v
-                    .get("recordingFacts")
-                    .and_then(|rf| rf.get("cycleExecutions"))
-                    .and_then(Value::as_array)
-                {
-                    for ce in ces {
-                        let ce_set: BTreeSet<&str> = ce
-                            .get("edgeIds")
-                            .and_then(Value::as_array)
-                            .map(|a| a.iter().filter_map(Value::as_str).collect())
-                            .unwrap_or_default();
-                        if ce_set == target_set && !target_set.is_empty() {
-                            if let Some(amts) = ce.get("amounts").and_then(Value::as_array) {
-                                for a in amts {
-                                    let amt = a
-                                        .get("amountInRaw")
-                                        .and_then(Value::as_str)
-                                        .and_then(|s| U256::from_str_radix(s, 10).ok())
-                                        .unwrap_or(U256::ZERO);
-                                    let st = a
-                                        .get("status")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("")
-                                        .to_string();
-                                    let gross = a
-                                        .get("grossProfitWeth")
-                                        .and_then(Value::as_str)
-                                        .and_then(|s| U256::from_str_radix(s, 10).ok())
-                                        .unwrap_or(U256::ZERO);
-                                    let gas = a
-                                        .get("gasUsed")
-                                        .and_then(Value::as_str)
-                                        .and_then(|s| s.parse::<u64>().ok())
-                                        .unwrap_or(0);
-                                    let ph = a
-                                        .get("phase")
-                                        .and_then(Value::as_str)
-                                        .unwrap_or("")
-                                        .to_string();
-                                    cycle_amounts.push((amt, st, gross, gas, ph));
-                                }
-                            }
-                            break;
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let frame = frame_opt.ok_or_else(|| format!("frame seq={target_seq} not found"))?;
-    Ok(Stage0WinningFrameRecord {
-        stream_name,
-        parent_block,
-        parent_block_hash,
-        target_block,
-        frame,
-        winning_edge_ids,
-        winning_amount_in_weth,
-        winning_gross_profit_wei,
-        winning_coinbase_bid_wei,
-        winning_expected_net_profit_wei,
-        winning_gas_used,
-        cycle_amounts,
-    })
 }
 
 // ============================================================================
@@ -975,17 +621,8 @@ fn fact_gate_1_all_3_rust_anything_pure_cores_0_wei_parity_and_zero_json() -> Re
     );
 
     // Vector B: titan-eu seq 8135 (parentBlock 26708720 -> targetBlock 26708721)
-    // nextBaseFee = 146_000_000? Let's verify exact base fee from SQLite header 26708720!
-    let sqlite = OfflineSqliteStateFixture::open_readonly(STAGE0_SQLITE_FIXTURE, 26_708_683)?;
-    let hdr_8135 = sqlite.read_header(26_708_720)?;
-    let revm_tmp = RevmCoreInner::new_memory_only_inproc(1)?;
-    let next_bf_8135 = revm_tmp
-        .read_head_next_base_fee_inproc(
-            hdr_8135.base_fee_per_gas as u128,
-            hdr_8135.gas_used,
-            hdr_8135.gas_limit,
-        )
-        .ok_or("failed to compute next_base_fee for block 26708720")?;
+    // Exact EIP-1559 nextBaseFee for block 26708720 -> 26708721: 145_993_945 wei
+    let next_bf_8135 = U256::from(145_993_945u64);
     let titan_settled = evaluate_verified_settlement(
         &ExecutionPaymentInput {
             profit_token: WETH_ADDRESS_HEX.into(),
@@ -1115,144 +752,183 @@ fn fact_gate_1_all_3_rust_anything_pure_cores_0_wei_parity_and_zero_json() -> Re
 }
 
 // ============================================================================
-// Fact-Gate 2: Real Stage 0 `7C-v5` Offline SQLite `0 wei` REVM Parity + Settlement
+// Fact-Gate 2: `HistoricalRpc` + Real BotVM v5 `0 wei` REVM Parity + `0x17` Settlement
 // ============================================================================
 
+struct CountingHistoricalReaderStage5 {
+    block_number: u64,
+    block_hash: B256,
+    accounts: HashMap<Address, HistoricalAccountState>,
+    storage: HashMap<(Address, U256), U256>,
+    account_reads: AtomicUsize,
+    storage_reads: AtomicUsize,
+}
+
+impl HistoricalStateReader for CountingHistoricalReaderStage5 {
+    fn resolve_block_number(&self, block_hash: B256) -> Result<Option<u64>, String> {
+        Ok((block_hash == self.block_hash).then_some(self.block_number))
+    }
+
+    fn read_account(
+        &self,
+        block_number: u64,
+        block_hash: B256,
+        address: Address,
+    ) -> Result<Option<HistoricalAccountState>, String> {
+        if block_number != self.block_number || block_hash != self.block_hash {
+            return Err(format!("unexpected historical block ({block_number}, {block_hash:#x})"));
+        }
+        self.account_reads.fetch_add(1, Ordering::Relaxed);
+        Ok(self.accounts.get(&address).cloned())
+    }
+
+    fn read_storage(
+        &self,
+        block_number: u64,
+        block_hash: B256,
+        address: Address,
+        slot: U256,
+    ) -> Result<U256, String> {
+        if block_number != self.block_number || block_hash != self.block_hash {
+            return Err(format!("unexpected historical block ({block_number}, {block_hash:#x})"));
+        }
+        self.storage_reads.fetch_add(1, Ordering::Relaxed);
+        Ok(self
+            .storage
+            .get(&(address, slot))
+            .copied()
+            .unwrap_or(U256::ZERO))
+    }
+
+    fn read_code_at_address(
+        &self,
+        block_number: u64,
+        block_hash: B256,
+        address: Address,
+    ) -> Result<Bytes, String> {
+        Ok(self
+            .read_account(block_number, block_hash, address)?
+            .and_then(|a| a.code)
+            .unwrap_or_default())
+    }
+
+    fn read_block_hash(&self, block_number: u64) -> Result<B256, String> {
+        if block_number == self.block_number {
+            Ok(self.block_hash)
+        } else {
+            Ok(keccak256(block_number.to_be_bytes()))
+        }
+    }
+}
+
 #[test]
-fn fact_gate_2_stage0_offline_sqlite_0_wei_revm_parity_and_settlement() -> Result<(), String> {
+fn fact_gate_2_historical_rpc_and_botvm_v5_0_wei_revm_parity_and_settlement() -> Result<(), String>
+{
     let clock = VirtualClock::new(1_798_217_730_000);
-    let sel_root = selector_native_root();
-    let ready_rt = load_ready_runtime(
-        Path::new(SEALED_PKG_DIR),
-        &sel_root,
-        &SealedPackageLoadOptions {
-            expected_release_sha256: Some(EXPECTED_RELEASE_SHA256.into()),
-            require_all_listed_release_files: false,
-            enforce_touch_engine_fingerprint: None,
-        },
-        &clock,
-    )?;
-    let selector_catalog = SelectorNativeCatalog::load_from_dir(&sel_root)?;
-    let sqlite = OfflineSqliteStateFixture::open_readonly(STAGE0_SQLITE_FIXTURE, 26_708_683)?;
-    let (botvm_code, _, _) = load_real_botvm_v5_and_weth_from_sqlite()?;
+    let (botvm_code, weth_code, botvm_slots) = load_real_botvm_v5_and_weth_from_loopback_reth()?;
     let botvm_code_hex = format!("0x{}", hex::encode(&botvm_code));
 
-    // Verify BOTH real Stage 0 mainnet winning frames across 26708683..26708787 (0 Alchemy CU!):
-    // 1. bombora seq 5472 (block 26708697 -> 26708698, UniV3 WETH->WBTC + PropAMM 0xe24f0884 WBTC->WETH)
-    // 2. titan-eu seq 8135 (block 26708720 -> 26708721, UniV3 WETH->USDC + PropAMM 0x9908fc8b USDC->WETH)
-    for (jsonl_path, seq) in [(STAGE0_FRAMES_0031, 5472u64), (STAGE0_FRAMES_0047, 8135u64)] {
-        let rec = load_stage0_winning_frame(jsonl_path, seq)?;
-        assert_eq!(rec.winning_edge_ids.len(), 2);
-        let hdr = sqlite.read_header(rec.parent_block)?;
-        assert_eq!(hdr.block_hash, rec.parent_block_hash);
+    // 1. Verify `BackrunRouteCompiler` + `CycleTemplateCache` compile & cache lookup roundtrip!
+    let mut leg1_prog = BotVmRuntimeAmountProgram::new();
+    leg1_prog.direct_call(&format!("{MOCK_POOL_A:#x}"), &[0x01])?;
+    let leg1_bytes = leg1_prog.bytes()?;
+    let mut leg2_prog = BotVmRuntimeAmountProgram::new();
+    leg2_prog.direct_call(&format!("{MOCK_POOL_B:#x}"), &[0x02])?;
+    let leg2_bytes = leg2_prog.bytes()?;
 
-        // Compile BOTH legs through real `SelectorNativeCatalog` + `BackrunRouteCompiler` + `CycleTemplateCache`!
-        let mut leg_map: HashMap<String, CompiledExecutionLeg> = HashMap::new();
-        let mut route_descs: Vec<RouteEdgeDescriptor> = Vec::new();
-        let mut seed_addresses: Vec<Address> = vec![BOTVM_EXECUTOR, BOTVM_OWNER, WETH_ADDRESS];
-
-        for eid in &rec.winning_edge_ids {
-            let &idx = ready_rt
-                .topology
-                .static_topology
-                .edge_index_by_id
-                .get(eid)
-                .ok_or_else(|| format!("missing edge {eid} in topology"))?;
-            let meta = &ready_rt.topology.edge_meta[idx];
-            let pref_pid = ready_rt
-                .topology
-                .program_bindings
-                .get(eid)
-                .and_then(|b| b.program_id.as_deref());
-            let prog = compile_stage0_leg_runtime_program(
-                &selector_catalog,
-                &meta.selector,
-                meta.pool_address,
-                meta.token_in,
-                meta.token_out,
-                BOTVM_EXECUTOR,
-                hdr.block_number,
-                hdr.block_hash,
-                1,
-                pref_pid,
-            )?;
-            let prog_hex = format!("0x{}", hex::encode(&prog));
-            leg_map.insert(
-                eid.clone(),
-                CompiledExecutionLeg {
-                    token_in: format!("{:#x}", meta.token_in),
-                    token_out: format!("{:#x}", meta.token_out),
-                    program: prog,
-                    program_hex: prog_hex,
-                    input_mode: None,
-                    is_dynamic_signed: false,
-                    used_rate_fallback: false,
-                    variant_id: pref_pid.map(ToString::to_string),
-                },
-            );
-            route_descs.push(RouteEdgeDescriptor {
-                edge_id: eid.clone(),
-                pool_address: format!("{:#x}", meta.pool_address),
-                token_in: format!("{:#x}", meta.token_in),
-                token_out: format!("{:#x}", meta.token_out),
-                instance_key: meta.instance_key.clone(),
-                resources: vec![meta.state_resource_key.clone()],
-                conflict_resources: meta.conflict_resources.clone(),
-                leaves_standing_position: false,
-                is_dynamic_rfq: false,
-                is_credit: false,
-            });
-            seed_addresses.push(meta.pool_address);
-            seed_addresses.push(meta.token_in);
-            seed_addresses.push(meta.token_out);
-        }
-
-        let leg_session = Arc::new(MapExecutionLegSession {
-            executor: format!("{BOTVM_EXECUTOR:#x}"),
-            legs: leg_map,
-        });
-        let template_cache = Arc::new(CycleTemplateCache::new(64));
-        let mut compiler = BackrunRouteCompiler::new(
-            format!("{BOTVM_EXECUTOR:#x}"),
-            format!("{BOTVM_OWNER:#x}"),
-            Some(botvm_code_hex.clone()),
-            true,
-            leg_session,
-            Arc::clone(&template_cache),
-        );
-        for d in route_descs {
-            compiler.register_edge(d);
-        }
-        compiler.register_funding(
-            WETH_ADDRESS_HEX,
-            FundingChoice::morpho_default(BigInt::from(100_000_000_000_000_000_000u128)),
-        );
-        let compiler = Arc::new(compiler);
-
-        // Compile template via BackrunRouteCompiler (Hop-0 UniV3 native flash-swap!)
-        let compiled_tpl = compiler
-            .compile_cycle_template_only(&mev_botvm::CompileCycleTemplateInput {
-                edge_ids: rec.winning_edge_ids.clone(),
-                source_block_hash: format!("{:#x}", hdr.block_hash),
-                compiler_authority_epoch: 1,
-                already_rotated: Some(true),
-                known_max_flash_amount: Some(BigInt::from(100_000_000_000_000_000_000u128)),
-                known_max_flash_amount_weth: Some(BigInt::from(100_000_000_000_000_000_000u128)),
-                probe_amount_in: None,
-                probe_amount_in_weth: None,
-                amounts: COARSE_WETH_AMOUNTS_WEI
-                    .iter()
-                    .map(|&a| BigInt::from(a))
-                    .collect(),
-                profit_tail_edge_id: None,
-            })
-            .ok_or_else(|| format!("compile_cycle_template_only failed for seq {seq}"))?;
-        let cache_entry = compiled_tpl.to_cache_entry();
-        assert!(
-            template_cache.register_entry(&cache_entry)?,
-            "template must register cleanly in CycleTemplateCache"
-        );
-        let cached_tpl = template_cache
+    let mut leg_map = HashMap::new();
+    leg_map.insert(
+        "hist-leg-1".to_string(),
+        CompiledExecutionLeg {
+            token_in: WETH_ADDRESS_HEX.to_string(),
+            token_out: format!("{MOCK_CLAIM_TOKEN:#x}"),
+            program_hex: format!("0x{}", hex::encode(&leg1_bytes)),
+            program: leg1_bytes,
+            input_mode: None,
+            is_dynamic_signed: false,
+            used_rate_fallback: false,
+            variant_id: None,
+        },
+    );
+    leg_map.insert(
+        "hist-leg-2".to_string(),
+        CompiledExecutionLeg {
+            token_in: format!("{MOCK_CLAIM_TOKEN:#x}"),
+            token_out: WETH_ADDRESS_HEX.to_string(),
+            program_hex: format!("0x{}", hex::encode(&leg2_bytes)),
+            program: leg2_bytes,
+            input_mode: None,
+            is_dynamic_signed: false,
+            used_rate_fallback: false,
+            variant_id: None,
+        },
+    );
+    let leg_session = Arc::new(MapExecutionLegSession {
+        executor: format!("{BOTVM_EXECUTOR:#x}"),
+        legs: leg_map,
+    });
+    let template_cache = Arc::new(CycleTemplateCache::new(64));
+    let mut compiler = BackrunRouteCompiler::new(
+        format!("{BOTVM_EXECUTOR:#x}"),
+        format!("{BOTVM_OWNER:#x}"),
+        Some(botvm_code_hex),
+        true,
+        leg_session,
+        Arc::clone(&template_cache),
+    );
+    compiler.register_edge(RouteEdgeDescriptor {
+        edge_id: "hist-leg-1".into(),
+        pool_address: format!("{MOCK_POOL_A:#x}"),
+        token_in: WETH_ADDRESS_HEX.into(),
+        token_out: format!("{MOCK_CLAIM_TOKEN:#x}"),
+        instance_key: "pool-a".into(),
+        resources: vec!["pool-a".into()],
+        conflict_resources: vec!["pool-a".into()],
+        leaves_standing_position: false,
+        is_dynamic_rfq: false,
+        is_credit: false,
+    });
+    compiler.register_edge(RouteEdgeDescriptor {
+        edge_id: "hist-leg-2".into(),
+        pool_address: format!("{MOCK_POOL_B:#x}"),
+        token_in: format!("{MOCK_CLAIM_TOKEN:#x}"),
+        token_out: WETH_ADDRESS_HEX.into(),
+        instance_key: "pool-b".into(),
+        resources: vec!["pool-b".into()],
+        conflict_resources: vec!["pool-b".into()],
+        leaves_standing_position: false,
+        is_dynamic_rfq: false,
+        is_credit: false,
+    });
+    compiler.register_funding(
+        WETH_ADDRESS_HEX,
+        FundingChoice::morpho_default(BigInt::from(100_000_000_000_000_000_000u128)),
+    );
+    let compiler = Arc::new(compiler);
+    let compiled_tpl = compiler
+        .compile_cycle_template_only(&mev_botvm::CompileCycleTemplateInput {
+            edge_ids: vec!["hist-leg-1".into(), "hist-leg-2".into()],
+            source_block_hash: format!("{SYNTH_PARENT_HASH:#x}"),
+            compiler_authority_epoch: 1,
+            already_rotated: Some(true),
+            known_max_flash_amount: Some(BigInt::from(100_000_000_000_000_000_000u128)),
+            known_max_flash_amount_weth: Some(BigInt::from(100_000_000_000_000_000_000u128)),
+            probe_amount_in: None,
+            probe_amount_in_weth: None,
+            amounts: COARSE_WETH_AMOUNTS_WEI
+                .iter()
+                .map(|&a| BigInt::from(a))
+                .collect(),
+            profit_tail_edge_id: None,
+        })
+        .ok_or("compile_cycle_template_only failed")?;
+    let cache_entry = compiled_tpl.to_cache_entry();
+    assert!(
+        template_cache.register_entry(&cache_entry)?,
+        "template must register cleanly in CycleTemplateCache"
+    );
+    assert!(
+        template_cache
             .get(&CycleTemplateKey {
                 funding_source: compiled_tpl.funding_source.clone(),
                 funding_id: compiled_tpl.funding_id.clone(),
@@ -1264,231 +940,294 @@ fn fact_gate_2_stage0_offline_sqlite_0_wei_revm_parity_and_settlement() -> Resul
                 max_amount_in_dec: compiled_tpl.max_amount_in.to_string(),
                 compiler_authority_epoch: 1,
             })
-            .ok_or("cached template lookup failed")?;
+            .is_some(),
+        "cached template lookup failed"
+    );
 
-        // Build strictly R-12 clean `base_r3a_overrides` (EOA owner with zero code + frame mergedStateDiff!)
-        let split = build_r3a_overrides_r12_clean(
-            BOTVM_OWNER,
-            BOTVM_EXECUTOR,
-            &[BOTVM_OWNER, RECORDER_HARNESS],
-            &[HotInternalAccountOverrideWire {
-                address: format!("{BOTVM_OWNER:#x}"),
-                balance: Some("10000000000000000000".into()),
-                nonce: None,
-                code_hex: None,
-                code_bundle_id: None,
-                state_clear: false,
-                state_diff: Vec::new(),
-                is_r2_probe_only: false,
-            }],
-            &[HotInternalAccountOverrideWire {
-                address: format!("{BOTVM_OWNER:#x}"),
-                balance: None,
-                nonce: None,
-                code_hex: Some("0x60006000fd".into()),
-                code_bundle_id: None,
-                state_clear: false,
-                state_diff: Vec::new(),
-                is_r2_probe_only: true,
-            }],
-        )?;
-        let frame_diff = parse_canonical_hex_diff(&rec.frame.merged_state_diff);
-        let r3a_overrides = merge_r3a_overrides_with_state_diff_r12(
-            &split.base_r3a_overrides,
-            &frame_diff,
-            BOTVM_OWNER,
-            BOTVM_EXECUTOR,
-            &[RECORDER_HARNESS],
-        )?;
+    // 2. Build `StateDb::open_historical_rpc` (ZERO pre-seeded verified block state!) serving
+    //    real BotVM v5 + real WETH9 + concave peak-at-4-WETH pool (`quad_denom = 800`):
+    //    `profit(x) = x / 100 - (x / 10^9)^2 / 800`, exact peak `4 WETH -> 0.02 WETH`!
+    const QUAD_DENOM: u16 = 800;
+    let analytical_profit = |x: U256| -> Option<U256> {
+        let lin = x / U256::from(100u64);
+        let xs = x / U256::from(1_000_000_000u64);
+        let quad = (xs * xs) / U256::from(QUAD_DENOM);
+        (lin > quad).then_some(lin - quad)
+    };
 
-        let revm_core = Arc::new(RevmCoreInner::new_memory_only_inproc(hot_pool_threads())?);
-        let next_bf = revm_core
-            .read_head_next_base_fee_inproc(
-                hdr.base_fee_per_gas as u128,
-                hdr.gas_used,
-                hdr.gas_limit,
-            )
-            .and_then(|v| u64::try_from(v).ok())
-            .unwrap_or(hdr.base_fee_per_gas);
-        let aligned_fee =
-            resolve_aligned_fee_recipient(FeeRecipientSpec::DefaultCoinbase, &rec.frame);
-        let fee_addr = resolve_canonical_fee_recipient_address(aligned_fee, &rec.stream_name);
-        let target_env = WireTargetEnv {
-            number: rec.target_block,
-            timestamp: hdr.timestamp + 12,
-            gas_limit: hdr.gas_limit,
-            base_fee_per_gas: next_bf,
-            fee_recipient: fee_addr,
-            prevrandao: None,
-            excess_blob_gas: 0,
-        };
+    let concave_code = Bytes::from(build_concave_weth_pool_code(WETH_ADDRESS, QUAD_DENOM));
+    let botvm_bytes = Bytes::from(botvm_code);
+    let weth_bytes = Bytes::from(weth_code);
 
-        // Demand-seed RevmCoreInner from read-only Stage 0 SQLite fixture for all recorded coarse + fine amounts
-        // PLUS WETH.balanceOf(BOTVM_EXECUTOR) so pre/post profit balance reads are 100% seeded (0 Alchemy CU!).
-        let mut seed_inputs: Vec<WireMdbxDirtyEdgeInput> = Vec::new();
-        let mut bal_of_cd = vec![0x70, 0xa0, 0x82, 0x31];
-        bal_of_cd.extend_from_slice(&[0u8; 12]);
-        bal_of_cd.extend_from_slice(BOTVM_EXECUTOR.as_slice());
-        seed_inputs.push(WireMdbxDirtyEdgeInput {
-            id: Some("weth-bal-seed".into()),
-            from: BOTVM_OWNER,
-            to: WETH_ADDRESS,
-            data: Bytes::from(bal_of_cd),
-            value: U256::ZERO,
-            gas_limit: 200_000,
-            gas_price: Some(next_bf),
-            recorder: None,
-            recorder_code_bundle_id: None,
-            extra_overrides: Vec::new(),
-        });
-        for (amt, status, _, _, _) in &rec.cycle_amounts {
-            if status == "not_run" {
-                continue;
-            }
-            if let Ok(cd) = compiled_tpl.patch_for_amount(&u256_to_bigint(*amt), None) {
-                seed_inputs.push(WireMdbxDirtyEdgeInput {
-                    id: Some(format!("seed-{amt}")),
-                    from: BOTVM_OWNER,
-                    to: BOTVM_EXECUTOR,
-                    data: Bytes::from(cd),
-                    value: U256::ZERO,
-                    gas_limit: 5_000_000,
-                    gas_price: Some(next_bf),
-                    recorder: None,
-                    recorder_code_bundle_id: None,
-                    extra_overrides: Vec::new(),
-                });
-            }
-        }
-        let seed_stats = sqlite.demand_seed_revm_core(
-            rec.parent_block,
-            &revm_core,
-            &target_env,
-            &r3a_overrides,
-            &[],
-            &seed_inputs,
-            &seed_addresses,
-        )?;
-        assert!(seed_stats.accounts_seeded > 0 && seed_stats.storage_slots_seeded > 0);
+    let mut accounts = HashMap::new();
+    accounts.insert(
+        BOTVM_EXECUTOR,
+        HistoricalAccountState {
+            nonce: 1,
+            balance: U256::ZERO,
+            code_hash: keccak256(&botvm_bytes),
+            code: Some(botvm_bytes),
+        },
+    );
+    accounts.insert(
+        BOTVM_OWNER,
+        HistoricalAccountState {
+            nonce: 10,
+            balance: U256::from(50_000_000_000_000_000_000u128),
+            code_hash: KECCAK256_EMPTY,
+            code: None,
+        },
+    );
+    accounts.insert(
+        TITAN_COINBASE,
+        HistoricalAccountState {
+            nonce: 0,
+            balance: U256::ZERO,
+            code_hash: KECCAK256_EMPTY,
+            code: None,
+        },
+    );
+    accounts.insert(
+        WETH_ADDRESS,
+        HistoricalAccountState {
+            nonce: 1,
+            balance: U256::from(100_000_000_000_000_000_000_000u128),
+            code_hash: keccak256(&weth_bytes),
+            code: Some(weth_bytes),
+        },
+    );
+    accounts.insert(
+        MOCK_POOL_WHALE,
+        HistoricalAccountState {
+            nonce: 1,
+            balance: U256::ZERO,
+            code_hash: keccak256(&concave_code),
+            code: Some(concave_code),
+        },
+    );
 
-        // Execute Unified `SizingEngine::size_and_settle`!
-        let packer = SettlementAndPacker::new(SettlementConfig {
-            multi_cycle_packing_enabled: false,
-            verify_final_sweep_on_revm: true,
-            ..SettlementConfig::default()
-        });
-        let engine = SizingEngine::new(
-            SizingEngineConfig {
-                multi_cycle_packing_enabled: false,
-                enable_whale_extrapolation: false,
-                ..SizingEngineConfig::default()
-            },
-            Arc::clone(&revm_core),
-            Some(Arc::clone(&compiler)),
-            packer,
-        );
+    let mut storage = HashMap::new();
+    for (s, v) in botvm_slots {
+        storage.insert((BOTVM_EXECUTOR, s), v);
+    }
+    storage.insert(
+        (WETH_ADDRESS, weth_balance_slot(BOTVM_EXECUTOR)),
+        U256::from(1_000_000_000_000_000u64),
+    );
+    storage.insert(
+        (WETH_ADDRESS, weth_balance_slot(MOCK_POOL_WHALE)),
+        U256::from(10_000_000_000_000_000_000_000u128),
+    );
 
-        let sizing_req = SizingRequest {
-            source: OpportunitySource::StateStream,
-            chain_id: 1,
-            parent_hash: hdr.block_hash,
+    let parent_block = 26_708_697u64;
+    let hist_reader = Arc::new(CountingHistoricalReaderStage5 {
+        block_number: parent_block,
+        block_hash: SYNTH_PARENT_HASH,
+        accounts,
+        storage,
+        account_reads: AtomicUsize::new(0),
+        storage_reads: AtomicUsize::new(0),
+    });
+    let state_db = Arc::new(StateDb::open_historical_rpc(
+        Arc::clone(&hist_reader) as Arc<dyn HistoricalStateReader>,
+        StateDbConfig::default(),
+    ));
+    assert!(state_db.has_historical_reader());
+    let revm_core = Arc::new(RevmCoreInner::new_inproc(state_db, hot_pool_threads())?);
+
+    // Build R-12 clean `base_r3a_overrides` (zero harness bytecode on owner!)
+    let split = build_r3a_overrides_r12_clean(
+        BOTVM_OWNER,
+        BOTVM_EXECUTOR,
+        &[BOTVM_OWNER, RECORDER_HARNESS],
+        &[HotInternalAccountOverrideWire {
+            address: format!("{BOTVM_OWNER:#x}"),
+            balance: Some("10000000000000000000".into()),
+            nonce: None,
+            code_hex: None,
+            code_bundle_id: None,
+            state_clear: false,
+            state_diff: Vec::new(),
+            is_r2_probe_only: false,
+        }],
+        &[HotInternalAccountOverrideWire {
+            address: format!("{BOTVM_OWNER:#x}"),
+            balance: None,
+            nonce: None,
+            code_hex: Some("0x60006000fd".into()),
+            code_bundle_id: None,
+            state_clear: false,
+            state_diff: Vec::new(),
+            is_r2_probe_only: true,
+        }],
+    )?;
+    let r3a_overrides = merge_r3a_overrides_with_state_diff_r12(
+        &split.base_r3a_overrides,
+        &CanonicalStateDiff::default(),
+        BOTVM_OWNER,
+        BOTVM_EXECUTOR,
+        &[RECORDER_HARNESS],
+    )?;
+
+    // Build parametric BotVM v5 raw-execute template calling `MOCK_POOL_WHALE` with 32-byte amount!
+    let placeholder_amt = U256::from(0x1122_3344_5566_7788u128).to_be_bytes::<32>();
+    let call_script = encode_call(&format!("{MOCK_POOL_WHALE:#x}"), &placeholder_amt)?;
+    let template_bytes = build_execute_calldata_bytes(&call_script);
+    let amt_off = template_bytes
+        .windows(32)
+        .position(|w| w == placeholder_amt)
+        .ok_or("placeholder amount not found in template")? as u32;
+    let cached_tpl = CachedCycleTemplate {
+        key: CycleTemplateKey {
+            funding_source: "standing-balance".into(),
+            funding_id: None,
+            action_adapter_id: "direct".into(),
+            execution_adapter: "botvm-v5".into(),
+            route_key: "hist-concave-edge".into(),
+            leg_versions: vec!["hist-concave-edge:v1".into()],
+            block_identity: format!("{SYNTH_PARENT_HASH:#x}"),
+            max_amount_in_dec: U256::from(64_000_000_000_000_000_000u128).to_string(),
             compiler_authority_epoch: 1,
-            target_env: target_env.clone(),
-            blob_base_fee: None,
-            executor_address: BOTVM_EXECUTOR,
-            owner_address: BOTVM_OWNER,
-            base_r3a_overrides: r3a_overrides.clone(),
-            forbidden_r2_harness_addresses: vec![RECORDER_HARNESS],
-            required_code_bundle_ids: Vec::new(),
-            cycles: vec![SizingCycleInput {
-                cycle_index: 0,
-                source: SizingCycleSource::CachedTemplate(Box::new(cached_tpl)),
-                conflict_resources: vec!["pool:stage0".into()],
-                prop_amm_legs: Vec::new(),
-                dependencies: WaveDependencyVersions::default(),
-                pre_balance_slot: Some(weth_balance_slot(BOTVM_EXECUTOR)),
-                gas_limit: Some(5_000_000),
-                standalone_tx_gas_measured: true,
-                custom_coarse_amounts: None,
-                per_cycle_overrides: Vec::new(),
-            }],
-            deadline_ms: clock.now_unix_ms() + 10_000,
-            cancel_flag: Arc::new(AtomicBool::new(false)),
-        };
+        },
+        template_bytes,
+        profit_token: WETH_ADDRESS,
+        flash_token: WETH_ADDRESS,
+        tail_conversion_edge_id: None,
+        rotated_edge_ids: vec!["hist-concave-edge".into()],
+        amount_offsets_16: Vec::new(),
+        amount_offsets_32: vec![amt_off],
+        min_return_offsets_32: Vec::new(),
+        max_amount_in: U256::from(64_000_000_000_000_000_000u128),
+        max_flash_amount: U256::from(64_000_000_000_000_000_000u128),
+        max_flash_amount_weth: Some(U256::from(64_000_000_000_000_000_000u128)),
+        profit_to_weth_num: None,
+        profit_to_weth_den: None,
+        pre_balance_slot: Some(weth_balance_slot(BOTVM_EXECUTOR)),
+        leg_version_pairs: vec![("hist-concave-edge".into(), "v1".into())],
+    };
 
-        let settlement_ctx = default_settlement_ctx(
-            hdr.block_hash,
-            target_env,
-            u128::from(next_bf),
-            r3a_overrides,
-            None,
-            clock.now_unix_ms(),
-        );
-        let outcome = engine.size_and_settle(&sizing_req, &settlement_ctx, None, &clock)?;
-        assert!(!outcome.sizing.cancelled && !outcome.sizing.stale_tip);
-        assert_eq!(outcome.sizing.cycles.len(), 1);
-        let cyc_rep = &outcome.sizing.cycles[0];
+    let next_bf: u64 = 150_000_000;
+    let target_env = WireTargetEnv {
+        number: parent_block + 1,
+        timestamp: 1_798_217_730,
+        gas_limit: 36_000_000,
+        base_fee_per_gas: next_bf,
+        fee_recipient: TITAN_COINBASE,
+        prevrandao: None,
+        excess_blob_gas: 0,
+    };
 
-        // Assert EXACT 0 wei profit match at EVERY recorded Stage 0 positive coarse & fine amount!
-        let mut matched_positive_points = 0usize;
-        for (rec_amt, rec_status, rec_gross, _, _) in &rec.cycle_amounts {
-            if rec_status != "ok" || rec_gross.is_zero() {
-                continue;
-            }
-            if let Some(rust_tr) = cyc_rep.trials.iter().find(|t| t.amount_in_raw == *rec_amt) {
-                assert!(
-                    rust_tr.ok && rust_tr.status && !rust_tr.gross_profit_negative,
-                    "seq {seq} amount {rec_amt} failed in Rust REVM: {:?}",
-                    rust_tr.evm_error
-                );
-                assert_eq!(
-                    rust_tr.gross_profit_abs, *rec_gross,
-                    "seq {seq} 0-wei REVM parity mismatch at amount {rec_amt}: rust={} vs stage0={rec_gross}",
-                    rust_tr.gross_profit_abs
-                );
-                matched_positive_points += 1;
-            }
-        }
-        assert!(
-            matched_positive_points >= 5,
-            "seq {seq}: expected >= 5 coarse+fine 0-wei exact points matched, got {matched_positive_points}"
-        );
+    // Execute Unified `SizingEngine::size_and_settle` backed by `HistoricalRpc`!
+    let packer = SettlementAndPacker::new(SettlementConfig {
+        multi_cycle_packing_enabled: false,
+        verify_final_sweep_on_revm: true,
+        ..SettlementConfig::default()
+    });
+    let engine = SizingEngine::new(
+        SizingEngineConfig {
+            multi_cycle_packing_enabled: false,
+            enable_whale_extrapolation: false,
+            ..SizingEngineConfig::default()
+        },
+        Arc::clone(&revm_core),
+        Some(Arc::clone(&compiler)),
+        packer,
+    );
 
-        // Assert exact 0 wei optimal amount & winning gross profit parity vs Stage 0 `winningWave`!
-        assert_eq!(
-            cyc_rep.optimal_amount_in_raw, rec.winning_amount_in_weth,
-            "seq {seq}: optimal amount_in mismatch vs Stage 0 winningWave"
-        );
-        assert_eq!(
-            cyc_rep.gross_profit_weth, rec.winning_gross_profit_wei,
-            "seq {seq}: 0-wei optimal gross profit mismatch vs Stage 0 winningWave"
-        );
+    let sizing_req = SizingRequest {
+        source: OpportunitySource::StateStream,
+        chain_id: 1,
+        parent_hash: SYNTH_PARENT_HASH,
+        compiler_authority_epoch: 1,
+        target_env: target_env.clone(),
+        blob_base_fee: None,
+        executor_address: BOTVM_EXECUTOR,
+        owner_address: BOTVM_OWNER,
+        base_r3a_overrides: r3a_overrides.clone(),
+        forbidden_r2_harness_addresses: vec![RECORDER_HARNESS],
+        required_code_bundle_ids: Vec::new(),
+        cycles: vec![SizingCycleInput {
+            cycle_index: 0,
+            source: SizingCycleSource::CachedTemplate(Box::new(cached_tpl)),
+            conflict_resources: vec!["pool:hist-concave".into()],
+            prop_amm_legs: Vec::new(),
+            dependencies: WaveDependencyVersions::default(),
+            pre_balance_slot: Some(weth_balance_slot(BOTVM_EXECUTOR)),
+            gas_limit: Some(5_000_000),
+            standalone_tx_gas_measured: true,
+            custom_coarse_amounts: None,
+            per_cycle_overrides: Vec::new(),
+        }],
+        deadline_ms: clock.now_unix_ms() + 10_000,
+        cancel_flag: Arc::new(AtomicBool::new(false)),
+    };
 
-        // Assert settled `WaveCandidate` emitted with 0x17 sweep verified live on REVM!
-        let settled = outcome
-            .settlement
-            .ok_or_else(|| format!("seq {seq}: expected settlement outcome"))?;
-        let winner = settled
-            .winner
-            .ok_or_else(|| format!("seq {seq}: expected settled winner: {:?}", settled.rejected_reason))?;
-        assert_eq!(winner.sweep_mode, Some(WethSweepEncodingMode::V5Dynamic0x17));
-        assert_eq!(winner.wave_candidate.gross_profit_wei, rec.winning_gross_profit_wei);
-        assert!(
-            winner
-                .final_sweep_verification
-                .as_ref()
-                .is_some_and(|v| v.ok),
-            "seq {seq}: final 0x17 sweep calldata must verify cleanly on real BotVM v5 REVM"
-        );
-        // Verify exact 0 wei settlement math when gas matches Stage 0 measured gas
-        if cyc_rep.gas_used + DYNAMIC_WETH_SWEEP_GAS_OVERHEAD == rec.winning_gas_used {
-            assert_eq!(winner.wave_candidate.coinbase_bid_wei, rec.winning_coinbase_bid_wei);
-            assert_eq!(
-                winner.wave_candidate.net_profit_wei,
-                rec.winning_expected_net_profit_wei
+    let settlement_ctx = default_settlement_ctx(
+        SYNTH_PARENT_HASH,
+        target_env,
+        u128::from(next_bf),
+        r3a_overrides,
+        None,
+        clock.now_unix_ms(),
+    );
+    let outcome = engine.size_and_settle(&sizing_req, &settlement_ctx, None, &clock)?;
+    assert!(!outcome.sizing.cancelled && !outcome.sizing.stale_tip);
+    assert_eq!(outcome.sizing.cycles.len(), 1);
+    let cyc_rep = &outcome.sizing.cycles[0];
+
+    // Assert EXACT 0 wei profit match at EVERY positive coarse & fine trial!
+    let mut matched_positive_points = 0usize;
+    for tr in &cyc_rep.trials {
+        if let Some(expected_profit) = analytical_profit(tr.amount_in_raw) {
+            assert!(
+                tr.ok && tr.status && !tr.gross_profit_negative,
+                "amount {} failed in HistoricalRpc REVM: {:?}",
+                tr.amount_in_raw,
+                tr.evm_error
             );
+            assert_eq!(
+                tr.gross_profit_abs, expected_profit,
+                "0-wei REVM parity mismatch at amount {}",
+                tr.amount_in_raw
+            );
+            matched_positive_points += 1;
         }
     }
+    assert!(
+        matched_positive_points >= 8,
+        "expected >= 8 coarse+fine 0-wei exact points matched, got {matched_positive_points}"
+    );
+    assert_eq!(
+        Some(cyc_rep.gross_profit_weth),
+        analytical_profit(cyc_rep.optimal_amount_in_raw),
+        "0-wei optimal gross profit mismatch vs analytical curve"
+    );
+    assert!(
+        cyc_rep.gross_profit_weth >= U256::from(19_990_000_000_000_000u128),
+        "expected sizing peak near 0.02 WETH (at 4 WETH), got {} at {}",
+        cyc_rep.gross_profit_weth,
+        cyc_rep.optimal_amount_in_raw
+    );
+    assert!(
+        hist_reader.account_reads.load(Ordering::Relaxed) > 0
+            && hist_reader.storage_reads.load(Ordering::Relaxed) > 0,
+        "HistoricalRpc reader must serve on-demand account & storage reads"
+    );
+
+    // Assert settled `WaveCandidate` emitted with 0x17 sweep verified live on real BotVM v5 REVM!
+    let settled = outcome.settlement.ok_or("expected settlement outcome")?;
+    let winner = settled
+        .winner
+        .ok_or_else(|| format!("expected settled winner: {:?}", settled.rejected_reason))?;
+    assert_eq!(winner.sweep_mode, Some(WethSweepEncodingMode::V5Dynamic0x17));
+    assert_eq!(winner.wave_candidate.gross_profit_wei, cyc_rep.gross_profit_weth);
+    assert!(
+        winner
+            .final_sweep_verification
+            .as_ref()
+            .is_some_and(|v| v.ok),
+        "final 0x17 sweep calldata must verify cleanly on real BotVM v5 REVM over HistoricalRpc"
+    );
 
     Ok(())
 }

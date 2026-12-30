@@ -42,7 +42,8 @@ pub fn system_now_unix_ns() -> u64 {
         .unwrap_or(0)
 }
 
-/// Deterministic test clock driven explicitly via `set_ms` / `advance_ms`.
+/// Deterministic test and replay clock driven explicitly via `set_unix_ms` / `advance_to_ms`
+/// (and legacy aliases `set_ms` / `advance_ms`).
 #[derive(Debug, Default)]
 pub struct VirtualClock {
     now_ms: AtomicU64,
@@ -55,14 +56,40 @@ impl VirtualClock {
         }
     }
 
-    pub fn set_ms(&self, unix_ms: u64) {
+    /// Sets the clock directly to `unix_ms` (thread-safe).
+    #[inline]
+    pub fn set_unix_ms(&self, unix_ms: u64) {
         self.now_ms.store(unix_ms, Ordering::SeqCst);
     }
 
+    /// Alias for [`Self::set_unix_ms`].
+    #[inline]
+    pub fn set_ms(&self, unix_ms: u64) {
+        self.set_unix_ms(unix_ms);
+    }
+
+    /// Monotonically advances the clock to `max(current, target_unix_ms)` and returns the
+    /// resulting timestamp (thread-safe, never moves backward).
+    #[inline]
+    pub fn advance_to_ms(&self, target_unix_ms: u64) -> u64 {
+        let prev = self.now_ms.fetch_max(target_unix_ms, Ordering::SeqCst);
+        prev.max(target_unix_ms)
+    }
+
+    /// Advances the clock by `delta_ms` and returns the new timestamp.
+    #[inline]
     pub fn advance_ms(&self, delta_ms: u64) -> u64 {
-        self.now_ms
-            .fetch_add(delta_ms, Ordering::SeqCst)
-            .saturating_add(delta_ms)
+        let mut cur = self.now_ms.load(Ordering::SeqCst);
+        loop {
+            let next = cur.saturating_add(delta_ms);
+            match self
+                .now_ms
+                .compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::SeqCst)
+            {
+                Ok(_) => return next,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 }
 

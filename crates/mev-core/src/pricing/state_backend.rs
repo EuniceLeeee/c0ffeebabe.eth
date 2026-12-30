@@ -1,8 +1,4 @@
 //! Pinned block state backends for L0 incremental pricing (`#![forbid(unsafe_code)]`):
-//! - [`OfflineSqliteStateFixture`] & [`OfflineSqliteStateBackend`]: zero-CU point-in-time state
-//!   reader over R0-A+ rescued SQLite fixtures (`state-snapshot-26708683-26708787.sqlite` and
-//!   `state-snapshot-26711799-26711899.sqlite`), supporting ANY block `B` in the fixture range
-//!   via `block_account_deltas` + `block_storage_deltas` + `headers` (`BLOCKHASH`).
 //! - [`OverlayStateDb`]: composable in-memory storage/account overlay on any [`PinnedStateProvider`]
 //!   (used for synthetic reorgs, R-25 zero-log storage drift verification, and state overrides).
 //! - [`PinnedRevmExecutor`]: demand-fetched in-process REVM + `mev-selector-vm` single-leg BotVM
@@ -19,7 +15,6 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
@@ -37,10 +32,8 @@ use mev_revm::state_db::{
     L0Overlay, RethAccount, StateDbView, decode_compact_bytecode, encode_compact_bytecode,
 };
 use mev_revm::{
-    DelayedRetryQueue, FlatComputePool, FlatJobSpec, MdbxThreadPolicy,
-    OfflineSqliteStateFixture as CanonicalOfflineSqliteStateFixture, RevmCoreInner,
-    SqliteFixtureAccount, SqliteFixtureError, StateDb, StateDbError,
-    assert_mdbx_ro_thread_allowed, is_current_thread_in_any_flat_pool,
+    DelayedRetryQueue, FlatComputePool, FlatJobSpec, MdbxThreadPolicy, RevmCoreInner, StateDb,
+    StateDbError, assert_mdbx_ro_thread_allowed, is_current_thread_in_any_flat_pool,
     is_current_thread_in_flat_pool_kind, is_hot_in_flight, shared_delayed_retry_queue,
     shared_flat_bulk_pool, shared_flat_hot_pool, yield_if_hot_in_flight,
 };
@@ -71,7 +64,6 @@ pub enum PricingErrorClass {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PricingStateError {
-    Sqlite(String),
     Mdbx(String),
     StaleTip {
         requested_hash: B256,
@@ -102,8 +94,7 @@ impl PricingStateError {
             | Self::DecodeError(_)
             | Self::InvalidEncoding(_)
             | Self::MdbxUnavailable(_)
-            | Self::MissingBlockHeader(_)
-            | Self::Sqlite(_) => PricingErrorClass::FatalInfra,
+            | Self::MissingBlockHeader(_) => PricingErrorClass::FatalInfra,
             Self::Mdbx(msg) => classify_pricing_error_message(msg, true),
             Self::RevmExecution(msg) => classify_pricing_error_message(msg, false),
         }
@@ -249,9 +240,6 @@ pub fn parse_typed_infra_error(
     {
         return Some(PricingStateError::MdbxUnavailable(msg.to_string()));
     }
-    if lower.contains("sqlite") {
-        return Some(PricingStateError::Sqlite(msg.to_string()));
-    }
     if lower.contains("concurrentmutation")
         || lower.contains("concurrent_mutation")
         || lower.contains("concurrent mutation")
@@ -291,7 +279,6 @@ pub fn parse_typed_infra_error(
 impl fmt::Display for PricingStateError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Sqlite(m) => write!(f, "sqlite state error: {m}"),
             Self::Mdbx(m) => write!(f, "mdbx state error: {m}"),
             Self::StaleTip {
                 requested_hash,
@@ -355,16 +342,6 @@ impl From<StateDbError> for PricingStateError {
     }
 }
 
-impl From<SqliteFixtureError> for PricingStateError {
-    fn from(err: SqliteFixtureError) -> Self {
-        match err {
-            SqliteFixtureError::Sqlite(m) => Self::Sqlite(m),
-            SqliteFixtureError::MissingBlockHeader(n) => Self::MissingBlockHeader(n),
-            SqliteFixtureError::InvalidEncoding(m) => Self::InvalidEncoding(m),
-        }
-    }
-}
-
 /// Pure-Rust pinned account record (decoupled from direct `revm` crate types).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PinnedAccountState {
@@ -372,17 +349,6 @@ pub struct PinnedAccountState {
     pub balance: U256,
     pub code_hash: B256,
     pub code: Option<Vec<u8>>,
-}
-
-impl From<SqliteFixtureAccount> for PinnedAccountState {
-    fn from(acct: SqliteFixtureAccount) -> Self {
-        Self {
-            nonce: acct.nonce,
-            balance: acct.balance,
-            code_hash: acct.code_hash,
-            code: acct.code,
-        }
-    }
 }
 
 /// Pure-Rust point-in-time Ethereum state reader at a pinned block height/hash.
@@ -433,166 +399,6 @@ impl<P: PinnedStateProvider + ?Sized> PinnedStateProvider for Arc<P> {
 
     fn read_block_hash(&self, number: u64) -> Result<B256, PricingStateError> {
         (**self).read_block_hash(number)
-    }
-}
-
-// ─── Offline SQLite State Fixture Backend (0 Alchemy CU, D7 Canonical Delegation) ──
-
-/// Read-only handle to a rescued R0-A+ SQLite state fixture database (`D7`), delegating all
-/// SQLite connections and queries directly to canonical `mev_revm::OfflineSqliteStateFixture`.
-/// Create per-block pinned views via [`OfflineSqliteStateFixture::pin_block`].
-pub struct OfflineSqliteStateFixture {
-    inner: CanonicalOfflineSqliteStateFixture,
-}
-
-impl OfflineSqliteStateFixture {
-    /// Opens a read-only SQLite state fixture (`state-snapshot-*.sqlite`).
-    pub fn open_readonly(path: impl AsRef<Path>) -> Result<Arc<Self>, PricingStateError> {
-        let inner = CanonicalOfflineSqliteStateFixture::open_readonly(path)
-            .map_err(PricingStateError::from)?;
-        Ok(Arc::new(Self { inner }))
-    }
-
-    /// Wraps an already-opened canonical `mev_revm::OfflineSqliteStateFixture`.
-    pub fn from_inner(inner: CanonicalOfflineSqliteStateFixture) -> Arc<Self> {
-        Arc::new(Self { inner })
-    }
-
-    /// Returns the underlying canonical `mev_revm::OfflineSqliteStateFixture`.
-    #[inline]
-    pub fn inner(&self) -> &CanonicalOfflineSqliteStateFixture {
-        &self.inner
-    }
-
-    pub fn path(&self) -> &Path {
-        self.inner.path()
-    }
-
-    pub fn base_block(&self) -> u64 {
-        self.inner.base_block()
-    }
-
-    /// Reads the canonical header summary for `block_number` from the SQLite `headers` table.
-    pub fn block_header(&self, block_number: u64) -> Result<BlockHeaderSummary, PricingStateError> {
-        self.inner
-            .block_header(block_number)
-            .map_err(PricingStateError::from)
-    }
-
-    /// Reads the `RevmBlockContext` (including coinbase & prevrandao when present in `header_json`).
-    pub fn revm_block_context(
-        &self,
-        block_number: u64,
-    ) -> Result<RevmBlockContext, PricingStateError> {
-        let (header, coinbase, prevrandao) = self
-            .inner
-            .block_header_with_env(block_number)
-            .map_err(PricingStateError::from)?;
-        Ok(RevmBlockContext {
-            number: header.number,
-            timestamp: header.timestamp_sec,
-            gas_limit: header.gas_limit,
-            basefee: header.base_fee_per_gas_wei as u64,
-            coinbase,
-            prevrandao,
-            spec_id: RevmBlockContext::mainnet_spec_for_timestamp(header.timestamp_sec),
-        })
-    }
-
-    /// Lists all `(address, slot, value)` storage mutations recorded in `block_storage_deltas`
-    /// for `block_number`.
-    pub fn storage_deltas_at_block(
-        &self,
-        block_number: u64,
-    ) -> Result<Vec<(Address, B256, U256)>, PricingStateError> {
-        self.inner
-            .storage_deltas_at_block(block_number)
-            .map_err(PricingStateError::from)
-    }
-
-    /// Creates a point-in-time pinned state reader view at `block_number`.
-    pub fn pin_block(self: &Arc<Self>, block_number: u64) -> OfflineSqliteStateBackend {
-        OfflineSqliteStateBackend {
-            fixture: Arc::clone(self),
-            block_number,
-        }
-    }
-
-    fn read_account_at(
-        &self,
-        address: Address,
-        block_number: u64,
-    ) -> Result<Option<PinnedAccountState>, PricingStateError> {
-        self.inner
-            .read_account_at_block(address, block_number)
-            .map(|opt| opt.map(PinnedAccountState::from))
-            .map_err(PricingStateError::from)
-    }
-
-    fn read_code_by_hash(&self, code_hash: B256) -> Result<Option<Vec<u8>>, PricingStateError> {
-        self.inner
-            .read_bytecode(code_hash)
-            .map_err(PricingStateError::from)
-    }
-
-    fn read_storage_at(
-        &self,
-        address: Address,
-        index: U256,
-        block_number: u64,
-    ) -> Result<U256, PricingStateError> {
-        self.inner
-            .read_storage_at_block(address, index, block_number)
-            .map_err(PricingStateError::from)
-    }
-
-    fn read_block_hash(&self, number: u64) -> Result<B256, PricingStateError> {
-        self.inner
-            .read_block_hash(number)
-            .map_err(PricingStateError::from)
-    }
-}
-
-/// Point-in-time pinned [`PinnedStateProvider`] view backed by [`OfflineSqliteStateFixture`].
-#[derive(Clone)]
-pub struct OfflineSqliteStateBackend {
-    fixture: Arc<OfflineSqliteStateFixture>,
-    block_number: u64,
-}
-
-impl OfflineSqliteStateBackend {
-    pub fn fixture(&self) -> &Arc<OfflineSqliteStateFixture> {
-        &self.fixture
-    }
-}
-
-impl PinnedStateProvider for OfflineSqliteStateBackend {
-    fn block_number(&self) -> u64 {
-        self.block_number
-    }
-
-    fn block_header(&self) -> Result<BlockHeaderSummary, PricingStateError> {
-        self.fixture.block_header(self.block_number)
-    }
-
-    fn revm_block_context(&self) -> Result<RevmBlockContext, PricingStateError> {
-        self.fixture.revm_block_context(self.block_number)
-    }
-
-    fn read_account(&self, address: Address) -> Result<Option<PinnedAccountState>, PricingStateError> {
-        self.fixture.read_account_at(address, self.block_number)
-    }
-
-    fn read_bytecode(&self, code_hash: B256) -> Result<Option<Vec<u8>>, PricingStateError> {
-        self.fixture.read_code_by_hash(code_hash)
-    }
-
-    fn read_storage(&self, address: Address, slot: U256) -> Result<U256, PricingStateError> {
-        self.fixture.read_storage_at(address, slot, self.block_number)
-    }
-
-    fn read_block_hash(&self, number: u64) -> Result<B256, PricingStateError> {
-        self.fixture.read_block_hash(number)
     }
 }
 

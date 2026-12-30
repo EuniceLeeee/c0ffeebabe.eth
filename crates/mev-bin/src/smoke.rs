@@ -12,17 +12,18 @@ use std::sync::Arc;
 
 use alloy_primitives::{hex, Address, B256, Bytes, U256};
 use mev_contracts::{
-    BlockHeaderSummary, BlockSnapshot, BlockSnapshotStore, BlockTimingRecord, EntryMode,
-    JournalRunIdentity, OrderflowStreamKind, QuoteOverlay, RecordedAmountExecutionStatus,
-    RecordedAmountPhase, RecordedCycleAmountFact, RecordedCycleExecutionFact, RecordedCycleMode,
-    RecordedEnumCandidateFact, RecordedEvaluationFacts, RecordedR2QuoteFact, RecordedR2QuoteSource,
-    RunDirContract, RuntimeClock, StaticTopology, StreamFrameSnapshot, StreamVenueSnapshot,
-    TelemetryAndJournal, VirtualClock, WaveCandidate, WaveDispositionKind, WaveSink,
-    DEFAULT_BOMBORA_FEE_RECIPIENT,
+    AsyncInputJournalWriter, BlockHeaderSummary, BlockSnapshot, BlockSnapshotStore,
+    BlockTimingRecord, EntryMode, InputJournalHeader, InputJournalReader, JournalRunIdentity,
+    OrderflowStreamKind, QuoteOverlay, RecordedAmountExecutionStatus, RecordedAmountPhase,
+    RecordedCycleAmountFact, RecordedCycleExecutionFact, RecordedCycleMode,
+    RecordedEnumCandidateFact, RecordedEvaluationFacts, RecordedR2QuoteFact,
+    RecordedR2QuoteSource, RunDirContract, RuntimeClock, StaticTopology, StreamFrameSnapshot,
+    StreamVenueSnapshot, TelemetryAndJournal, VirtualClock, WaveCandidate, WaveDispositionKind,
+    WaveSink, DEFAULT_BOMBORA_FEE_RECIPIENT,
 };
 use mev_core::telemetry::{
-    format_utc_iso8601_ms, FrameCompletionRecord, OrderflowHeadFlags, StateStreamEvalOutcome,
-    StateStreamLogRecord, StateStreamShadowRecord, UnifiedTelemetryConfig, UnifiedTelemetrySink,
+    format_utc_iso8601_ms, FrameCompletionRecord, StateStreamEvalOutcome, StateStreamLogRecord,
+    StateStreamShadowRecord, UnifiedTelemetryConfig, UnifiedTelemetrySink,
 };
 use mev_core::r2_overlay::R2OverlayCoordinator;
 use mev_core::{SearcherCore, ZeroCopyOverlayCarryPricer};
@@ -39,7 +40,37 @@ use crate::env_config::ResolvedRuntimeConfig;
 pub async fn run_stage7a_offline_smoke(cfg: &ResolvedRuntimeConfig) -> Result<(), String> {
     let run_id = "stage7a-r1-smoke-001";
     let contract = RunDirContract::from_run_dir(&cfg.run_dir);
-    let base_ts_ms: u64 = 1_798_000_000_000;
+    let parent_block: u64 = 26_708_684;
+    let target_block: u64 = 26_708_685;
+    let parent_hash_bytes = [0xaa; 32];
+    let parent_hash_hex = format!("0x{}", hex::encode(parent_hash_bytes));
+
+    // Cut 1 single-pipeline InputJournal smoke: write a valid `<run_dir>/input-journal.zst`
+    // and derive the replay clock anchor strictly from its first record's `wall_ms`!
+    let smoke_record_wall_ms: u64 = 1_766_620_000_000;
+    let smoke_header = InputJournalHeader::new(
+        run_id,
+        cfg.chain_id,
+        option_env!("MEV_BINARY_GIT_SHA").unwrap_or("stage7a-smoke"),
+        "f455f6fd8ae18fac99ca4966c14bc75ece73e6ac0275ad1bda9408ad5e0af291",
+        "stage7a-smoke-config",
+        "f6cc3ed070b7b8de72e09330cc8ebc63b5e09c03a2b62ec80fab5ff7e7914930",
+        smoke_record_wall_ms,
+        &[],
+        Vec::new(),
+    );
+    let ij = AsyncInputJournalWriter::open_default(&contract.input_journal, smoke_header)?;
+    ij.record_head_arrival(
+        smoke_record_wall_ms,
+        parent_block,
+        B256::from(parent_hash_bytes),
+        B256::repeat_byte(0x99),
+        smoke_record_wall_ms / 1_000,
+    );
+    ij.flush_and_close()?;
+    let peek = InputJournalReader::peek_metadata(&contract.input_journal)?;
+    let base_ts_ms: u64 = peek.first_record_wall_ms.unwrap_or(peek.start_wall_ms);
+    let base_ts_sec: u64 = base_ts_ms / 1_000;
     let clock = Arc::new(VirtualClock::new(base_ts_ms));
 
     let mut telemetry_cfg = UnifiedTelemetryConfig::full_for_entry_mode(
@@ -49,6 +80,7 @@ pub async fn run_stage7a_offline_smoke(cfg: &ResolvedRuntimeConfig) -> Result<()
         run_id.to_string(),
         cfg.chain_id,
     );
+    telemetry_cfg.enable_orderflow_journal = false;
     telemetry_cfg.enable_flight_recorder_bin = false;
     let telemetry = Arc::new(UnifiedTelemetrySink::open_with_config(telemetry_cfg)?);
     telemetry.ensure_price_continuation_dir()?;
@@ -79,22 +111,8 @@ pub async fn run_stage7a_offline_smoke(cfg: &ResolvedRuntimeConfig) -> Result<()
     };
     telemetry.emit_state_stream_policy(&identity, Some("bombora"), None)?;
 
-    let parent_block: u64 = 26_708_684;
-    let target_block: u64 = 26_708_685;
-    let parent_hash_bytes = [0xaa; 32];
-    let parent_hash_hex = format!("0x{}", hex::encode(parent_hash_bytes));
     let pool_hex = "0x1111111111111111111111111111111111111111";
     let weth_hex = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
-
-    telemetry.record_orderflow_head_observed(
-        parent_block,
-        parent_hash_bytes,
-        OrderflowHeadFlags {
-            state_stream_bombora_connected: true,
-            state_stream_titan_eu_connected: true,
-            ..OrderflowHeadFlags::default()
-        },
-    )?;
 
     // Record block publication-observer (<20ms) and endpoint-prewarm (<5ms) timings
     telemetry.record_block_timing(&BlockTimingRecord {
@@ -384,7 +402,7 @@ pub async fn run_stage7a_offline_smoke(cfg: &ResolvedRuntimeConfig) -> Result<()
         block_number: parent_block,
         block_hash: B256::from(parent_hash_bytes),
         parent_hash: B256::repeat_byte(0x99),
-        timestamp_sec: 1_798_000_000,
+        timestamp_sec: base_ts_sec,
         base_fee_per_gas_wei: 10_000_000_000,
         next_base_fee_wei: 10_500_000_000,
         gas_limit: 36_000_000,
@@ -405,7 +423,7 @@ pub async fn run_stage7a_offline_smoke(cfg: &ResolvedRuntimeConfig) -> Result<()
             number: parent_block,
             hash: B256::from(parent_hash_bytes),
             parent_hash: B256::repeat_byte(0x99),
-            timestamp_sec: 1_798_000_000,
+            timestamp_sec: base_ts_sec,
             base_fee_per_gas_wei: 10_000_000_000,
             gas_limit: 36_000_000,
             gas_used: 18_000_000,

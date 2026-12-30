@@ -88,14 +88,14 @@ use revm::primitives::hardfork::SpecId;
 use revm::primitives::KECCAK_EMPTY;
 use revm::state::AccountInfo;
 use revm::{Context, DatabaseCommit, ExecuteEvm, MainBuilder, MainContext};
-use rusqlite::{Connection, OpenFlags};
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 
 const BOTVM_EXECUTOR: &str = "0xc02fc3e648d963f146f60bceb3c5a5488eb333e9";
 const BOTVM_OWNER: &str = "0xb8578b6de173c8554ff0390db5a7effa567dda3c";
 const BLOCK_26708683_HASH: &str =
     "0xc217e99c5fdf86f29d8eb22ee0c5580eff3a586c78f7ef434c29ad27f27ed53f";
-const SQLITE_FIXTURE_PATH: &str =
-    "/mnt/reth/golden-stage0-state/r20261225-729c7db1/package-b-state-fixture/state-snapshot-26708683-26708787.sqlite";
 
 // Real Stage 0 mainnet selector-native RuntimeAmountProgram bytecodes compiled for executor
 // 0xc02fc3e648d963f146f60bceb3c5a5488eb333e9 at block 26708683 (0 Alchemy CU).
@@ -1042,177 +1042,292 @@ impl std::error::Error for SqliteDbError {}
 
 impl revm::database_interface::DBErrorMarker for SqliteDbError {}
 
-struct SqliteBlock26708683Db {
-    conn: Mutex<Connection>,
+#[derive(Default)]
+struct RpcDbCache {
+    accounts: HashMap<Address, Option<AccountInfo>>,
+    codes: HashMap<B256, Bytecode>,
+    storages: HashMap<(Address, U256), U256>,
+    block_hashes: HashMap<u64, B256>,
 }
 
-impl SqliteBlock26708683Db {
-    fn open_ro(path: &str) -> Result<Self, String> {
-        let conn = Connection::open_with_flags(
-            path,
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|e| format!("open sqlite {path}: {e}"))?;
+struct LoopbackRethHeadDb {
+    block_env: BlockEnv,
+    block_hash_hex: String,
+    cache: Mutex<RpcDbCache>,
+}
+
+impl LoopbackRethHeadDb {
+    fn rpc_call(body: &str) -> Result<serde_json::Value, String> {
+        let mut stream = TcpStream::connect("127.0.0.1:8545")
+            .map_err(|e| format!("connect local Reth 127.0.0.1:8545: {e}"))?;
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let req = format!(
+            "POST / HTTP/1.1\r\nHost: 127.0.0.1:8545\r\nContent-Type: application/json\r\nAccept-Encoding: identity\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        stream
+            .write_all(req.as_bytes())
+            .map_err(|e| format!("write rpc: {e}"))?;
+        let mut raw = Vec::new();
+        stream
+            .read_to_end(&mut raw)
+            .map_err(|e| format!("read rpc: {e}"))?;
+        let sep = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .ok_or_else(|| "malformed HTTP response from Reth".to_string())?;
+        let headers = String::from_utf8_lossy(&raw[..sep]);
+        let mut body_bytes = &raw[sep + 4..];
+        let decoded_chunked;
+        if headers.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+            let mut out = Vec::new();
+            let mut rem = body_bytes;
+            while let Some(pos) = rem.windows(2).position(|w| w == b"\r\n") {
+                let len_str = std::str::from_utf8(&rem[..pos]).unwrap_or("").trim();
+                let len = usize::from_str_radix(len_str.split(';').next().unwrap_or(""), 16)
+                    .unwrap_or(0);
+                rem = &rem[pos + 2..];
+                if len == 0 || rem.len() < len {
+                    break;
+                }
+                out.extend_from_slice(&rem[..len]);
+                rem = &rem[len..];
+                if rem.starts_with(b"\r\n") {
+                    rem = &rem[2..];
+                }
+            }
+            decoded_chunked = out;
+            body_bytes = &decoded_chunked;
+        }
+        serde_json::from_slice(body_bytes).map_err(|e| format!("parse rpc json: {e}"))
+    }
+
+    fn parse_hex_u64(s: &str) -> Result<u64, String> {
+        let b = s.trim().strip_prefix("0x").unwrap_or(s.trim());
+        if b.is_empty() {
+            Ok(0)
+        } else {
+            u64::from_str_radix(b, 16).map_err(|e| format!("u64 hex {s}: {e}"))
+        }
+    }
+
+    fn parse_hex_u256(s: &str) -> Result<U256, String> {
+        let b = s.trim().strip_prefix("0x").unwrap_or(s.trim());
+        if b.is_empty() {
+            Ok(U256::ZERO)
+        } else {
+            U256::from_str_radix(b, 16).map_err(|e| format!("u256 hex {s}: {e}"))
+        }
+    }
+
+    fn open_latest() -> Result<Self, String> {
+        let resp = Self::rpc_call(
+            r#"{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["latest",false]}"#,
+        )?;
+        let res = resp
+            .get("result")
+            .ok_or_else(|| format!("missing latest block result: {resp}"))?;
+        let number = Self::parse_hex_u64(
+            res.get("number")
+                .and_then(|v| v.as_str())
+                .ok_or("missing block number")?,
+        )?;
+        let ts = Self::parse_hex_u64(
+            res.get("timestamp")
+                .and_then(|v| v.as_str())
+                .ok_or("missing timestamp")?,
+        )?;
+        let gas_limit = Self::parse_hex_u64(
+            res.get("gasLimit")
+                .and_then(|v| v.as_str())
+                .unwrap_or("0x2255100"),
+        )?;
+        let base_fee = Self::parse_hex_u64(
+            res.get("baseFeePerGas")
+                .and_then(|v| v.as_str())
+                .unwrap_or("0x3b9aca00"),
+        )?;
+        let hash_hex = res
+            .get("hash")
+            .and_then(|v| v.as_str())
+            .ok_or("missing block hash")?
+            .to_string();
+        let hash = B256::from_str(&hash_hex).map_err(|e| e.to_string())?;
+        let mut cache = RpcDbCache::default();
+        cache.block_hashes.insert(number, hash);
         Ok(Self {
-            conn: Mutex::new(conn),
+            block_env: BlockEnv {
+                number: U256::from(number),
+                beneficiary: Address::from_str("0x4838b106fce9647bdf1e7877bf73ce8b0bad5f97")
+                    .expect("coinbase"),
+                timestamp: U256::from(ts),
+                gas_limit,
+                basefee: base_fee,
+                difficulty: U256::ZERO,
+                prevrandao: Some(B256::ZERO),
+                blob_excess_gas_and_price: Some(BlobExcessGasAndPrice {
+                    excess_blob_gas: 0,
+                    blob_gasprice: 1,
+                }),
+                slot_num: 0,
+            },
+            block_hash_hex: hash_hex,
+            cache: Mutex::new(cache),
         })
     }
 
-    fn load_block_env(&self, block_number: u64) -> BlockEnv {
-        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-        let (ts, base_fee_hex, gas_limit): (u64, String, u64) = conn
-            .query_row(
-                "SELECT timestamp, COALESCE(base_fee_per_gas, '0x0'), gas_limit FROM headers WHERE block_number=?1",
-                [block_number as i64],
-                |r| Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get::<_, i64>(2)? as u64)),
-            )
-            .expect("query header 26708683");
-        let base_fee = u64::from_str_radix(
-            base_fee_hex
-                .trim()
-                .strip_prefix("0x")
-                .unwrap_or(base_fee_hex.trim()),
-            16,
-        )
-        .expect("parse base_fee");
-        BlockEnv {
-            number: U256::from(block_number),
-            beneficiary: Address::from_str("0x4838b106fce9647bdf1e7877bf73ce8b0bad5f97")
-                .expect("coinbase"),
-            timestamp: U256::from(ts),
-            gas_limit,
-            basefee: base_fee,
-            difficulty: U256::ZERO,
-            prevrandao: Some(B256::ZERO),
-            blob_excess_gas_and_price: Some(BlobExcessGasAndPrice {
-                excess_blob_gas: 0,
-                blob_gasprice: 1,
-            }),
-            slot_num: 0,
-        }
+    fn block_env(&self) -> BlockEnv {
+        self.block_env.clone()
     }
 }
 
-impl DatabaseRef for SqliteBlock26708683Db {
+impl DatabaseRef for LoopbackRethHeadDb {
     type Error = SqliteDbError;
 
     fn basic_ref(&self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-        let addr_str = format!("{address:#x}");
-        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-        let row: Option<(i64, i64, String, String)> = conn
-            .query_row(
-                "SELECT exists_at_base, nonce, balance_hex, code_hash FROM accounts WHERE address=?1",
-                [&addr_str],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )
-            .map_or_else(
-                |e| {
-                    if matches!(e, rusqlite::Error::QueryReturnedNoRows) {
-                        Ok(None)
-                    } else {
-                        Err(SqliteDbError(e.to_string()))
-                    }
-                },
-                |v| Ok(Some(v)),
-            )?;
-        let Some((exists, nonce, balance_hex, code_hash_str)) = row else {
-            return Ok(None);
-        };
-        if exists == 0 {
-            return Ok(None);
+        if let Some(hit) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .accounts
+            .get(&address)
+        {
+            return Ok(hit.clone());
         }
-        let balance = U256::from_str_radix(
-            balance_hex
-                .trim()
-                .strip_prefix("0x")
-                .unwrap_or(balance_hex.trim()),
-            16,
-        )
-        .map_err(|e| SqliteDbError(e.to_string()))?;
-        let code_hash =
-            B256::from_str(code_hash_str.trim()).map_err(|e| SqliteDbError(e.to_string()))?;
-        let code = if code_hash == KECCAK_EMPTY {
+        let body = format!(
+            r#"[{{"jsonrpc":"2.0","id":1,"method":"eth_getTransactionCount","params":["{address:#x}",{{"blockHash":"{}"}}]}},{{"jsonrpc":"2.0","id":2,"method":"eth_getBalance","params":["{address:#x}",{{"blockHash":"{}"}}]}},{{"jsonrpc":"2.0","id":3,"method":"eth_getCode","params":["{address:#x}",{{"blockHash":"{}"}}]}}]"#,
+            self.block_hash_hex, self.block_hash_hex, self.block_hash_hex
+        );
+        let resp = Self::rpc_call(&body).map_err(SqliteDbError)?;
+        let arr = resp
+            .as_array()
+            .ok_or_else(|| SqliteDbError(format!("non-array batch resp: {resp}")))?;
+        let mut nonce = 0u64;
+        let mut balance = U256::ZERO;
+        let mut code_bytes = Vec::new();
+        for item in arr {
+            let id = item.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
+            let res = item
+                .get("result")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| SqliteDbError(format!("rpc item error: {item}")))?;
+            match id {
+                1 => nonce = Self::parse_hex_u64(res).map_err(SqliteDbError)?,
+                2 => balance = Self::parse_hex_u256(res).map_err(SqliteDbError)?,
+                3 => {
+                    let b = res.trim().strip_prefix("0x").unwrap_or(res.trim());
+                    code_bytes = if b.is_empty() {
+                        Vec::new()
+                    } else {
+                        hex::decode(b).map_err(|e| SqliteDbError(e.to_string()))?
+                    };
+                }
+                _ => {}
+            }
+        }
+        let info = if nonce == 0 && balance.is_zero() && code_bytes.is_empty() {
             None
+        } else if code_bytes.is_empty() {
+            Some(AccountInfo {
+                balance,
+                nonce,
+                code_hash: KECCAK_EMPTY,
+                code: None,
+                account_id: None,
+            })
         } else {
-            let raw: Vec<u8> = conn
-                .query_row(
-                    "SELECT bytecode FROM bytecodes WHERE code_hash=?1",
-                    [&code_hash_str],
-                    |r| r.get(0),
-                )
-                .map_err(|e| SqliteDbError(e.to_string()))?;
-            Some(Bytecode::new_raw(Bytes::from(raw)))
+            let code_hash = keccak256(&code_bytes);
+            let bc = Bytecode::new_raw(Bytes::from(code_bytes));
+            self.cache
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .codes
+                .insert(code_hash, bc.clone());
+            Some(AccountInfo {
+                balance,
+                nonce,
+                code_hash,
+                code: Some(bc),
+                account_id: None,
+            })
         };
-        Ok(Some(AccountInfo {
-            balance,
-            nonce: nonce as u64,
-            code_hash,
-            code,
-            account_id: None,
-        }))
+        self.cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .accounts
+            .insert(address, info.clone());
+        Ok(info)
     }
 
     fn code_by_hash_ref(&self, code_hash: B256) -> Result<Bytecode, Self::Error> {
         if code_hash == KECCAK_EMPTY {
             return Ok(Bytecode::default());
         }
-        let hash_str = format!("{code_hash:#x}");
-        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-        let raw: Vec<u8> = conn
-            .query_row(
-                "SELECT bytecode FROM bytecodes WHERE code_hash=?1",
-                [&hash_str],
-                |r| r.get(0),
-            )
-            .map_err(|e| SqliteDbError(e.to_string()))?;
-        Ok(Bytecode::new_raw(Bytes::from(raw)))
+        self.cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .codes
+            .get(&code_hash)
+            .cloned()
+            .ok_or_else(|| SqliteDbError(format!("bytecode cache miss for {code_hash:#x}")))
     }
 
     fn storage_ref(&self, address: Address, index: U256) -> Result<U256, Self::Error> {
-        let addr_hash = keccak256(address.as_slice());
-        let slot_be = index.to_be_bytes::<32>();
-        let slot_hash = keccak256(slot_be);
-        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-        let raw: Option<Vec<u8>> = conn
-            .query_row(
-                "SELECT value FROM storage_hashed WHERE addr_hash=?1 AND slot_hash=?2",
-                rusqlite::params![addr_hash.as_slice(), slot_hash.as_slice()],
-                |r| r.get(0),
-            )
-            .map_or_else(
-                |e| {
-                    if matches!(e, rusqlite::Error::QueryReturnedNoRows) {
-                        Ok(None)
-                    } else {
-                        Err(SqliteDbError(e.to_string()))
-                    }
-                },
-                |v| Ok(Some(v)),
-            )?;
-        let Some(bytes) = raw else {
-            return Ok(U256::ZERO);
-        };
-        if bytes.is_empty() {
-            return Ok(U256::ZERO);
+        if let Some(&hit) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .storages
+            .get(&(address, index))
+        {
+            return Ok(hit);
         }
-        if bytes.len() > 32 {
-            return Err(SqliteDbError("storage value exceeds 32 bytes".to_string()));
-        }
-        let mut padded = [0u8; 32];
-        padded[32 - bytes.len()..].copy_from_slice(&bytes);
-        Ok(U256::from_be_bytes(padded))
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"eth_getStorageAt","params":["{address:#x}","{index:#066x}",{{"blockHash":"{}"}}]}}"#,
+            self.block_hash_hex
+        );
+        let resp = Self::rpc_call(&body).map_err(SqliteDbError)?;
+        let res = resp
+            .get("result")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| SqliteDbError(format!("eth_getStorageAt error: {resp}")))?;
+        let val = Self::parse_hex_u256(res).map_err(SqliteDbError)?;
+        self.cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .storages
+            .insert((address, index), val);
+        Ok(val)
     }
 
     fn block_hash_ref(&self, number: u64) -> Result<B256, Self::Error> {
-        let conn = self.conn.lock().unwrap_or_else(|p| p.into_inner());
-        let hash_str: String = conn
-            .query_row(
-                "SELECT block_hash FROM headers WHERE block_number=?1",
-                [number as i64],
-                |r| r.get(0),
-            )
-            .map_err(|e| SqliteDbError(e.to_string()))?;
-        B256::from_str(hash_str.trim()).map_err(|e| SqliteDbError(e.to_string()))
+        if let Some(&hit) = self
+            .cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .block_hashes
+            .get(&number)
+        {
+            return Ok(hit);
+        }
+        let body = format!(
+            r#"{{"jsonrpc":"2.0","id":1,"method":"eth_getBlockByNumber","params":["0x{number:x}",false]}}"#
+        );
+        let resp = Self::rpc_call(&body).map_err(SqliteDbError)?;
+        let hash_str = resp
+            .get("result")
+            .and_then(|r| r.get("hash"))
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| SqliteDbError(format!("eth_getBlockByNumber(0x{number:x}) error: {resp}")))?;
+        let h = B256::from_str(hash_str).map_err(|e| SqliteDbError(e.to_string()))?;
+        self.cache
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .block_hashes
+            .insert(number, h);
+        Ok(h)
     }
 }
 
@@ -1225,7 +1340,7 @@ struct EvmExecOutcome {
 }
 
 fn read_erc20_balance(
-    db: &mut CacheDB<&SqliteBlock26708683Db>,
+    db: &mut CacheDB<&LoopbackRethHeadDb>,
     block_env: &BlockEnv,
     token: Address,
     holder: Address,
@@ -1266,7 +1381,7 @@ fn read_erc20_balance(
 }
 
 fn seed_weth_on_executor(
-    db: &mut CacheDB<&SqliteBlock26708683Db>,
+    db: &mut CacheDB<&LoopbackRethHeadDb>,
     block_env: &BlockEnv,
     executor: Address,
     amount_wei: U256,
@@ -1304,7 +1419,7 @@ fn seed_weth_on_executor(
 }
 
 fn seed_erc20_from_holder(
-    db: &mut CacheDB<&SqliteBlock26708683Db>,
+    db: &mut CacheDB<&LoopbackRethHeadDb>,
     block_env: &BlockEnv,
     token: Address,
     rich_holder: Address,
@@ -1354,7 +1469,7 @@ fn seed_erc20_from_holder(
 }
 
 fn exec_botvm_calldata(
-    base_db: &CacheDB<&SqliteBlock26708683Db>,
+    base_db: &CacheDB<&LoopbackRethHeadDb>,
     block_env: &BlockEnv,
     owner: Address,
     executor: Address,
@@ -1420,36 +1535,32 @@ fn exec_botvm_calldata(
 }
 
 // ===========================================================================
-// GATE 2: Offline mev-revm Execution Parity (0 wei exact) on Block 26708683
+// GATE 2: Local Loopback Reth mev-revm Execution Parity (0 wei exact)
 // ===========================================================================
 #[test]
-fn stage5_1_revm_offline_sqlite_26708683_exact_zero_wei_parity() {
-    assert!(
-        Path::new(SQLITE_FIXTURE_PATH).exists(),
-        "offline SQLite fixture missing at {SQLITE_FIXTURE_PATH}"
-    );
-    let sqlite_db = SqliteBlock26708683Db::open_ro(SQLITE_FIXTURE_PATH).expect("open sqlite RO");
-    let block_env = sqlite_db.load_block_env(26708683);
+fn stage5_1_revm_loopback_reth_exact_zero_wei_parity() {
+    let reth_db = LoopbackRethHeadDb::open_latest().expect("connect local Reth 127.0.0.1:8545");
+    let block_env = reth_db.block_env();
     let owner = Address::from_str(BOTVM_OWNER).expect("owner");
     let executor = Address::from_str(BOTVM_EXECUTOR).expect("executor");
 
-    // Verify on-chain BotVM runtime at 26708683 natively supports v4 dynamic & v5 0x17
+    // Verify on-chain BotVM runtime natively supports v4 dynamic & v5 0x17
     let onchain_code_hex = {
-        let info = sqlite_db
+        let info = reth_db
             .basic_ref(executor)
             .expect("basic_ref botvm")
-            .expect("botvm exists at 26708683");
+            .expect("botvm exists on mainnet");
         let bc = info.code.expect("botvm bytecode");
         bytes_to_hex(bc.original_bytes().as_ref())
     };
     assert!(supports_botvm_v4_dynamic_opcodes(Some(&onchain_code_hex)));
     assert!(supports_botvm_v5_dynamic_sweep(Some(&onchain_code_hex)));
 
-    // Part A: Real Succeeding Single-Leg Swaps on Block 26708683 across UniV2, UniV3, Curve 3pool,
+    // Part A: Real Succeeding Single-Leg Swaps on live Reth head across UniV2, UniV3, Curve 3pool,
     // Balancer V2, ERC-4626, and UniV4 — asserting ExecutionResult::Success with positive real
     // token output AND 0 wei exact balance delta + 0 gas parity between direct compile and
     // parametric template-patched bytecode!
-    let mut seeded_db = CacheDB::new(&sqlite_db);
+    let mut seeded_db = CacheDB::new(&reth_db);
     seed_weth_on_executor(
         &mut seeded_db,
         &block_env,
@@ -1576,9 +1687,9 @@ fn stage5_1_revm_offline_sqlite_26708683_exact_zero_wei_parity() {
         assert_eq!(direct_out.output, patched_out.output);
     }
 
-    // Part B: Full Multi-Hop Flashloan Cycles on UNMODIFIED Block 26708683 State
+    // Part B: Full Multi-Hop Flashloan Cycles on UNMODIFIED Live Reth Head State
     // Comparing direct Rust compiled calldata vs template-patched calldata across coarse amounts!
-    let unmodified_db = CacheDB::new(&sqlite_db);
+    let unmodified_db = CacheDB::new(&reth_db);
     let (compiler_v4, session) = build_stage0_compiler(Some(onchain_code_hex.clone()), true);
     let registry = AdapterRegistry::production_default();
     let v4_opts = V4CompileOptions {

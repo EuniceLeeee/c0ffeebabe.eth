@@ -6,7 +6,6 @@ pub mod exec_facts;
 pub mod r2_receipt_decode;
 pub mod revm_core;
 pub mod revm_types;
-pub mod sqlite_fixture;
 pub mod state_db;
 pub mod victim_tx;
 
@@ -22,9 +21,9 @@ pub use revm_types::{
     WireEthBalanceSnapshot, WireFinalTxVerifyResp, WireVictimCallInput, WireVictimSimKind,
     WireVictimTxLog, WireVictimTxSimOutcome, WireVictimTxSimReq,
 };
-pub use sqlite_fixture::{OfflineSqliteStateFixture, SqliteFixtureAccount, SqliteFixtureError};
 pub use state_db::{
     assert_mdbx_ro_thread_allowed, bytecode_has_env_sensitive_opcode,
-    global_immutable_bytecode_cache, BlockReadCache, ImmutableBytecodeCache, MdbxOpenMode,
-    MdbxThreadPolicy, StateDb, StateDbConfig, StateDbError, StrictSeededStateDbView,
+    global_immutable_bytecode_cache, BlockReadCache, HistoricalAccountState, HistoricalStateReader,
+    ImmutableBytecodeCache, MdbxOpenMode, MdbxThreadPolicy, StateDb, StateDbConfig, StateDbError,
+    StrictSeededStateDbView, VerifiedReadMode,
 };

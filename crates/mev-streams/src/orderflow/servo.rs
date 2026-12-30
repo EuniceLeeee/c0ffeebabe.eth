@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 
 use futures_util::{SinkExt, StreamExt};
 use mev_contracts::{
-    BoxFuture, HotPoolTier, OrderflowEvent, OrderflowFeed, OrderflowPayload, OrderflowStreamKind,
-    RuntimeClock,
+    AsyncInputJournalWriter, BoxFuture, HotPoolTier, InputJournalRecordKind, InputJournalSource,
+    OrderflowEvent, OrderflowFeed, OrderflowPayload, OrderflowStreamKind, RuntimeClock,
 };
 use serde_json::{json, Value};
 use tokio::sync::{watch, Notify};
@@ -71,7 +71,7 @@ pub fn assert_servo_endpoint_allowed(
 }
 
 /// Configuration for [`ServoOrderflowFeed`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ServoFeedConfig {
     pub ws_url: String,
     pub api_key: String,
@@ -85,6 +85,27 @@ pub struct ServoFeedConfig {
     pub reconnect_max_ms: u64,
     pub handshake_timeout_ms: u64,
     pub custom_tls_ca_pem: Option<String>,
+    /// Optional non-blocking raw-wire `InputJournal` writer tapped BEFORE decoding.
+    pub input_journal: Option<Arc<AsyncInputJournalWriter>>,
+}
+
+impl std::fmt::Debug for ServoFeedConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServoFeedConfig")
+            .field("ws_url", &self.ws_url)
+            .field("has_api_key", &!self.api_key.trim().is_empty())
+            .field("channels", &self.channels)
+            .field("allow_localhost_for_tests", &self.allow_localhost_for_tests)
+            .field("has_fallback_head_block", &self.fallback_head_block.is_some())
+            .field("high_watermark", &self.high_watermark)
+            .field("max_seen_keys", &self.max_seen_keys)
+            .field("reconnect_base_ms", &self.reconnect_base_ms)
+            .field("reconnect_max_ms", &self.reconnect_max_ms)
+            .field("handshake_timeout_ms", &self.handshake_timeout_ms)
+            .field("has_custom_tls_ca_pem", &self.custom_tls_ca_pem.is_some())
+            .field("has_input_journal", &self.input_journal.is_some())
+            .finish()
+    }
 }
 
 impl Default for ServoFeedConfig {
@@ -104,7 +125,15 @@ impl Default for ServoFeedConfig {
             reconnect_max_ms: DEFAULT_RECONNECT_MAX_MS,
             handshake_timeout_ms: DEFAULT_HANDSHAKE_TIMEOUT_MS,
             custom_tls_ca_pem: None,
+            input_journal: None,
         }
+    }
+}
+
+impl ServoFeedConfig {
+    pub fn with_input_journal(mut self, writer: Arc<AsyncInputJournalWriter>) -> Self {
+        self.input_journal = Some(writer);
+        self
     }
 }
 
@@ -126,6 +155,7 @@ pub struct ServoFeedMetrics {
 
 struct ServoShared {
     clock: Arc<dyn RuntimeClock>,
+    input_journal: Option<Arc<AsyncInputJournalWriter>>,
     fallback_head_block: Option<Arc<AtomicU64>>,
     high_watermark: usize,
     max_seen_keys: usize,
@@ -159,15 +189,15 @@ impl ServoShared {
             .map(|h| h.saturating_add(1))
     }
 
-    fn admit_result_value(&self, result: &Value) {
+    fn admit_result_value(&self, result: &Value, received_at_ms: u64) -> bool {
         if self.stopped.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         let is_bundle = result.is_array();
         let Some(target_block) = self.resolve_target_block(result) else {
             self.missing_target_block_dropped
                 .fetch_add(1, Ordering::Relaxed);
-            return;
+            return false;
         };
         let order_id = extract_order_id(result).unwrap_or_else(|| {
             let n = self.seq.load(Ordering::Relaxed) + 1;
@@ -179,7 +209,7 @@ impl ServoShared {
             let mut seen = lock_ok(&self.seen);
             if !seen.1.insert(dedup_key.clone()) {
                 self.duplicates_dropped.fetch_add(1, Ordering::Relaxed);
-                return;
+                return false;
             }
             seen.0.push_back(dedup_key);
             while seen.0.len() > self.max_seen_keys {
@@ -190,7 +220,6 @@ impl ServoShared {
         }
 
         let raw_payload = serde_json::to_string(result).unwrap_or_else(|_| "{}".to_string());
-        let received_at_ms = self.clock.now_unix_ms();
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let epoch = self.connection_epoch.load(Ordering::Acquire).max(1);
 
@@ -228,6 +257,7 @@ impl ServoShared {
             self.bundles_received.fetch_add(1, Ordering::Relaxed);
         }
         self.event_notify.notify_one();
+        true
     }
 
     fn try_pop(&self) -> Option<OrderflowEvent> {
@@ -280,6 +310,7 @@ impl ServoOrderflowFeed {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let shared = Arc::new(ServoShared {
             clock,
+            input_journal: config.input_journal.clone(),
             fallback_head_block: config.fallback_head_block.clone(),
             high_watermark,
             max_seen_keys: max_seen,
@@ -312,6 +343,29 @@ impl ServoOrderflowFeed {
 
     pub fn metrics(&self) -> ServoFeedMetrics {
         self.shared.metrics()
+    }
+
+    /// Records a connection/reconnection lifecycle transition (shared by live WS & replay).
+    pub fn on_connect(&self) -> u64 {
+        let epoch = self.shared.connection_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.shared.connected.store(true, Ordering::Release);
+        epoch
+    }
+
+    /// Records a disconnection lifecycle transition (shared by live WS & replay).
+    pub fn on_disconnect(&self) {
+        self.shared.connected.store(false, Ordering::Release);
+    }
+
+    /// Directly ingests a raw SERVO WS JSON-RPC text message through the exact live decoder
+    /// with an explicit `received_at_ms` timestamp (no wall-clock reads).
+    pub fn ingest_raw_ws_text(&self, text: &str, received_at_ms: u64) -> bool {
+        decode_servo_message(&self.shared, text, None, received_at_ms)
+    }
+
+    /// Non-blockingly pops the next admitted `OrderflowEvent` without starting background WS tasks.
+    pub fn try_pop_event(&self) -> Option<OrderflowEvent> {
+        self.shared.try_pop()
     }
 
     pub fn start(&mut self) -> Result<(), String> {
@@ -545,6 +599,14 @@ async fn run_servo_ws_loop(
         backoff_ms = base_backoff_ms;
         shared.connection_epoch.fetch_add(1, Ordering::AcqRel);
         shared.connected.store(true, Ordering::Release);
+        if let Some(ref j) = shared.input_journal {
+            let _ = j.record_now(
+                shared.clock.now_unix_ms(),
+                InputJournalSource::Servo,
+                InputJournalRecordKind::Connect,
+                Vec::new(),
+            );
+        }
 
         loop {
             tokio::select! {
@@ -554,6 +616,14 @@ async fn run_servo_ws_loop(
                         let _ = write.send(Message::Close(None)).await;
                         let _ = write.flush().await;
                         shared.connected.store(false, Ordering::Release);
+                        if let Some(ref j) = shared.input_journal {
+                            let _ = j.record_now(
+                                shared.clock.now_unix_ms(),
+                                InputJournalSource::Servo,
+                                InputJournalRecordKind::Disconnect,
+                                Vec::new(),
+                            );
+                        }
                         return;
                     }
                 }
@@ -568,11 +638,29 @@ async fn run_servo_ws_loop(
                     }
                     Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
                     Some(Ok(Message::Text(txt))) => {
-                        handle_servo_message(&shared, txt.as_str(), &active_sub);
+                        let now_ms = shared.clock.now_unix_ms();
+                        if let Some(ref j) = shared.input_journal {
+                            let _ = j.record_now(
+                                now_ms,
+                                InputJournalSource::Servo,
+                                InputJournalRecordKind::WsText,
+                                txt.as_bytes().to_vec(),
+                            );
+                        }
+                        handle_servo_message(&shared, txt.as_str(), &active_sub, now_ms);
                     }
                     Some(Ok(Message::Binary(bin))) => {
+                        let now_ms = shared.clock.now_unix_ms();
+                        if let Some(ref j) = shared.input_journal {
+                            let _ = j.record_now(
+                                now_ms,
+                                InputJournalSource::Servo,
+                                InputJournalRecordKind::WsBinary,
+                                bin.as_ref().to_vec(),
+                            );
+                        }
                         if let Ok(txt) = std::str::from_utf8(bin.as_ref()) {
-                            handle_servo_message(&shared, txt, &active_sub);
+                            handle_servo_message(&shared, txt, &active_sub, now_ms);
                         }
                     }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
@@ -581,6 +669,14 @@ async fn run_servo_ws_loop(
         }
 
         shared.connected.store(false, Ordering::Release);
+        if let Some(ref j) = shared.input_journal {
+            let _ = j.record_now(
+                shared.clock.now_unix_ms(),
+                InputJournalSource::Servo,
+                InputJournalRecordKind::Disconnect,
+                Vec::new(),
+            );
+        }
         if *shutdown_rx.borrow() || shared.stopped.load(Ordering::Acquire) {
             return;
         }
@@ -592,27 +688,44 @@ async fn run_servo_ws_loop(
     }
 }
 
-fn handle_servo_message(shared: &ServoShared, raw: &str, expected_sub: &str) {
+fn handle_servo_message(
+    shared: &ServoShared,
+    raw: &str,
+    expected_sub: &str,
+    received_at_ms: u64,
+) {
+    let _ = decode_servo_message(shared, raw, Some(expected_sub), received_at_ms);
+}
+
+fn decode_servo_message(
+    shared: &ServoShared,
+    raw: &str,
+    expected_sub: Option<&str>,
+    received_at_ms: u64,
+) -> bool {
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
-        return;
+        return false;
     };
     let Some(obj) = val.as_object() else {
-        return;
+        return false;
     };
     if obj.get("method").and_then(Value::as_str) != Some("eth_subscription") {
-        return;
+        return false;
     }
     let Some(params) = obj.get("params").and_then(Value::as_object) else {
-        return;
+        return false;
     };
-    if let Some(sub) = params.get("subscription").and_then(Value::as_str) {
-        if sub != expected_sub {
-            return;
+    if let Some(expected) = expected_sub {
+        if let Some(sub) = params.get("subscription").and_then(Value::as_str) {
+            if sub != expected {
+                return false;
+            }
         }
     }
     if let Some(result) = params.get("result") {
-        shared.admit_result_value(result);
+        return shared.admit_result_value(result, received_at_ms);
     }
+    false
 }
 
 fn parse_servo_subscribe_ack(raw: &str) -> Option<String> {

@@ -73,9 +73,8 @@ type Result<T> = std::result::Result<T, String>;
 #[cfg(test)]
 use crate::state_db::{MdbxOpenMode, StateDbConfig};
 use crate::state_db::{
-    bytecode_has_env_sensitive_opcode, global_immutable_bytecode_cache, BlockPrestateUnwind,
-    BlockReadCache, L0Overlay, MdbxBatchTx, PreAccountPatch, StateDb, StateDbError, StateDbView,
-    VerifiedReadMode,
+    bytecode_has_env_sensitive_opcode, global_immutable_bytecode_cache, BlockReadCache, L0Overlay,
+    MdbxBatchTx, StateDb, StateDbError, StateDbView, VerifiedReadMode,
 };
 use crate::exec_facts::{CanonicalStateDiff, StateDiffAccountOverride};
 use crate::revm_types::{
@@ -2305,126 +2304,6 @@ pub struct SetBlockHeadInput {
     pub recent_block_hashes: Vec<(u64, String)>,
 }
 
-#[derive(Debug, Clone, Deserialize)]
-#[serde(untagged)]
-pub enum FlexibleU64Input {
-    Num(u64),
-    Str(String),
-}
-
-impl FlexibleU64Input {
-    fn parse(&self) -> Result<u64> {
-        match self {
-            Self::Num(n) => Ok(*n),
-            Self::Str(s) => parse_u64_qty(s),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PreAccountPatchInput {
-    pub address: String,
-    #[serde(default)]
-    pub deleted: bool,
-    #[serde(default)]
-    pub balance: Option<String>,
-    #[serde(default)]
-    pub nonce: Option<FlexibleU64Input>,
-    #[serde(default)]
-    pub code_hash: Option<String>,
-    #[serde(default)]
-    pub code: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PreStorageEntryInput {
-    pub address: String,
-    pub slot: String,
-    pub value: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PushBlockPrestateUnwindInput {
-    pub block_number: u64,
-    pub block_hash: String,
-    pub parent_hash: String,
-    #[serde(default)]
-    pub pre_accounts: Vec<PreAccountPatchInput>,
-    #[serde(default)]
-    pub pre_storages: Vec<PreStorageEntryInput>,
-}
-
-fn parse_block_prestate_unwind_json(payload_json: &str) -> Result<BlockPrestateUnwind> {
-    let req: PushBlockPrestateUnwindInput = serde_json::from_str(payload_json)
-        .map_err(|e| err_msg(format!("invalid PushBlockPrestateUnwindInput: {e}")))?;
-    let block_hash = parse_b256(&req.block_hash)?;
-    let parent_hash = parse_b256(&req.parent_hash)?;
-    let mut pre_accounts = HashMap::with_capacity(req.pre_accounts.len());
-    let mut pre_bytecodes = HashMap::new();
-    for acc in &req.pre_accounts {
-        let addr = parse_address(&acc.address)?;
-        if acc.deleted {
-            pre_accounts.insert(
-                addr,
-                PreAccountPatch {
-                    deleted: true,
-                    ..Default::default()
-                },
-            );
-            continue;
-        }
-        let balance = acc.balance.as_deref().map(parse_u256).transpose()?;
-        let nonce = acc.nonce.as_ref().map(|n| n.parse()).transpose()?;
-        let (code, code_hash) = if let Some(ref code_hex) = acc.code {
-            let bytes = parse_hex_bytes(code_hex)?;
-            if bytes.is_empty() {
-                (Some(Bytecode::default()), Some(KECCAK_EMPTY))
-            } else {
-                let bc = build_bytecode(bytes)?;
-                let h = bc.hash_slow();
-                pre_bytecodes.insert(h, bc.clone());
-                (Some(bc), Some(h))
-            }
-        } else if let Some(ref ch_hex) = acc.code_hash {
-            if ch_hex.trim().is_empty() {
-                (None, None)
-            } else {
-                (None, Some(parse_b256(ch_hex)?))
-            }
-        } else {
-            (None, None)
-        };
-        pre_accounts.insert(
-            addr,
-            PreAccountPatch {
-                deleted: false,
-                balance,
-                nonce,
-                code,
-                code_hash,
-            },
-        );
-    }
-    let mut pre_storages = HashMap::with_capacity(req.pre_storages.len());
-    for st in &req.pre_storages {
-        let addr = parse_address(&st.address)?;
-        let slot = parse_u256(&st.slot)?;
-        let val = parse_u256(&st.value)?;
-        pre_storages.insert((addr, slot), val);
-    }
-    Ok(BlockPrestateUnwind {
-        block_number: req.block_number,
-        block_hash,
-        parent_hash,
-        pre_accounts,
-        pre_storages,
-        pre_bytecodes,
-    })
-}
-
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct MdbxEngineOptions {
@@ -3781,23 +3660,10 @@ fn mode_label(mode: &VerifiedReadMode) -> String {
         VerifiedReadMode::DirectMdbxTip { mdbx_persisted_block, .. } => {
             format!("direct-mdbx-tip@{mdbx_persisted_block}")
         }
-        VerifiedReadMode::MdbxPlusTipDelta { mdbx_persisted_block, .. } => {
-            format!("mdbx-tip-delta@{mdbx_persisted_block}")
-        }
-        VerifiedReadMode::MdbxWithUnwind {
-            mdbx_persisted_block,
-            overlay,
-            ..
-        } => {
-            format!(
-                "mdbx-unwind@{}->{}",
-                mdbx_persisted_block, overlay.target_block_number
-            )
+        VerifiedReadMode::HistoricalRpc { block_number, .. } => {
+            format!("historical-rpc@{block_number}")
         }
         VerifiedReadMode::VerifiedSeedOnly => "verified-seed-l1".to_string(),
-        VerifiedReadMode::OfflineSqlite { block_number, .. } => {
-            format!("offline-sqlite@{block_number}")
-        }
     }
 }
 
@@ -5628,6 +5494,10 @@ pub struct RevmCoreInner {
     max_threads: usize,
     hot_pool_override: Option<Arc<FlatComputePool>>,
     bulk_pool_override: Option<Arc<FlatComputePool>>,
+    /// Deterministic replay gate: when `true`, ALL wall-clock `deadline_ms_from_now` truncations
+    /// inside `RevmCoreInner` resolve to `None` so execution never truncates nondeterministically
+    /// on host wall-clock jitter. Default is `false` (zero live overhead — one `Relaxed` atomic load).
+    disable_wall_deadlines: AtomicBool,
     r2_accounting: BatchExecAccumulator,
     r3a_accounting: BatchExecAccumulator,
     r2_worker_wait_us: AtomicU64,
@@ -5649,6 +5519,7 @@ impl RevmCoreInner {
             max_threads: hot_threads,
             hot_pool_override: None,
             bulk_pool_override: None,
+            disable_wall_deadlines: AtomicBool::new(false),
             r2_accounting: BatchExecAccumulator::default(),
             r3a_accounting: BatchExecAccumulator::default(),
             r2_worker_wait_us: AtomicU64::new(0),
@@ -5673,11 +5544,36 @@ impl RevmCoreInner {
             max_threads: hot_threads,
             hot_pool_override: Some(hot_pool),
             bulk_pool_override: Some(bulk_pool),
+            disable_wall_deadlines: AtomicBool::new(false),
             r2_accounting: BatchExecAccumulator::default(),
             r3a_accounting: BatchExecAccumulator::default(),
             r2_worker_wait_us: AtomicU64::new(0),
             r3a_worker_wait_us: AtomicU64::new(0),
         })
+    }
+
+    /// Enables or disables wall-clock deadline truncation across all R2/R3a/DirtyEdge/demand-fetch
+    /// execution paths (set to `true` in deterministic replay mode; default `false` in live/Wall1x).
+    #[inline]
+    pub fn set_disable_wall_deadlines(&self, disable: bool) {
+        self.disable_wall_deadlines
+            .store(disable, Ordering::Relaxed);
+    }
+
+    /// Returns whether wall-clock deadline truncation is currently disabled (deterministic mode).
+    #[inline]
+    pub fn wall_deadlines_disabled(&self) -> bool {
+        self.disable_wall_deadlines.load(Ordering::Relaxed)
+    }
+
+    /// Resolves a request's optional `deadline_ms_from_now` into a wall-clock `Option<Instant>`,
+    /// returning `None` unconditionally when `disable_wall_deadlines` is enabled.
+    #[inline]
+    fn resolve_wall_deadline(&self, deadline_ms_from_now: Option<u64>) -> Option<Instant> {
+        if self.disable_wall_deadlines.load(Ordering::Relaxed) {
+            return None;
+        }
+        deadline_ms_from_now.map(|ms| Instant::now() + Duration::from_millis(ms))
     }
 
     #[inline]
@@ -6228,9 +6124,7 @@ impl RevmCoreInner {
         let batch_acc = Arc::new(BatchExecAccumulator::default());
         let parent_hash = req.parent_hash;
         let (block_env, profile) = build_block_env_wire(&req.target_env, req.blob_base_fee)?;
-        let deadline = req
-            .deadline_ms_from_now
-            .map(|ms| Instant::now() + Duration::from_millis(ms));
+        let deadline = self.resolve_wall_deadline(req.deadline_ms_from_now);
         let l2_before = self.state_db.metrics.load_l2_mdbx_reads();
 
         // Phase 1 (Flat Setup Leaf): verify tip strictly on `mev-hot-*` (zero nesting!).
@@ -8171,9 +8065,7 @@ impl RevmCoreInner {
             .mode
             .as_ref()
             .expect("ready session has verified mode");
-        let deadline = req
-            .deadline_ms_from_now
-            .map(|ms| Instant::now() + Duration::from_millis(ms));
+        let deadline = self.resolve_wall_deadline(req.deadline_ms_from_now);
         let l2_before = self.state_db.metrics.load_l2_mdbx_reads();
 
         let shared_l0 = session.shared_l0.as_ref();
@@ -8960,9 +8852,7 @@ impl RevmCoreInner {
             .mode
             .as_ref()
             .expect("ready session has verified mode");
-        let deadline = req
-            .deadline_ms_from_now
-            .map(|ms| Instant::now() + Duration::from_millis(ms));
+        let deadline = self.resolve_wall_deadline(req.deadline_ms_from_now);
         let l2_before = self.state_db.metrics.load_l2_mdbx_reads();
 
         let shared_l0 = session.shared_l0.as_ref();
@@ -10798,9 +10688,7 @@ impl RevmCoreInner {
         let started = Instant::now();
         let parent_hash = req.parent_hash;
         let (block_env, profile) = build_block_env_wire(&req.target_env, req.blob_base_fee)?;
-        let deadline = req
-            .deadline_ms_from_now
-            .map(|ms| Instant::now() + Duration::from_millis(ms));
+        let deadline = self.resolve_wall_deadline(req.deadline_ms_from_now);
         let l2_before = self.state_db.metrics.load_l2_mdbx_reads();
 
         // 1. Shared setup ONCE per call: tip verify + L0 + code bundles.
@@ -12334,9 +12222,7 @@ impl RevmCoreInner {
         }
         let parent_hash = req.parent_hash;
         let (block_env, profile) = build_block_env_wire(&req.target_env, req.blob_base_fee)?;
-        let deadline = req
-            .deadline_ms_from_now
-            .map(|ms| Instant::now() + Duration::from_millis(ms));
+        let deadline = self.resolve_wall_deadline(req.deadline_ms_from_now);
         let l2_before = self.state_db.metrics.load_l2_mdbx_reads();
 
         // Phase 1 (Flat Setup Leaf): verify tip & hoist `Arc<BlockReadCache>` strictly on the
@@ -13649,9 +13535,7 @@ impl RevmCoreInner {
         let hint = resolve_exec_hint(FlatExecHint::r2(), None);
         let parent_hash = req.parent_hash;
         let (block_env, profile) = build_block_env_wire(&req.target_env, req.blob_base_fee)?;
-        let deadline = req
-            .deadline_ms_from_now
-            .map(|ms| Instant::now() + Duration::from_millis(ms));
+        let deadline = self.resolve_wall_deadline(req.deadline_ms_from_now);
 
         let mut shared_l0 = L0Overlay::new();
         let mut missing_bundles = Vec::new();
@@ -17417,9 +17301,77 @@ mod tests {
     }
 
     #[test]
-    fn push_block_prestate_unwind_json_parsing_and_e2e_revm_execution() {
+    fn historical_rpc_e2e_revm_execution_and_deterministic_wall_deadline_gate() {
+        use crate::state_db::{HistoricalAccountState, HistoricalStateReader};
+
+        struct InMemHistoricalReader {
+            hash_to_block: HashMap<B256, u64>,
+            block_to_hash: HashMap<u64, B256>,
+            accounts: HashMap<(u64, Address), Option<HistoricalAccountState>>,
+            storages: HashMap<(u64, Address, U256), U256>,
+        }
+
+        impl HistoricalStateReader for InMemHistoricalReader {
+            fn resolve_block_number(&self, block_hash: B256) -> std::result::Result<Option<u64>, String> {
+                Ok(self.hash_to_block.get(&block_hash).copied())
+            }
+
+            fn read_account(
+                &self,
+                block_number: u64,
+                block_hash: B256,
+                address: Address,
+            ) -> std::result::Result<Option<HistoricalAccountState>, String> {
+                if self.block_to_hash.get(&block_number) != Some(&block_hash) {
+                    return Err("block hash mismatch".to_string());
+                }
+                Ok(self.accounts.get(&(block_number, address)).cloned().flatten())
+            }
+
+            fn read_storage(
+                &self,
+                block_number: u64,
+                block_hash: B256,
+                address: Address,
+                slot: U256,
+            ) -> std::result::Result<U256, String> {
+                if self.block_to_hash.get(&block_number) != Some(&block_hash) {
+                    return Err("block hash mismatch".to_string());
+                }
+                Ok(self
+                    .storages
+                    .get(&(block_number, address, slot))
+                    .copied()
+                    .unwrap_or(U256::ZERO))
+            }
+
+            fn read_code_at_address(
+                &self,
+                block_number: u64,
+                block_hash: B256,
+                address: Address,
+            ) -> std::result::Result<Bytes, String> {
+                if self.block_to_hash.get(&block_number) != Some(&block_hash) {
+                    return Err("block hash mismatch".to_string());
+                }
+                Ok(self
+                    .accounts
+                    .get(&(block_number, address))
+                    .and_then(|opt| opt.as_ref())
+                    .and_then(|a| a.code.clone())
+                    .unwrap_or_default())
+            }
+
+            fn read_block_hash(&self, block_number: u64) -> std::result::Result<B256, String> {
+                self.block_to_hash
+                    .get(&block_number)
+                    .copied()
+                    .ok_or_else(|| format!("missing block hash {block_number}"))
+            }
+        }
+
         let _hot_test_lock = HOT_IN_FLIGHT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = make_temp_mdbx("unwind_e2e");
+        let dir = make_temp_mdbx("historical_rpc_e2e");
         let b_anchor = 26_698_000u64;
         let b_tip = 26_698_001u64;
         let h_anchor = B256::repeat_byte(0xc0);
@@ -17427,11 +17379,10 @@ mod tests {
 
         let owner = Address::repeat_byte(0x11);
         let pool = Address::repeat_byte(0x77);
-        let new_acct = Address::repeat_byte(0x99);
         let pool_code = sample_pool_bytecode();
         let pool_ch = keccak256(&pool_code);
 
-        // MDBX is at b_tip where `pool` slot 0 == 999 (was 100 at b_anchor!) and `new_acct` exists.
+        // MDBX is at b_tip where `pool` slot 0 == 999 (was 100 at b_anchor!) and `owner` nonce == 10 (was 9 at b_anchor!).
         {
             let env = Environment::builder().set_max_dbs(16).open(&dir).unwrap();
             let tx = env.begin_rw_sync().unwrap();
@@ -17456,14 +17407,6 @@ mod tests {
                     RethAccount {
                         nonce: 10,
                         balance: U256::from(10_000_000_000_000_000_000u128),
-                        code_hash: KECCAK_EMPTY,
-                    },
-                ),
-                (
-                    new_acct,
-                    RethAccount {
-                        nonce: 1,
-                        balance: U256::from(42u64),
                         code_hash: KECCAK_EMPTY,
                     },
                 ),
@@ -17506,83 +17449,102 @@ mod tests {
             tx.commit().unwrap();
         }
 
+        let mut hash_to_block = HashMap::new();
+        hash_to_block.insert(h_anchor, b_anchor);
+        let mut block_to_hash = HashMap::new();
+        block_to_hash.insert(b_anchor, h_anchor);
+        let mut accounts = HashMap::new();
+        accounts.insert(
+            (b_anchor, pool),
+            Some(HistoricalAccountState::from_parts(
+                1,
+                U256::from(100u64),
+                Bytes::from(pool_code.clone()),
+            )),
+        );
+        accounts.insert(
+            (b_anchor, owner),
+            Some(HistoricalAccountState::from_parts(
+                9,
+                U256::from(10_000_000_000_000_000_000u128),
+                Bytes::new(),
+            )),
+        );
+        let mut storages = HashMap::new();
+        storages.insert((b_anchor, pool, U256::ZERO), U256::from(100u64));
+
+        let reader: Arc<dyn HistoricalStateReader> = Arc::new(InMemHistoricalReader {
+            hash_to_block,
+            block_to_hash,
+            accounts,
+            storages,
+        });
+
         let state_db = Arc::new(
             StateDb::open_mdbx(&dir, MdbxOpenMode::CooperativeLibMdbx, StateDbConfig::default())
-                .unwrap(),
+                .unwrap()
+                .with_historical_reader(reader),
         );
         let core = RevmCoreInner::new(Arc::clone(&state_db), 4).unwrap();
 
-        // Parse & push JSON payload matching exact N-API `pushBlockPrestateUnwind` schema!
-        let unwind_json = serde_json::json!({
-            "blockNumber": b_tip,
-            "blockHash": format!("{h_tip:#x}"),
-            "parentHash": format!("{h_anchor:#x}"),
-            "preAccounts": [
-                { "address": format!("{new_acct:#x}"), "deleted": true },
-                { "address": format!("{owner:#x}"), "nonce": 9 },
-                { "address": format!("{pool:#x}"), "balance": "0x64", "nonce": "0x1" }
-            ],
-            "preStorages": [
-                { "address": format!("{pool:#x}"), "slot": "0x0", "value": "0x64" }
-            ]
-        })
-        .to_string();
-        let parsed = parse_block_prestate_unwind_json(&unwind_json).unwrap();
-        assert_eq!(parsed.block_number, b_tip);
-        assert!(parsed.pre_accounts[&new_acct].deleted);
-        assert_eq!(parsed.pre_accounts[&owner].nonce, Some(9));
-        assert_eq!(parsed.pre_accounts[&pool].balance, Some(U256::from(100u64)));
-        assert_eq!(parsed.pre_accounts[&pool].nonce, Some(1));
-        assert_eq!(parsed.pre_accounts[&pool].code_hash, None); // preserves MDBX code_hash!
-        assert_eq!(parsed.pre_storages[&(pool, U256::ZERO)], U256::from(100u64));
-        state_db.push_block_prestate_unwind(parsed);
+        let make_req = |parent_hash: B256, number: u64, deadline_ms: Option<u64>| WireMdbxDirtyEdgeReq {
+            chain_id: 1,
+            parent_hash,
+            target_env: WireTargetEnv {
+                number,
+                timestamp: 1_798_200_000,
+                gas_limit: 60_000_000,
+                base_fee_per_gas: 1_000_000_000,
+                fee_recipient: Address::ZERO,
+                prevrandao: None,
+                excess_blob_gas: 0,
+            },
+            blob_base_fee: None,
+            required_code_bundle_ids: vec![],
+            shared_state_overrides: vec![],
+            default_recorder_code_bundle_id: None,
+            harness_addresses: vec![],
+            edges: vec![WireMdbxDirtyEdgeInput {
+                id: Some("hist-probe".to_string()),
+                from: owner,
+                to: pool,
+                data: Bytes::copy_from_slice(&U256::from(7u64).to_be_bytes::<32>()),
+                value: U256::ZERO,
+                gas_limit: 200_000,
+                gas_price: Some(1_000_000_000),
+                recorder: None,
+                recorder_code_bundle_id: None,
+                extra_overrides: vec![],
+            }],
+            max_threads: Some(2),
+            deadline_ms_from_now: deadline_ms,
+            skip_witness: true,
+            touched_accounts_aware: false,
+        };
 
-        // Execute DirtyEdge probe at `h_anchor` while MDBX is at `h_tip`:
-        // `pool` reads slot 0 (100 unwound, NOT 999!) + calldata 7 = 107, preserving pool bytecode from MDBX!
+        // 1. Historical block `h_anchor` routes through HistoricalRpc (slot0 = 100 + 7 = 107).
         let resp = core
-            .price_dirty_edges_parallel_core(&WireMdbxDirtyEdgeReq {
-                chain_id: 1,
-                parent_hash: h_anchor,
-                target_env: WireTargetEnv {
-                    number: b_anchor + 1,
-                    timestamp: 1_798_200_000,
-                    gas_limit: 60_000_000,
-                    base_fee_per_gas: 1_000_000_000,
-                    fee_recipient: Address::ZERO,
-                    prevrandao: None,
-                    excess_blob_gas: 0,
-                },
-                blob_base_fee: None,
-                required_code_bundle_ids: vec![],
-                shared_state_overrides: vec![],
-                default_recorder_code_bundle_id: None,
-                harness_addresses: vec![],
-                edges: vec![WireMdbxDirtyEdgeInput {
-                    id: Some("unwind-probe".to_string()),
-                    from: owner,
-                    to: pool,
-                    data: Bytes::copy_from_slice(&U256::from(7u64).to_be_bytes::<32>()),
-                    value: U256::ZERO,
-                    gas_limit: 200_000,
-                    gas_price: Some(1_000_000_000),
-                    recorder: None,
-                    recorder_code_bundle_id: None,
-                    extra_overrides: vec![],
-                }],
-                max_threads: Some(2),
-                deadline_ms_from_now: Some(5_000),
-                skip_witness: true,
-                touched_accounts_aware: false,
-            })
+            .price_dirty_edges_parallel_core(&make_req(h_anchor, b_anchor + 1, Some(5_000)))
             .unwrap();
-        assert!(resp.ok, "expected unwind probe ok, got {:?}", resp.fallback_reason);
+        assert!(resp.ok, "expected historical probe ok, got {:?}", resp.fallback_reason);
         assert!(resp.results[0].status_ok);
         assert_eq!(
             U256::from_be_slice(resp.results[0].return_data.as_ref()),
             U256::from(107u64)
         );
 
-        // Also check R1 on_chain_nonce at `h_anchor` reports unwound nonce = 9 (NOT 10!)
+        // 2. Tip block `h_tip` routes through DirectMdbxTip (slot0 = 999 + 7 = 1006).
+        let tip_resp = core
+            .price_dirty_edges_parallel_core(&make_req(h_tip, b_tip + 1, Some(5_000)))
+            .unwrap();
+        assert!(tip_resp.ok, "expected tip probe ok, got {:?}", tip_resp.fallback_reason);
+        assert!(tip_resp.results[0].status_ok);
+        assert_eq!(
+            U256::from_be_slice(tip_resp.results[0].return_data.as_ref()),
+            U256::from(1006u64)
+        );
+
+        // 3. R1 on_chain_nonce at `h_anchor` reports historical nonce = 9 and `historical-rpc@` mode!
         let r1 = core
             .simulate_victim_r1(&R1SimulateRequest {
                 chain_id: 1,
@@ -17607,11 +17569,33 @@ mod tests {
             .unwrap();
         assert!(r1.ok);
         assert_eq!(r1.on_chain_nonce.as_deref(), Some("0x9"));
-        assert!(r1
-            .verified_mode
-            .as_deref()
-            .unwrap_or("")
-            .starts_with("mdbx-unwind@"));
+        assert_eq!(
+            r1.verified_mode.as_deref(),
+            Some(format!("historical-rpc@{b_anchor}").as_str())
+        );
+
+        // 4. Deterministic wall-deadline gate:
+        //    - Default (`false`): `deadline_ms_from_now = Some(0)` expires immediately!
+        assert!(!core.wall_deadlines_disabled());
+        let expired = core
+            .price_dirty_edges_parallel_core(&make_req(h_anchor, b_anchor + 1, Some(0)))
+            .unwrap();
+        assert!(!expired.ok);
+        assert_eq!(expired.fallback_reason.as_deref(), Some("deadline_expired"));
+
+        //    - Enabled (`true`): `deadline_ms_from_now = Some(0)` is ignored and probe completes!
+        core.set_disable_wall_deadlines(true);
+        assert!(core.wall_deadlines_disabled());
+        let det_ok = core
+            .price_dirty_edges_parallel_core(&make_req(h_anchor, b_anchor + 1, Some(0)))
+            .unwrap();
+        assert!(det_ok.ok, "deterministic mode must disable wall-clock deadline truncation");
+        assert!(det_ok.results[0].status_ok);
+        assert_eq!(
+            U256::from_be_slice(det_ok.results[0].return_data.as_ref()),
+            U256::from(107u64)
+        );
+        core.set_disable_wall_deadlines(false);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

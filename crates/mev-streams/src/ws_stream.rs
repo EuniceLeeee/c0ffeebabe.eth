@@ -26,7 +26,8 @@ use std::time::{Duration, Instant};
 use alloy_primitives::{keccak256, Address, B256};
 use futures_util::{SinkExt, StreamExt};
 use mev_contracts::{
-    FeeRecipientSpec, HotPoolTier, ObservedAddressRecord, ObservedAddressRole, OrderflowEvent,
+    AsyncInputJournalWriter, FeeRecipientSpec, HotPoolTier, InputJournalRecordKind,
+    InputJournalSource, ObservedAddressRecord, ObservedAddressRole, OrderflowEvent,
     OrderflowPayload, OrderflowStreamKind, QuoteDependencyCheckRequest,
     QuoteDependencyCheckResult, RuntimeClock, StateStreamEndpointConfig, StreamFrameSnapshot,
     StreamKeepaliveEvent,
@@ -1120,6 +1121,8 @@ pub struct WsTransportOptions {
     pub custom_tls_ca_pem: Option<String>,
     /// Optional authoritative quote-version sync sink wired into the slot before WS connect (`P0-09`).
     pub version_sync_sink: Option<Arc<dyn QuoteVersionSyncSink>>,
+    /// Optional non-blocking raw-wire `InputJournal` writer tapped BEFORE decoding.
+    pub input_journal: Option<Arc<AsyncInputJournalWriter>>,
 }
 
 impl std::fmt::Debug for WsTransportOptions {
@@ -1131,6 +1134,7 @@ impl std::fmt::Debug for WsTransportOptions {
             .field("watchdog_timeout_ms", &self.watchdog_timeout_ms)
             .field("has_custom_tls_ca_pem", &self.custom_tls_ca_pem.is_some())
             .field("has_version_sync_sink", &self.version_sync_sink.is_some())
+            .field("has_input_journal", &self.input_journal.is_some())
             .finish()
     }
 }
@@ -1144,6 +1148,7 @@ impl Default for WsTransportOptions {
             watchdog_timeout_ms: 0,
             custom_tls_ca_pem: None,
             version_sync_sink: None,
+            input_journal: None,
         }
     }
 }
@@ -1151,6 +1156,11 @@ impl Default for WsTransportOptions {
 impl WsTransportOptions {
     pub fn with_version_sync_sink(mut self, sink: Arc<dyn QuoteVersionSyncSink>) -> Self {
         self.version_sync_sink = Some(sink);
+        self
+    }
+
+    pub fn with_input_journal(mut self, writer: Arc<AsyncInputJournalWriter>) -> Self {
+        self.input_journal = Some(writer);
         self
     }
 }
@@ -1190,6 +1200,8 @@ pub async fn run_state_stream_ws_loop(
         opts.handshake_timeout_ms
     };
     let watchdog_ms = opts.watchdog_timeout_ms;
+    let input_journal = opts.input_journal.clone();
+    let stream_key = read_ok(&slot_arc).stream_key.clone();
     if let Some(ref sink) = opts.version_sync_sink {
         write_ok(&slot_arc).set_version_sync_sink(Some(Arc::clone(sink)));
     }
@@ -1250,6 +1262,14 @@ pub async fn run_state_stream_ws_loop(
                 Ok(ws) => ws,
                 Err(_) => {
                     let now_ms = clock.now_unix_ms();
+                    if let Some(ref j) = input_journal {
+                        let _ = j.record_now(
+                            now_ms,
+                            InputJournalSource::StateStream(stream_key.clone()),
+                            InputJournalRecordKind::Disconnect,
+                            Vec::new(),
+                        );
+                    }
                     write_ok(&slot_arc).on_disconnect(now_ms);
                     if wait_or_shutdown(&mut shutdown_rx, backoff_ms).await {
                         return;
@@ -1263,6 +1283,14 @@ pub async fn run_state_stream_ws_loop(
         backoff_ms = base_backoff;
         {
             let now_ms = clock.now_unix_ms();
+            if let Some(ref j) = input_journal {
+                let _ = j.record_now(
+                    now_ms,
+                    InputJournalSource::StateStream(stream_key.clone()),
+                    InputJournalRecordKind::Connect,
+                    Vec::new(),
+                );
+            }
             write_ok(&slot_arc).on_connect(now_ms);
         }
 
@@ -1302,14 +1330,30 @@ pub async fn run_state_stream_ws_loop(
                     Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
                     Some(Ok(Message::Text(txt))) => {
                         let now_ms = clock.now_unix_ms();
+                        if let Some(ref j) = input_journal {
+                            let _ = j.record_now(
+                                now_ms,
+                                InputJournalSource::StateStream(stream_key.clone()),
+                                InputJournalRecordKind::WsText,
+                                txt.as_bytes().to_vec(),
+                            );
+                        }
                         let outcome = write_ok(&slot_arc).ingest_raw_text(txt.as_str(), now_ms);
                         if matches!(outcome, StateStreamIngestOutcome::Queued { .. }) {
                             event_notify.notify_one();
                         }
                     }
                     Some(Ok(Message::Binary(bin))) => {
+                        let now_ms = clock.now_unix_ms();
+                        if let Some(ref j) = input_journal {
+                            let _ = j.record_now(
+                                now_ms,
+                                InputJournalSource::StateStream(stream_key.clone()),
+                                InputJournalRecordKind::WsBinary,
+                                bin.as_ref().to_vec(),
+                            );
+                        }
                         if let Ok(txt) = std::str::from_utf8(bin.as_ref()) {
-                            let now_ms = clock.now_unix_ms();
                             let outcome = write_ok(&slot_arc).ingest_raw_text(txt, now_ms);
                             if matches!(outcome, StateStreamIngestOutcome::Queued { .. }) {
                                 event_notify.notify_one();
@@ -1337,6 +1381,14 @@ pub async fn run_state_stream_ws_loop(
         }
 
         let now_ms = clock.now_unix_ms();
+        if let Some(ref j) = input_journal {
+            let _ = j.record_now(
+                now_ms,
+                InputJournalSource::StateStream(stream_key.clone()),
+                InputJournalRecordKind::Disconnect,
+                Vec::new(),
+            );
+        }
         write_ok(&slot_arc).on_disconnect(now_ms);
         if *shutdown_rx.borrow() || stopped.load(Ordering::Acquire) {
             return;

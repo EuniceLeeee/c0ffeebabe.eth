@@ -7,7 +7,8 @@
 //! 4. [`ServoOrderflowFeed`] (`HighPriority`, SERVO 2.0 WS/RPC stream preserving payload `target_block`)
 //! 5. [`MevShareOrderflowFeed`] (`HighPriority`, Flashbots MEV-Share SSE hint stream)
 //! 6. [`ClaimOrderflowFeed`] (`BestEffortMempool`, head / `ClaimTouchBindings`-driven Claim emitter preserving payload `target_block`)
-//! 7. [`ReplayOrderflowFeed`] (Stage 0 `state-stream-frames*.jsonl` & `orderflow-journal/*.bin` under `Sequential`, `EventOverlap`, and `Wall1x` via injected `RebasedWall1xClock`)
+//! 7. [`ReplayOrderflowFeed`] (single-pipeline `input-journal.zst` raw-wire replay through the
+//!    exact live decoders under `Sequential`, `EventOverlap`, and `Wall1x`)
 //!
 //! Multiplexed cleanly by [`UnifiedOrderflowFeed`] with strict R-29 `HighPriority`-first
 //! scheduling and Step 1 Stage 6.5.4 graceful `stop_ingress()`.
@@ -50,8 +51,7 @@ pub use public_mempool::{
     PublicMempoolOrderflowFeed,
 };
 pub use replay::{
-    OrderflowPayloadSidecarRecord, ReplayOrderflowFeed, ReplayOrderflowMetrics,
-    ReplayOrderflowOptions,
+    InputJournalOrderflowFeed, ReplayOrderflowFeed, ReplayOrderflowMetrics, ReplayOrderflowOptions,
 };
 pub use servo::{
     assert_servo_endpoint_allowed, ServoFeedConfig, ServoFeedMetrics, ServoOrderflowFeed,

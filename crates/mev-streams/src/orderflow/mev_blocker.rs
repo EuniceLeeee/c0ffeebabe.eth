@@ -18,8 +18,8 @@ use std::time::{Duration, Instant};
 use alloy_primitives::B256;
 use futures_util::{SinkExt, StreamExt};
 use mev_contracts::{
-    BoxFuture, HotPoolTier, OrderflowEvent, OrderflowFeed, OrderflowPayload, OrderflowStreamKind,
-    RuntimeClock,
+    AsyncInputJournalWriter, BoxFuture, HotPoolTier, InputJournalRecordKind, InputJournalSource,
+    OrderflowEvent, OrderflowFeed, OrderflowPayload, OrderflowStreamKind, RuntimeClock,
 };
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch, Notify};
@@ -291,7 +291,7 @@ pub fn assert_mev_blocker_endpoint_allowed(
 }
 
 /// Configuration for [`MevBlockerOrderflowFeed`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MevBlockerFeedConfig {
     /// WebSocket (`ws://`/`wss://`) or SSE (`http://`/`https://`) endpoint URL.
     pub endpoint_url: String,
@@ -304,6 +304,25 @@ pub struct MevBlockerFeedConfig {
     pub reconnect_max_ms: u64,
     pub handshake_timeout_ms: u64,
     pub custom_tls_ca_pem: Option<String>,
+    /// Optional non-blocking raw-wire `InputJournal` writer tapped BEFORE decoding.
+    pub input_journal: Option<Arc<AsyncInputJournalWriter>>,
+}
+
+impl fmt::Debug for MevBlockerFeedConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MevBlockerFeedConfig")
+            .field("endpoint_url", &self.endpoint_url)
+            .field("has_api_key", &!self.api_key.trim().is_empty())
+            .field("allow_localhost_for_tests", &self.allow_localhost_for_tests)
+            .field("high_watermark", &self.high_watermark)
+            .field("max_seen_hashes", &self.max_seen_hashes)
+            .field("reconnect_base_ms", &self.reconnect_base_ms)
+            .field("reconnect_max_ms", &self.reconnect_max_ms)
+            .field("handshake_timeout_ms", &self.handshake_timeout_ms)
+            .field("has_custom_tls_ca_pem", &self.custom_tls_ca_pem.is_some())
+            .field("has_input_journal", &self.input_journal.is_some())
+            .finish()
+    }
 }
 
 impl Default for MevBlockerFeedConfig {
@@ -318,7 +337,15 @@ impl Default for MevBlockerFeedConfig {
             reconnect_max_ms: DEFAULT_RECONNECT_MAX_MS,
             handshake_timeout_ms: DEFAULT_HANDSHAKE_TIMEOUT_MS,
             custom_tls_ca_pem: None,
+            input_journal: None,
         }
+    }
+}
+
+impl MevBlockerFeedConfig {
+    pub fn with_input_journal(mut self, writer: Arc<AsyncInputJournalWriter>) -> Self {
+        self.input_journal = Some(writer);
+        self
     }
 }
 
@@ -338,6 +365,7 @@ pub struct MevBlockerFeedMetrics {
 
 struct MevBlockerShared {
     clock: Arc<dyn RuntimeClock>,
+    input_journal: Option<Arc<AsyncInputJournalWriter>>,
     high_watermark: usize,
     max_seen_hashes: usize,
     queue: Mutex<VecDeque<OrderflowEvent>>,
@@ -357,12 +385,12 @@ struct MevBlockerShared {
 }
 
 impl MevBlockerShared {
-    fn admit_hint_value(&self, val: &Value) {
+    fn admit_hint_value(&self, val: &Value, received_at_ms: u64) -> bool {
         if self.stopped.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         let Some(obj) = val.as_object() else {
-            return;
+            return false;
         };
         let hash_str = obj
             .get("hash")
@@ -370,14 +398,14 @@ impl MevBlockerShared {
             .or_else(|| obj.get("tx_hash"))
             .and_then(Value::as_str);
         let Some(tx_hash) = hash_str.and_then(|s| parse_b256(s).ok()) else {
-            return;
+            return false;
         };
 
         {
             let mut seen = lock_ok(&self.seen);
             if !seen.1.insert(tx_hash) {
                 self.duplicates_dropped.fetch_add(1, Ordering::Relaxed);
-                return;
+                return false;
             }
             seen.0.push_back(tx_hash);
             while seen.0.len() > self.max_seen_hashes {
@@ -392,7 +420,6 @@ impl MevBlockerShared {
             .or_else(|| obj.get("target_block"))
             .and_then(value_to_opt_u64);
         let hint_json = serde_json::to_string(val).unwrap_or_else(|_| "{}".to_string());
-        let received_at_ms = self.clock.now_unix_ms();
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let epoch = self.connection_epoch.load(Ordering::Acquire).max(1);
 
@@ -422,6 +449,7 @@ impl MevBlockerShared {
         }
         self.hints_received.fetch_add(1, Ordering::Relaxed);
         self.event_notify.notify_one();
+        true
     }
 
     fn try_pop(&self) -> Option<OrderflowEvent> {
@@ -488,6 +516,7 @@ impl MevBlockerOrderflowFeed {
             mpsc::channel::<OutboundWsRpcCommand>(OUTBOUND_RPC_CHANNEL_CAPACITY);
         let shared = Arc::new(MevBlockerShared {
             clock,
+            input_journal: config.input_journal.clone(),
             high_watermark,
             max_seen_hashes: max_seen,
             queue: Mutex::new(VecDeque::with_capacity(high_watermark.min(256))),
@@ -534,6 +563,57 @@ impl MevBlockerOrderflowFeed {
 
     pub fn metrics(&self) -> MevBlockerFeedMetrics {
         self.shared.metrics()
+    }
+
+    /// Records a connection/reconnection lifecycle transition (shared by live WS/SSE & replay).
+    pub fn on_connect(&self) -> u64 {
+        let epoch = self.shared.connection_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.shared.connected.store(true, Ordering::Release);
+        epoch
+    }
+
+    /// Records a disconnection lifecycle transition (shared by live WS/SSE & replay).
+    pub fn on_disconnect(&self) {
+        self.shared.connected.store(false, Ordering::Release);
+    }
+
+    /// Directly ingests a raw MEV-Blocker WS JSON-RPC text message through the exact live decoder
+    /// with an explicit `received_at_ms` timestamp (ignores own bundle RPC replies identically to live).
+    pub fn ingest_raw_ws_text(&self, text: &str, received_at_ms: u64) -> bool {
+        decode_mev_blocker_ws_text(&self.shared, text, None, received_at_ms, None)
+    }
+
+    /// Directly ingests one decoded MEV-Blocker SSE `data:` JSON string with an explicit `received_at_ms`.
+    pub fn ingest_raw_sse_data(&self, data: &str, received_at_ms: u64) -> bool {
+        let Ok(val) = serde_json::from_str::<Value>(data) else {
+            return false;
+        };
+        self.shared.admit_hint_value(&val, received_at_ms)
+    }
+
+    /// Feeds raw MEV-Blocker SSE wire bytes through the provided [`SseFrameParser`] and admits
+    /// every completed hint with an explicit `received_at_ms` timestamp.
+    pub fn ingest_raw_sse_chunk(
+        &self,
+        parser: &mut SseFrameParser,
+        chunk: &[u8],
+        received_at_ms: u64,
+    ) -> Result<usize, String> {
+        let raw_events = parser.push_bytes(chunk).map_err(|e| e.to_string())?;
+        let mut admitted = 0usize;
+        for raw_ev in raw_events {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw_ev.data) {
+                if self.shared.admit_hint_value(&val, received_at_ms) {
+                    admitted += 1;
+                }
+            }
+        }
+        Ok(admitted)
+    }
+
+    /// Non-blockingly pops the next admitted `OrderflowEvent` without starting background tasks.
+    pub fn try_pop_event(&self) -> Option<OrderflowEvent> {
+        self.shared.try_pop()
     }
 
     pub fn start(&mut self) -> Result<(), String> {
@@ -844,6 +924,14 @@ async fn run_mev_blocker_ws_loop(
         backoff_ms = base_backoff_ms;
         shared.connection_epoch.fetch_add(1, Ordering::AcqRel);
         shared.connected.store(true, Ordering::Release);
+        if let Some(ref j) = shared.input_journal {
+            let _ = j.record_now(
+                shared.clock.now_unix_ms(),
+                InputJournalSource::MevBlocker,
+                InputJournalRecordKind::Connect,
+                Vec::new(),
+            );
+        }
         let mut pending_rpc: HashMap<u64, oneshot::Sender<Result<String, MevBlockerWsSendError>>> =
             HashMap::new();
 
@@ -853,6 +941,14 @@ async fn run_mev_blocker_ws_loop(
                 res = shutdown_rx.changed() => {
                     if res.is_err() || *shutdown_rx.borrow() {
                         shared.connected.store(false, Ordering::Release);
+                        if let Some(ref j) = shared.input_journal {
+                            let _ = j.record_now(
+                                shared.clock.now_unix_ms(),
+                                InputJournalSource::MevBlocker,
+                                InputJournalRecordKind::Disconnect,
+                                Vec::new(),
+                            );
+                        }
                         fail_all_pending_rpc(&mut pending_rpc, "mev_blocker_ws_stopped");
                         drain_outbound_disconnected(&mut outbound_rx, &mut outbound_closed, "mev_blocker_ws_stopped");
                         let _ = write.send(Message::Close(None)).await;
@@ -871,11 +967,41 @@ async fn run_mev_blocker_ws_loop(
                     }
                     Some(Ok(Message::Pong(_))) | Some(Ok(Message::Frame(_))) => {}
                     Some(Ok(Message::Text(txt))) => {
-                        handle_mev_blocker_ws_text(&shared, txt.as_str(), &active_sub, &mut pending_rpc);
+                        let now_ms = shared.clock.now_unix_ms();
+                        if let Some(ref j) = shared.input_journal {
+                            let _ = j.record_now(
+                                now_ms,
+                                InputJournalSource::MevBlocker,
+                                InputJournalRecordKind::WsText,
+                                txt.as_bytes().to_vec(),
+                            );
+                        }
+                        handle_mev_blocker_ws_text(
+                            &shared,
+                            txt.as_str(),
+                            &active_sub,
+                            now_ms,
+                            &mut pending_rpc,
+                        );
                     }
                     Some(Ok(Message::Binary(bin))) => {
+                        let now_ms = shared.clock.now_unix_ms();
+                        if let Some(ref j) = shared.input_journal {
+                            let _ = j.record_now(
+                                now_ms,
+                                InputJournalSource::MevBlocker,
+                                InputJournalRecordKind::WsBinary,
+                                bin.as_ref().to_vec(),
+                            );
+                        }
                         if let Ok(txt) = std::str::from_utf8(bin.as_ref()) {
-                            handle_mev_blocker_ws_text(&shared, txt, &active_sub, &mut pending_rpc);
+                            handle_mev_blocker_ws_text(
+                                &shared,
+                                txt,
+                                &active_sub,
+                                now_ms,
+                                &mut pending_rpc,
+                            );
                         }
                     }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
@@ -904,6 +1030,14 @@ async fn run_mev_blocker_ws_loop(
         }
 
         shared.connected.store(false, Ordering::Release);
+        if let Some(ref j) = shared.input_journal {
+            let _ = j.record_now(
+                shared.clock.now_unix_ms(),
+                InputJournalSource::MevBlocker,
+                InputJournalRecordKind::Disconnect,
+                Vec::new(),
+            );
+        }
         fail_all_pending_rpc(&mut pending_rpc, "mev_blocker_ws_disconnected");
         drain_outbound_disconnected(
             &mut outbound_rx,
@@ -975,6 +1109,14 @@ async fn run_mev_blocker_sse_loop(
         backoff_ms = base_backoff_ms;
         shared.connection_epoch.fetch_add(1, Ordering::AcqRel);
         shared.connected.store(true, Ordering::Release);
+        if let Some(ref j) = shared.input_journal {
+            let _ = j.record_now(
+                shared.clock.now_unix_ms(),
+                InputJournalSource::MevBlocker,
+                InputJournalRecordKind::Connect,
+                Vec::new(),
+            );
+        }
         let mut parser = SseFrameParser::new();
         let mut byte_stream = resp.bytes_stream();
 
@@ -984,6 +1126,14 @@ async fn run_mev_blocker_sse_loop(
                 res = shutdown_rx.changed() => {
                     if res.is_err() || *shutdown_rx.borrow() {
                         shared.connected.store(false, Ordering::Release);
+                        if let Some(ref j) = shared.input_journal {
+                            let _ = j.record_now(
+                                shared.clock.now_unix_ms(),
+                                InputJournalSource::MevBlocker,
+                                InputJournalRecordKind::Disconnect,
+                                Vec::new(),
+                            );
+                        }
                         return;
                     }
                     continue;
@@ -993,17 +1143,34 @@ async fn run_mev_blocker_sse_loop(
             let Some(Ok(bytes)) = chunk_opt else {
                 break;
             };
+            let received_at_ms = shared.clock.now_unix_ms();
+            if let Some(ref j) = shared.input_journal {
+                let _ = j.record_now(
+                    received_at_ms,
+                    InputJournalSource::MevBlocker,
+                    InputJournalRecordKind::SseChunk,
+                    bytes.as_ref().to_vec(),
+                );
+            }
             let Ok(raw_events) = parser.push_bytes(&bytes) else {
                 break;
             };
             for raw_ev in raw_events {
                 if let Ok(val) = serde_json::from_str::<Value>(&raw_ev.data) {
-                    shared.admit_hint_value(&val);
+                    shared.admit_hint_value(&val, received_at_ms);
                 }
             }
         }
 
         shared.connected.store(false, Ordering::Release);
+        if let Some(ref j) = shared.input_journal {
+            let _ = j.record_now(
+                shared.clock.now_unix_ms(),
+                InputJournalSource::MevBlocker,
+                InputJournalRecordKind::Disconnect,
+                Vec::new(),
+            );
+        }
         if *shutdown_rx.borrow() || shared.stopped.load(Ordering::Acquire) {
             return;
         }
@@ -1019,37 +1186,59 @@ fn handle_mev_blocker_ws_text(
     shared: &MevBlockerShared,
     raw: &str,
     expected_sub: &str,
+    received_at_ms: u64,
     pending_rpc: &mut HashMap<u64, oneshot::Sender<Result<String, MevBlockerWsSendError>>>,
 ) {
+    let _ = decode_mev_blocker_ws_text(
+        shared,
+        raw,
+        Some(expected_sub),
+        received_at_ms,
+        Some(pending_rpc),
+    );
+}
+
+fn decode_mev_blocker_ws_text(
+    shared: &MevBlockerShared,
+    raw: &str,
+    expected_sub: Option<&str>,
+    received_at_ms: u64,
+    pending_rpc: Option<&mut HashMap<u64, oneshot::Sender<Result<String, MevBlockerWsSendError>>>>,
+) -> bool {
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
-        return;
+        return false;
     };
     let Some(obj) = val.as_object() else {
-        return;
+        return false;
     };
     let method = obj.get("method").and_then(Value::as_str);
     if method != Some("eth_subscription") {
-        if let Some(rpc_id) = obj.get("id").and_then(|v| match v {
-            Value::Number(n) => n.as_u64(),
-            Value::String(s) => s.trim().parse::<u64>().ok(),
-            _ => None,
-        }) {
-            if let Some(reply_tx) = pending_rpc.remove(&rpc_id) {
-                let _ = reply_tx.send(Ok(raw.to_string()));
-                return;
+        if let Some(pending) = pending_rpc {
+            if let Some(rpc_id) = obj.get("id").and_then(|v| match v {
+                Value::Number(n) => n.as_u64(),
+                Value::String(s) => s.trim().parse::<u64>().ok(),
+                _ => None,
+            }) {
+                if let Some(reply_tx) = pending.remove(&rpc_id) {
+                    let _ = reply_tx.send(Ok(raw.to_string()));
+                    return false;
+                }
             }
         }
-        return;
+        return false;
     }
     let Some(params) = obj.get("params").and_then(Value::as_object) else {
-        return;
+        return false;
     };
-    if params.get("subscription").and_then(Value::as_str) != Some(expected_sub) {
-        return;
+    if let Some(sub) = expected_sub {
+        if params.get("subscription").and_then(Value::as_str) != Some(sub) {
+            return false;
+        }
     }
     if let Some(result) = params.get("result") {
-        shared.admit_hint_value(result);
+        return shared.admit_hint_value(result, received_at_ms);
     }
+    false
 }
 
 fn value_to_opt_u64(v: &Value) -> Option<u64> {

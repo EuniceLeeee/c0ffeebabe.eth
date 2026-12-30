@@ -10,7 +10,7 @@
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 #[cfg(unix)]
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -27,34 +27,32 @@ use mev_botvm::route_compiler::{
 };
 use mev_botvm::BackrunRouteCompiler;
 use mev_contracts::{
-    BlockHeaderSummary, BlockSnapshot, BlockSnapshotStore, BlockTimingRecord, BoxFuture,
-    ComputePoolKind, ComputePriorityTier, ComputeStage, EdgeQuoteEntry, EntryMode,
-    FeeRecipientSpec, HotInternalAccountOverrideWire, JournalRunIdentity, LiveSafetyConfig,
-    MevBlockerAbCircuitBreaker, OrderflowEvent, OrderflowFeed, OrderflowPayload,
-    OrderflowStreamKind, OverlayDispatchPolicy, PropAmmR2ProbeSpec,
-    DEFAULT_MEV_BLOCKER_MIN_BOOST_BPS,
-    QuoteDependencyCheckRequest, QuoteDependencyCheckResult, QuoteOverlay, QuoteVersionSyncSink,
-    R2ProbeRegistrationAudit, RefreshedBaseQuoteEntry, RevokeOrReplaceOutcome,
-    RevokeOrReplaceRequest, RunDirContract, RuntimeClock, ShardedQuoteMap, SignedWavePayload,
-    SqlTraceEventRow, StateStreamEndpointConfig, StaticTopology, SubmissionContext,
-    TelemetryAndJournal, TokenMarkRate, WaveCandidate, WaveChannelKind, WaveDisposition,
-    WaveDispositionKind, WaveSink, DEFAULT_BOMBORA_FEE_RECIPIENT, DEFAULT_TITAN_FEE_RECIPIENT,
+    AsyncInputJournalWriter, BlockHeaderSummary, BlockSnapshot, BlockSnapshotStore,
+    BlockTimingRecord, BoxFuture, ComputePoolKind, ComputePriorityTier, ComputeStage,
+    EdgeQuoteEntry, EntryMode, FeeRecipientSpec, HotInternalAccountOverrideWire,
+    InputJournalHeader, JournalRunIdentity, LiveSafetyConfig, MevBlockerAbCircuitBreaker,
+    OrderflowFeed, OrderflowStreamKind, OverlayDispatchPolicy,
+    PropAmmR2ProbeSpec, QuoteDependencyCheckRequest, QuoteDependencyCheckResult, QuoteOverlay,
+    QuoteVersionSyncSink, R2ProbeRegistrationAudit, RefreshedBaseQuoteEntry, ReplayTimingMode,
+    RevokeOrReplaceOutcome, RevokeOrReplaceRequest, RunDirContract, RuntimeClock, ShardedQuoteMap,
+    SignedWavePayload, SqlTraceEventRow, StateStreamEndpointConfig, StaticTopology,
+    SubmissionContext, TelemetryAndJournal, TokenMarkRate, WaveCandidate, WaveChannelKind,
+    WaveDisposition, WaveDispositionKind, WaveSink, DEFAULT_BOMBORA_FEE_RECIPIENT,
+    DEFAULT_MEV_BLOCKER_MIN_BOOST_BPS, DEFAULT_TITAN_FEE_RECIPIENT,
 };
-use mev_core::accept::load_continuation_snapshot_offline;
 use mev_core::evaluator::{
     build_backrun_route_compiler_from_ready, ColdProbeCompiler, ReadyClaimOpportunityProvider,
-    ReadySelectorExecutionLegSession, UnifiedEvaluatorConfig, UnifiedEvaluatorMetrics,
+    ReadySelectorExecutionLegSession, ReplayDiscipline, UnifiedEvaluatorConfig,
     UnifiedOpportunityEvaluator,
 };
 use mev_core::flight_recorder::{encode_victim_key_prefix, SourceKind, StageId, StallCode};
 use mev_core::pricing::coordinator::{L0EngineRollbackCheckpoint, L0ProbeError};
 use mev_core::pricing::{
-    build_token_to_weth_ratios, is_loopback_rpc_url, is_partial_fill_quote_u256,
-    is_transient_mdbx_seqlock_error, parse_typed_infra_error, read_continuation_delta,
-    read_journal_envelope, BlockPricingInput, ContinuationDeltaRecord,
-    EdgeProbeRequest, EdgeProbeResult, EffectiveMidRow, EffectiveMidStatus, GzipJsonRpcClient,
-    GzipRpcConfig, IncrementalPricingOutcome, L0EdgeQuoter, L0PricingApplyError, L0PricingConfig,
-    L0PricingEngine, OverlayPublishMode, PricingStateError,
+    is_loopback_rpc_url, is_partial_fill_quote_u256, is_transient_mdbx_seqlock_error,
+    parse_typed_infra_error, BlockPricingInput, EdgeProbeRequest, EdgeProbeResult,
+    GzipJsonRpcClient, GzipRpcConfig, IncrementalPricingOutcome, L0EdgeQuoter,
+    L0PricingApplyError, L0PricingConfig, L0PricingEngine, LoopbackRethHistoricalStateReader,
+    OverlayPublishMode, PricingStateError,
 };
 use mev_core::r2_overlay::probe_exec::{generate_probe_diagnostic_key, hop_diagnostic_slot};
 use mev_core::r2_overlay::{
@@ -62,9 +60,8 @@ use mev_core::r2_overlay::{
     compile_l0_single_leg_dirty_evm_calldata, compile_startup_prefix_batch_probe,
     decode_l0_single_leg_dirty_evm_return_data, is_excluded_expansion_address,
     l0_single_leg_recorder_address, CommitSnapshotMeta, L0DirtyEvmSingleLegDecoded,
-    OfflineSqliteStateFixture, ProbeCommitPolicy, QuoteSnapshotRejectReason, R2OverlayCoordinator,
-    SharedErc20BalanceSlotMap, StartupPrefixLegSpec, StateStreamAddressIndex,
-    L0_PROBE_TX_GAS_LIMIT,
+    ProbeCommitPolicy, R2OverlayCoordinator, SharedErc20BalanceSlotMap, StartupPrefixLegSpec,
+    StateStreamAddressIndex, L0_PROBE_TX_GAS_LIMIT,
 };
 use mev_core::ready::{
     build_static_topology, load_ready_runtime, LoadedReadyRuntime, ReadyEdgeMeta, ReadyLoadConfig,
@@ -77,9 +74,8 @@ use mev_core::searcher_core::{
 use mev_core::sizing::build_r3a_overrides_r12_clean;
 use mev_core::state_stream_journal::disk_writer::CoreObj;
 use mev_core::telemetry::{
-    sha256_bare_hex, source_name_by_kind, stage_name_by_id, stall_name_by_code,
-    EffectiveMidProgress, OrderflowHeadFlags, UnifiedTelemetryConfig, UnifiedTelemetrySink,
-    WideCapNonAdaptedEntry, WideCapRecallOpportunity,
+    gzip_compress, gzip_decompress, sha256_bare_hex, source_name_by_kind, stage_name_by_id,
+    stall_name_by_code, EffectiveMidProgress, UnifiedTelemetryConfig, UnifiedTelemetrySink,
 };
 use mev_core::touch::{
     is_evm_precompile_address, BlockTouchSet, LogScopeKind, RawEthLog, TouchIndex,
@@ -95,19 +91,18 @@ use mev_revm::{
     is_current_thread_in_any_flat_pool, is_current_thread_in_flat_pool_kind, is_hot_in_flight,
     shared_delayed_retry_queue, shared_flat_bulk_pool, FlatExecHint, FlatJobSpec,
 };
-use mev_revm::sqlite_fixture::OfflineSqliteStateFixture as SharedOfflineSqliteFixture;
 use mev_revm::state_db::{
-    assert_mdbx_ro_thread_allowed, MdbxOpenMode, MdbxThreadPolicy, StateDb, StateDbConfig,
-    StateDbReadRecorder,
+    assert_mdbx_ro_thread_allowed, HistoricalStateReader, MdbxOpenMode, MdbxThreadPolicy, StateDb,
+    StateDbConfig,
 };
 use mev_selector_vm::declarative_execution::{fast_balance_of_calldata, hex_to_bytes_strict};
 use mev_selector_vm::definition::{SelectorFamilyRegistry, SelectorNativeCatalog};
 use mev_selector_vm::folding::FamilyCallFoldingPolicy;
 use mev_selector_vm::identity::L1FamilyFingerprint;
 use mev_selector_vm::runtime::RevmBlockContext;
-use mev_streams::block_feed::replay::Wall1xFirstBlockReadyGate;
-use mev_streams::orderflow::replay::{
-    load_tape_manifest, write_tape_manifest, TapeManifest, TAPE_MANIFEST_SCHEMA_V1,
+use mev_streams::block_feed::replay::{
+    read_journal_head_arrivals, ReplayBlockFeedOptions, ReplayCommittedHeadGate,
+    Wall1xFirstBlockReadyGate,
 };
 use mev_streams::orderflow::{
     ClaimFeedConfig, ClaimOrderflowFeed, MevBlockerFeedConfig, MevBlockerOrderflowFeed,
@@ -977,6 +972,9 @@ pub struct BootstrappedRuntime {
     /// `MevBlockerOrderflowFeed` is instantiated and consumed by `LiveMultiChannelWaveSink`'s
     /// `MevBlockerBundleTransport` adapter (`R1-P0-1`, `C14.2`).
     pub shared_mev_blocker_ws_sender: Arc<RwLock<Option<MevBlockerWsSender>>>,
+    /// Single-file zstd streaming raw-wire InputJournal writer (`<run_dir>/input-journal.zst`),
+    /// active in `EntryMode::Live` (including dry-run) and `None` in `Replay` / `Accept`.
+    pub input_journal: Option<Arc<AsyncInputJournalWriter>>,
     pub telemetry: Arc<UnifiedTelemetrySink>,
     pub ready_report: ReadyBootstrapReport,
     pub selector_report: SelectorVmBootstrapReport,
@@ -989,18 +987,32 @@ pub fn bootstrap_ready_and_telemetry(
     ready_provider: &dyn ReadyTopologyProvider,
     selector_provider: &dyn SelectorVmProvider,
 ) -> Result<BootstrappedRuntime, String> {
+    bootstrap_ready_and_telemetry_with_env(cfg, ready_provider, selector_provider, &ProcessEnv)
+}
+
+/// Environment-injected variant of [`bootstrap_ready_and_telemetry`] for deterministic testing.
+pub fn bootstrap_ready_and_telemetry_with_env(
+    cfg: &ResolvedRuntimeConfig,
+    ready_provider: &dyn ReadyTopologyProvider,
+    selector_provider: &dyn SelectorVmProvider,
+    env: &dyn EnvSource,
+) -> Result<BootstrappedRuntime, String> {
     cfg.safety_config
         .validate()
         .map_err(|e| format!("safety_config validation failed: {e}"))?;
 
     let contract = RunDirContract::from_run_dir(&cfg.run_dir);
-    let telemetry_cfg = UnifiedTelemetryConfig::full_for_entry_mode(
+    let input_journal_path = contract.input_journal.clone();
+    let mut telemetry_cfg = UnifiedTelemetryConfig::full_for_entry_mode(
         cfg.entry_mode,
         contract,
         Arc::clone(&cfg.clock),
         cfg.run_id.clone(),
         cfg.chain_id,
     );
+    // Cut 1 Item 1: legacy `orderflow-journal/` `.bin` & `payloads.jsonl` are NO LONGER written
+    // as replay inputs; external ingress is recorded strictly into `<run_dir>/input-journal.zst`.
+    telemetry_cfg.enable_orderflow_journal = false;
     let telemetry = Arc::new(UnifiedTelemetrySink::open_with_config(telemetry_cfg)?);
     telemetry.ensure_price_continuation_dir()?;
 
@@ -1065,16 +1077,61 @@ pub fn bootstrap_ready_and_telemetry(
         Some(policy_bag),
     )?;
 
-    // 5. Record anchor head in orderflow-journal & bootstrap S0_INGRESS trace row in index.sqlite
+    // 5. Open Cut-1 raw-wire InputJournal in Live mode & record bootstrap S0_INGRESS trace row
     let now_ms = cfg.clock.now_unix_ms();
     let effective_block = ready_report.anchor_block.max(1);
-    let mut hash_bytes = [0u8; 32];
-    hash_bytes.copy_from_slice(ready_report.cutoff_hash.as_slice());
-    telemetry.record_orderflow_head_observed(
-        effective_block,
-        hash_bytes,
-        OrderflowHeadFlags::default(),
-    )?;
+    let input_journal = if cfg.entry_mode == EntryMode::Live {
+        let is_offline_fixture = env
+            .get("SEARCHER_LIVE_FIXTURE_DIR")
+            .is_some_and(|v| !v.trim().is_empty());
+        let ss_endpoints = if cfg
+            .enabled_streams
+            .contains(&OrderflowStreamKind::StateStream)
+        {
+            match resolve_state_stream_endpoints_from_env(env, is_offline_fixture)? {
+                StateStreamEnvResolution::Endpoints(eps) => eps,
+                StateStreamEnvResolution::DisabledByEnv(_)
+                | StateStreamEnvResolution::SkippedOfflineFixture => Vec::new(),
+            }
+        } else {
+            Vec::new()
+        };
+        let release_sha256 = cfg
+            .expected_release_sha256
+            .clone()
+            .or_else(|| {
+                ready_report
+                    .loaded_runtime
+                    .as_ref()
+                    .map(|rt| rt.topology.release_sha256.clone())
+            })
+            .unwrap_or_default();
+        let config_hash = sha256_bare_hex(cfg.audit_summary_json().to_string().as_bytes());
+        let ready_dir_hash = ready_report.identity.runtime_input_edge_sha256.clone();
+        let protected_addresses: Vec<String> = cfg
+            .safety_config
+            .protected_addresses
+            .iter()
+            .map(|a| format!("{a:#x}"))
+            .collect();
+        let header = InputJournalHeader::new(
+            cfg.run_id.clone(),
+            cfg.chain_id,
+            binary_git_sha,
+            release_sha256,
+            config_hash,
+            ready_dir_hash,
+            now_ms,
+            &ss_endpoints,
+            protected_addresses,
+        );
+        Some(Arc::new(AsyncInputJournalWriter::open_default(
+            &input_journal_path,
+            header,
+        )?))
+    } else {
+        None
+    };
 
     let src = SourceKind::BlockScan as u8;
     let sid = StageId::S0Ingress as u8;
@@ -1185,6 +1242,7 @@ pub fn bootstrap_ready_and_telemetry(
         snapshots,
         shared_head_block,
         shared_mev_blocker_ws_sender,
+        input_journal,
         telemetry,
         ready_report,
         selector_report,
@@ -2165,10 +2223,9 @@ fn assert_live_broadcast_state_stream_builder_routes_ready(
     if !cfg.enabled_streams.contains(&OrderflowStreamKind::StateStream) {
         return Ok(());
     }
-    let is_offline_fixture = cfg.package_b_state_fixture.is_some()
-        || env
-            .get("SEARCHER_LIVE_FIXTURE_DIR")
-            .is_some_and(|v| !v.trim().is_empty());
+    let is_offline_fixture = env
+        .get("SEARCHER_LIVE_FIXTURE_DIR")
+        .is_some_and(|v| !v.trim().is_empty());
     let endpoints = match resolve_state_stream_endpoints_from_env(env, is_offline_fixture)? {
         StateStreamEnvResolution::Endpoints(eps) => eps,
         StateStreamEnvResolution::DisabledByEnv(_)
@@ -2960,174 +3017,6 @@ pub fn build_production_wave_sink_with_env(
     })
 }
 
-/// Synchronizes every emitted `StateStream` frame into THE SINGLE authoritative
-/// [`R2OverlayCoordinator::overlay_store`] `QuoteVersionTracker` BEFORE returning the event to
-/// `SearcherCore` (`P0-09`).
-///
-/// Hard `P0-09` fail-closed invariants:
-/// - NEVER ignores the `Result` of `apply_snapshot(frame)`: any rejected frame (out-of-order
-///   `seq=8` after `seq=9`, duplicate `seq`, disconnected stream, or stale epoch) is DROPPED
-///   immediately and counted without ever dispatching downstream.
-/// - NEVER permits epoch regression (`frame.connection_epoch < current_epoch`) to reconnect or
-///   overwrite the authoritative tracker.
-pub struct R2SyncedOrderflowFeed {
-    inner: Box<dyn OrderflowFeed>,
-    r2_overlay: Arc<R2OverlayCoordinator>,
-    rejected_frames: AtomicU64,
-    rejected_epoch_regressions: AtomicU64,
-    rejected_stale_seq: AtomicU64,
-}
-
-impl R2SyncedOrderflowFeed {
-    pub fn new(inner: Box<dyn OrderflowFeed>, r2_overlay: Arc<R2OverlayCoordinator>) -> Self {
-        Self {
-            inner,
-            r2_overlay,
-            rejected_frames: AtomicU64::new(0),
-            rejected_epoch_regressions: AtomicU64::new(0),
-            rejected_stale_seq: AtomicU64::new(0),
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn rejected_frame_count(&self) -> u64 {
-        self.rejected_frames.load(Ordering::Relaxed)
-    }
-
-    #[allow(dead_code)]
-    pub fn rejected_epoch_regression_count(&self) -> u64 {
-        self.rejected_epoch_regressions.load(Ordering::Relaxed)
-    }
-
-    #[allow(dead_code)]
-    pub fn rejected_stale_seq_count(&self) -> u64 {
-        self.rejected_stale_seq.load(Ordering::Relaxed)
-    }
-}
-
-impl OrderflowFeed for R2SyncedOrderflowFeed {
-    fn subscribed_streams(&self) -> Vec<OrderflowStreamKind> {
-        self.inner.subscribed_streams()
-    }
-
-    fn next_event<'a>(
-        &'a mut self,
-        clock: &'a dyn RuntimeClock,
-    ) -> BoxFuture<'a, Option<OrderflowEvent>> {
-        Box::pin(async move {
-            loop {
-                let ev = self.inner.next_event(clock).await?;
-                if let OrderflowPayload::StateStream(ref frame) = ev.payload {
-                    let store = self.r2_overlay.overlay_store();
-                    let tracker_state = store
-                        .with_tracker(&frame.stream_name, |t| (t.is_connected(), t.connection_epoch()));
-                    match tracker_state {
-                        None => {
-                            // First frame observed for this replayed stream.
-                            store.on_stream_connect(&frame.stream_name, frame.connection_epoch);
-                        }
-                        Some((_, current_epoch)) if frame.connection_epoch < current_epoch => {
-                            // P0-09: NEVER allow epoch regression (`new_epoch < current_epoch`)
-                            // to reconnect or overwrite the tracker! Drop immediately.
-                            self.rejected_frames.fetch_add(1, Ordering::Relaxed);
-                            self.rejected_epoch_regressions
-                                .fetch_add(1, Ordering::Relaxed);
-                            continue;
-                        }
-                        Some((_, current_epoch)) if frame.connection_epoch > current_epoch => {
-                            // Strictly advancing epoch (`new_epoch > current_epoch`) in offline
-                            // replay stream advances tracker cleanly.
-                            store.on_stream_connect(&frame.stream_name, frame.connection_epoch);
-                        }
-                        Some((false, _)) => {
-                            // Stream was explicitly disconnected at this epoch — refuse silent
-                            // resurrection; `apply_snapshot` rejects with `StreamDisconnected`.
-                        }
-                        Some((true, _)) => {
-                            // Already connected at exact matching epoch — apply without resetting seq.
-                        }
-                    }
-                    match store.apply_snapshot(frame) {
-                        Ok(()) => return Some(ev),
-                        Err(reason) => {
-                            self.rejected_frames.fetch_add(1, Ordering::Relaxed);
-                            match reason {
-                                QuoteSnapshotRejectReason::StaleSnapshotSeq { .. } => {
-                                    self.rejected_stale_seq.fetch_add(1, Ordering::Relaxed);
-                                }
-                                QuoteSnapshotRejectReason::StaleConnectionEpoch { .. } => {
-                                    self.rejected_epoch_regressions
-                                        .fetch_add(1, Ordering::Relaxed);
-                                }
-                                QuoteSnapshotRejectReason::StreamDisconnected => {}
-                            }
-                            continue;
-                        }
-                    }
-                }
-                return Some(ev);
-            }
-        })
-    }
-
-    fn stop_ingress(&self) {
-        self.inner.stop_ingress();
-    }
-}
-
-fn resolve_replay_frames_path(cfg: &ResolvedRuntimeConfig) -> Option<PathBuf> {
-    for base in [
-        cfg.replay_frames_dir.as_ref(),
-        cfg.tape_dir.as_ref(),
-        cfg.corpus_dir.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if base.is_file() {
-            return Some(base.clone());
-        }
-        let candidate = base.join("state-stream-frames.jsonl");
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
-fn resolve_replay_orderflow_dir(cfg: &ResolvedRuntimeConfig) -> Option<PathBuf> {
-    for base in [
-        cfg.orderflow_journal_dir.as_ref(),
-        cfg.tape_dir.as_ref(),
-        cfg.corpus_dir.as_ref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if base.is_file() {
-            return Some(base.clone());
-        }
-        let nested = base.join("orderflow-journal");
-        if nested.is_dir() {
-            return Some(nested);
-        }
-        if base.is_dir()
-            && fs::read_dir(base)
-                .ok()
-                .is_some_and(|mut it| {
-                    it.any(|e| {
-                        e.ok()
-                            .and_then(|de| de.file_name().into_string().ok())
-                            .is_some_and(|n| n.starts_with("segment-") && n.ends_with(".bin"))
-                    })
-                })
-        {
-            return Some(base.clone());
-        }
-    }
-    None
-}
-
 fn is_precompile_or_zero_address(addr: Address) -> bool {
     addr.as_slice()[..19].iter().all(|&b| b == 0)
 }
@@ -3431,6 +3320,7 @@ pub fn build_live_servo_feed_config(
         ws_url: url,
         api_key,
         fallback_head_block: Some(Arc::clone(&boot.shared_head_block)),
+        input_journal: boot.input_journal.clone(),
         ..ServoFeedConfig::default()
     })
 }
@@ -3448,52 +3338,123 @@ pub fn build_production_orderflow_feed(
 
 /// Production `OrderflowFeed` builder synchronizing State-Stream frames directly into
 /// `r2_overlay.overlay_store()` (`P0-09`).
+#[allow(dead_code)]
 pub fn build_production_orderflow_feed_with_r2(
     cfg: &ResolvedRuntimeConfig,
     boot: &BootstrappedRuntime,
     r2_overlay: Option<Arc<R2OverlayCoordinator>>,
 ) -> Result<Box<dyn OrderflowFeed>, String> {
-    build_production_orderflow_feed_with_r2_and_env(cfg, boot, r2_overlay, &ProcessEnv)
+    build_production_orderflow_feed_with_r2_gates_and_env(
+        cfg,
+        boot,
+        r2_overlay,
+        None,
+        None,
+        &ProcessEnv,
+    )
+}
+
+/// Production `OrderflowFeed` builder wiring `r2_overlay` (`P0-09`), the optional
+/// `Wall1xFirstBlockReadyGate` (for `Wall1x`), and the optional `ReplayCommittedHeadGate`
+/// (for deterministic replay block-boundary alignment with zero `SearcherCore` special cases).
+pub fn build_production_orderflow_feed_with_r2_and_gates(
+    cfg: &ResolvedRuntimeConfig,
+    boot: &BootstrappedRuntime,
+    r2_overlay: Option<Arc<R2OverlayCoordinator>>,
+    wall1x_first_block_gate: Option<Arc<Wall1xFirstBlockReadyGate>>,
+    replay_committed_head_gate: Option<Arc<ReplayCommittedHeadGate>>,
+) -> Result<Box<dyn OrderflowFeed>, String> {
+    build_production_orderflow_feed_with_r2_gates_and_env(
+        cfg,
+        boot,
+        r2_overlay,
+        wall1x_first_block_gate,
+        replay_committed_head_gate,
+        &ProcessEnv,
+    )
 }
 
 /// Environment-injected variant of [`build_production_orderflow_feed_with_r2`] supporting
 /// deterministic unit testing without mutating global process environment variables.
+#[cfg(test)]
 pub fn build_production_orderflow_feed_with_r2_and_env(
     cfg: &ResolvedRuntimeConfig,
     boot: &BootstrappedRuntime,
     r2_overlay: Option<Arc<R2OverlayCoordinator>>,
     env: &dyn EnvSource,
 ) -> Result<Box<dyn OrderflowFeed>, String> {
+    build_production_orderflow_feed_with_r2_gates_and_env(cfg, boot, r2_overlay, None, None, env)
+}
+
+fn build_production_orderflow_feed_with_r2_gates_and_env(
+    cfg: &ResolvedRuntimeConfig,
+    boot: &BootstrappedRuntime,
+    r2_overlay: Option<Arc<R2OverlayCoordinator>>,
+    wall1x_first_block_gate: Option<Arc<Wall1xFirstBlockReadyGate>>,
+    replay_committed_head_gate: Option<Arc<ReplayCommittedHeadGate>>,
+    env: &dyn EnvSource,
+) -> Result<Box<dyn OrderflowFeed>, String> {
     let base_feed: Box<dyn OrderflowFeed> = match cfg.entry_mode {
         EntryMode::Accept => Box::new(UnifiedOrderflowFeed::from_events(Vec::new(), Vec::new())),
         EntryMode::Replay => {
-            let frames_path = resolve_replay_frames_path(cfg);
-            let journal_path = resolve_replay_orderflow_dir(cfg);
-            if frames_path.is_none() && journal_path.is_none() {
+            if let Some(ref jpath) = cfg.input_journal_path {
+                let mut opts = ReplayOrderflowOptions {
+                    timing_mode: cfg.replay_timing,
+                    from_block: cfg.replay_from_block,
+                    to_block: cfg.replay_to_block,
+                    protected_addresses: boot
+                        .safety_config
+                        .protected_addresses
+                        .iter()
+                        .map(|a| format!("{a:#x}"))
+                        .collect(),
+                    require_trusted_metadata_for_wave: boot
+                        .safety_config
+                        .require_trusted_metadata_for_wave,
+                    ..ReplayOrderflowOptions::default()
+                };
+                if let Some(ref r2) = r2_overlay {
+                    opts = opts.with_version_sync_sink(Arc::new(
+                        GuardedOverlayQuoteVersionSyncSink::new(r2.overlay_store_arc()),
+                    ) as Arc<dyn QuoteVersionSyncSink>);
+                }
+                if let Some(ref vc) = cfg.replay_virtual_clock {
+                    opts = opts.with_deterministic_clock(Arc::clone(vc));
+                }
+                if let Some(ref rc) = cfg.replay_rebased_clock {
+                    opts = opts.with_rebased_clock(Arc::clone(rc));
+                }
+                if let Some(ref gate) = wall1x_first_block_gate {
+                    opts = opts.with_first_block_ready_gate(Arc::clone(gate));
+                }
+                if let Some(ref gate) = replay_committed_head_gate {
+                    opts = opts.with_committed_head_gate(Arc::clone(gate));
+                }
+                opts = opts.with_shared_head_block(Arc::clone(&boot.shared_head_block));
+                if let Some(ctb) = boot
+                    .ready_report
+                    .loaded_runtime
+                    .as_ref()
+                    .and_then(|rt| rt.topology.claim_touch_bindings.as_ref())
+                {
+                    opts = opts.with_claim_touch_bindings(Arc::new(ctb.clone()));
+                }
+                let feed = ReplayOrderflowFeed::from_input_journal(jpath, opts)?;
+                Box::new(feed)
+            } else {
                 Box::new(UnifiedOrderflowFeed::from_events(
                     cfg.enabled_streams.clone(),
                     Vec::new(),
                 ))
-            } else {
-                let replay_feed = ReplayOrderflowFeed::from_options(ReplayOrderflowOptions {
-                    state_stream_frames_path: frames_path,
-                    orderflow_journal_path: journal_path,
-                    timing_mode: cfg.replay_timing,
-                    from_block: cfg.replay_from_block,
-                    to_block: cfg.replay_to_block,
-                    ..ReplayOrderflowOptions::default()
-                })?;
-                Box::new(UnifiedOrderflowFeed::from_feeds(vec![Box::new(replay_feed)]))
             }
         }
         EntryMode::Live => {
             let mut builder = UnifiedOrderflowFeed::builder();
             let mut wired_streams: Vec<String> = Vec::new();
             let mut skipped_streams: Vec<String> = Vec::new();
-            let is_offline_fixture = cfg.package_b_state_fixture.is_some()
-                || env
-                    .get("SEARCHER_LIVE_FIXTURE_DIR")
-                    .is_some_and(|v| !v.trim().is_empty());
+            let is_offline_fixture = env
+                .get("SEARCHER_LIVE_FIXTURE_DIR")
+                .is_some_and(|v| !v.trim().is_empty());
 
             for stream in &cfg.enabled_streams {
                 match stream {
@@ -3540,6 +3501,9 @@ pub fn build_production_orderflow_feed_with_r2_and_env(
                                         )
                                             as Arc<dyn QuoteVersionSyncSink>);
                                     }
+                                    if let Some(ref ij) = boot.input_journal {
+                                        ss_cfg = ss_cfg.with_input_journal(Arc::clone(ij));
+                                    }
                                     let feed = StateStreamOrderflowFeed::new(
                                         ss_cfg,
                                         Arc::clone(&boot.clock),
@@ -3557,6 +3521,7 @@ pub fn build_production_orderflow_feed_with_r2_and_env(
                                 PublicMempoolFeedConfig {
                                     ws_url: cfg.reth_ws_url.clone(),
                                     el_rpc_url: cfg.rpc_url.clone(),
+                                    input_journal: boot.input_journal.clone(),
                                     ..PublicMempoolFeedConfig::default()
                                 },
                                 Arc::clone(&boot.clock),
@@ -3579,6 +3544,7 @@ pub fn build_production_orderflow_feed_with_r2_and_env(
                                 MevBlockerFeedConfig {
                                     endpoint_url: url,
                                     api_key,
+                                    input_journal: boot.input_journal.clone(),
                                     ..MevBlockerFeedConfig::default()
                                 },
                                 Arc::clone(&boot.clock),
@@ -3614,6 +3580,7 @@ pub fn build_production_orderflow_feed_with_r2_and_env(
                         let feed = MevShareOrderflowFeed::new(
                             MevShareFeedConfig {
                                 sse_url: url,
+                                input_journal: boot.input_journal.clone(),
                                 ..MevShareFeedConfig::default()
                             },
                             Arc::clone(&boot.clock),
@@ -3633,6 +3600,7 @@ pub fn build_production_orderflow_feed_with_r2_and_env(
                                 ClaimFeedConfig {
                                     ws_url: (!cfg.reth_ws_url.trim().is_empty())
                                         .then(|| cfg.reth_ws_url.clone()),
+                                    input_journal: boot.input_journal.clone(),
                                     ..ClaimFeedConfig::default()
                                 },
                                 Arc::clone(&boot.clock),
@@ -3642,6 +3610,7 @@ pub fn build_production_orderflow_feed_with_r2_and_env(
                                 ClaimFeedConfig {
                                     ws_url: (!cfg.reth_ws_url.trim().is_empty())
                                         .then(|| cfg.reth_ws_url.clone()),
+                                    input_journal: boot.input_journal.clone(),
                                     ..ClaimFeedConfig::default()
                                 },
                                 Arc::clone(&boot.clock),
@@ -3688,15 +3657,6 @@ pub fn build_production_orderflow_feed_with_r2_and_env(
         }
     };
 
-    // For offline `Replay`/`Accept` (no live WS `StateStreamOrderflowFeed` sync sink), wrap
-    // with `R2SyncedOrderflowFeed` so replayed State-Stream frames still sync into the exact
-    // same `r2_overlay.overlay_store()`. For `Live`, `GuardedOverlayQuoteVersionSyncSink` already
-    // syncs every WS lifecycle & frame event synchronously before dispatch (zero double-apply!).
-    if cfg.entry_mode != EntryMode::Live {
-        if let Some(r2) = r2_overlay {
-            return Ok(Box::new(R2SyncedOrderflowFeed::new(base_feed, r2)));
-        }
-    }
     Ok(base_feed)
 }
 
@@ -3735,37 +3695,7 @@ pub struct SharedRevmBundle {
     pub revm_core: Arc<RevmCoreInner>,
     pub executor_code_hex: Option<String>,
     pub has_mdbx: bool,
-    pub has_offline_sqlite: bool,
-    pub sqlite_fixture_path: Option<PathBuf>,
-    pub tape_recorder: Option<Arc<StateDbReadRecorder>>,
-}
-
-/// Locates the offline SQLite state snapshot path from `--package-b-state-fixture` or `--tape-dir`
-/// (`manifest.json` -> `sqlite_path` or `<dir>/*.sqlite`).
-pub fn locate_tape_or_fixture_sqlite_path(cfg: &ResolvedRuntimeConfig) -> Option<PathBuf> {
-    if let Some(p) = cfg
-        .package_b_state_fixture
-        .as_deref()
-        .and_then(locate_sqlite_state_fixture)
-    {
-        return Some(p);
-    }
-    if let Some(td) = cfg.tape_dir.as_deref() {
-        let base_dir = if td.is_file() {
-            td.parent().unwrap_or(td)
-        } else {
-            td
-        };
-        if let Ok(manifest) = load_tape_manifest(td) {
-            if let Some(p) = manifest.resolve_sqlite_path(base_dir) {
-                return Some(p);
-            }
-        }
-        if let Some(p) = locate_sqlite_state_fixture(base_dir) {
-            return Some(p);
-        }
-    }
-    None
+    pub has_historical_rpc: bool,
 }
 
 /// Validates that `path` points to a readable local Reth MDBX directory (or its `mdbx.dat` file)
@@ -4007,10 +3937,8 @@ pub fn build_shared_revm_core(
     let executor_addr = boot.safety_config.executor_address;
     let owner_addr = boot.safety_config.owner_address;
     let require_live_fresh_mdbx = cfg.entry_mode == EntryMode::Live && cfg.fresh_prices;
-    let sqlite_fixture_path = locate_tape_or_fixture_sqlite_path(cfg);
 
-    let (revm_core, has_mdbx, has_offline_sqlite, mut executor_code_hex) = if require_live_fresh_mdbx
-    {
+    let (revm_core, has_mdbx, has_historical_rpc, executor_code_hex) = if require_live_fresh_mdbx {
         // P0-01: Live `--fresh-prices` MUST fail closed if `mdbx_path` is missing or not a
         // readable Reth MDBX directory — NEVER silently construct memory-only REVM!
         let mdbx_path = cfg.mdbx_path.as_ref().ok_or_else(|| {
@@ -4039,41 +3967,6 @@ pub fn build_shared_revm_core(
                 false,
                 mdbx_exec_code,
             )
-        } else if let Some(ref sqlite_path) = sqlite_fixture_path {
-            // C12.1: Native offline SQLite `StateDb` backend — L0, R1, R2ProbeExecutor,
-            // SelfHealer, Claim, and R3a ALL execute on the exact same pipeline as Live!
-            let fixture = Arc::new(
-                SharedOfflineSqliteFixture::open_readonly(sqlite_path).map_err(|e| {
-                    format!(
-                        "open offline sqlite fixture '{}': {e}",
-                        sqlite_path.display()
-                    )
-                })?,
-            );
-            let exec_lookup_block = fixture
-                .all_block_headers()
-                .ok()
-                .and_then(|hs| hs.last().map(|h| h.number))
-                .unwrap_or_else(|| fixture.base_block());
-            let exec_code = fixture
-                .read_account_at_block(executor_addr, exec_lookup_block)
-                .ok()
-                .flatten()
-                .and_then(|a| a.code)
-                .filter(|c| !c.is_empty())
-                .map(|c| format!("0x{}", hex::encode(&c)));
-            let state_db = Arc::new(StateDb::open_offline_sqlite(fixture).map_err(|e| {
-                format!(
-                    "open StateDb offline sqlite backend '{}': {e}",
-                    sqlite_path.display()
-                )
-            })?);
-            (
-                Arc::new(RevmCoreInner::new_inproc(state_db, hot_pool_threads())?),
-                false,
-                true,
-                exec_code,
-            )
         } else {
             (
                 Arc::new(RevmCoreInner::new_memory_only_inproc(hot_pool_threads())?),
@@ -4082,39 +3975,53 @@ pub fn build_shared_revm_core(
                 None,
             )
         }
-    } else if let Some(ref sqlite_path) = sqlite_fixture_path {
-        // C12.1: Native offline SQLite `StateDb` backend (ZERO `PreSizingStateSeeder`!).
-        let fixture = Arc::new(
-            SharedOfflineSqliteFixture::open_readonly(sqlite_path).map_err(|e| {
-                format!(
-                    "open offline sqlite fixture '{}': {e}",
-                    sqlite_path.display()
-                )
-            })?,
-        );
-        let exec_lookup_block = fixture
-            .all_block_headers()
-            .ok()
-            .and_then(|hs| hs.last().map(|h| h.number))
-            .unwrap_or_else(|| fixture.base_block());
-        let exec_code = fixture
-            .read_account_at_block(executor_addr, exec_lookup_block)
-            .ok()
-            .flatten()
-            .and_then(|a| a.code)
-            .filter(|c| !c.is_empty())
-            .map(|c| format!("0x{}", hex::encode(&c)));
-        let state_db = Arc::new(StateDb::open_offline_sqlite(fixture).map_err(|e| {
-            format!(
-                "open StateDb offline sqlite backend '{}': {e}",
-                sqlite_path.display()
-            )
-        })?);
+    } else if cfg.entry_mode == EntryMode::Replay && cfg.input_journal_path.is_some() {
+        let rpc_url = cfg.rpc_url.as_deref().ok_or_else(|| {
+            "replay fail-closed: missing local loopback Reth RPC URL (--reth-rpc-url)".to_string()
+        })?;
+        let reader = Arc::new(LoopbackRethHistoricalStateReader::new(rpc_url)?);
+        let lookup_block_info = cfg
+            .replay_from_block
+            .or_else(|| {
+                cfg.input_journal_meta
+                    .as_ref()
+                    .and_then(|m| m.first_block.as_ref().map(|b| b.block_number))
+            })
+            .and_then(|first_b| {
+                let parent_b = first_b.checked_sub(1)?;
+                let parent_hash = cfg
+                    .input_journal_meta
+                    .as_ref()
+                    .and_then(|m| m.first_block.as_ref())
+                    .filter(|b| b.block_number == first_b)
+                    .map(|b| b.parent_hash)
+                    .unwrap_or(B256::ZERO);
+                Some((parent_b, parent_hash))
+            });
+        let (lookup_block, lookup_hash) = match lookup_block_info {
+            Some((pb, ph)) => {
+                if !ph.is_zero() {
+                    reader.register_canonical_block(pb, ph);
+                }
+                (pb, ph)
+            }
+            None => reader.fetch_latest_block_number_and_hash()?,
+        };
+        let exec_code = reader.read_code_at_address(lookup_block, lookup_hash, executor_addr)?;
+        let exec_code_hex = (!exec_code.is_empty()).then(|| format!("0x{}", hex::encode(&exec_code)));
+        let state_db = Arc::new(StateDb::open_historical_rpc(
+            Arc::clone(&reader) as Arc<dyn HistoricalStateReader>,
+            StateDbConfig::default(),
+        ));
+        if !lookup_hash.is_zero() {
+            state_db.register_historical_block(lookup_block, lookup_hash);
+            state_db.register_canonical_block_hash(lookup_block, lookup_hash);
+        }
         (
             Arc::new(RevmCoreInner::new_inproc(state_db, hot_pool_threads())?),
             false,
             true,
-            exec_code,
+            exec_code_hex,
         )
     } else {
         (
@@ -4124,6 +4031,10 @@ pub fn build_shared_revm_core(
             None,
         )
     };
+
+    let disable_wall_deadlines = cfg.entry_mode == EntryMode::Replay
+        && cfg.replay_discipline == ReplayDiscipline::DeterministicParity;
+    revm_core.set_disable_wall_deadlines(disable_wall_deadlines);
 
     // Register R2 BatchProbe owner & recorder code bundles unconditionally on the shared REVM core.
     let owner_batch_code = build_batch_probe_owner_code(executor_addr)?;
@@ -4137,547 +4048,21 @@ pub fn build_shared_revm_core(
         &format!("0x{}", hex::encode(&recorder_code)),
     )?;
 
-    // Fallback to offline SQLite fixture for `"executor"` bytecode when not already resolved.
-    if executor_code_hex.is_none() {
-        executor_code_hex = sqlite_fixture_path.as_ref().and_then(|p| {
-            let anchor = boot.ready_report.anchor_block.max(26_708_683);
-            let sqlite = OfflineSqliteStateFixture::open_readonly(p, anchor).ok()?;
-            let (_, code_opt) = sqlite.read_account_and_code(executor_addr, anchor).ok()??;
-            code_opt
-                .filter(|c| !c.is_empty())
-                .map(|c| format!("0x{}", hex::encode(&c)))
-        });
-    }
     if let Some(ref code_hex) = executor_code_hex {
         let _ = revm_core.register_code_bundle_inproc("executor", code_hex)?;
     }
-
-    // C12.1: Opt-in read-through tape recorder (`--record-tape-dir`): zero overhead when unset!
-    let tape_recorder = if cfg.record_tape_dir.is_some() {
-        let recorder = Arc::new(StateDbReadRecorder::new());
-        recorder.set_metadata("schema", "c12.tape.sqlite.v1");
-        recorder.set_metadata(
-            "binary_git_sha",
-            option_env!("MEV_BINARY_GIT_SHA").unwrap_or("unknown"),
-        );
-        if !boot.ready_report.identity.release_commit.trim().is_empty() {
-            recorder.set_metadata(
-                "ready_manifest_commit",
-                boot.ready_report.identity.release_commit.clone(),
-            );
-        }
-        if let Some(ref code_hex) = executor_code_hex {
-            let trimmed = code_hex
-                .trim()
-                .strip_prefix("0x")
-                .or_else(|| code_hex.trim().strip_prefix("0X"))
-                .unwrap_or(code_hex.trim());
-            if let Ok(raw) = hex::decode(trimmed) {
-                if !raw.is_empty() {
-                    let ch = alloy_primitives::keccak256(&raw);
-                    recorder.record_bytecode_raw(ch, &raw);
-                }
-            }
-        }
-        // Prefetch up to 256 lookback headers from local loopback Reth HTTP (0 Alchemy CU)
-        // so recorded tapes can execute EVM `BLOCKHASH(n)` completely offline!
-        if has_mdbx {
-            if let Ok(tip_hdr) = resolve_verified_mdbx_tip_header(
-                revm_core.state_db(),
-                cfg.rpc_url.as_deref(),
-                0,
-            ) {
-                recorder.record_block_header(&tip_hdr, Address::ZERO, B256::ZERO);
-                if let Some(ref url) = cfg.rpc_url {
-                    if !url.trim().is_empty() && assert_loopback_l0_rpc_url(url).is_ok() {
-                        if let Ok(recent_hashes) = prefetch_recent_canonical_block_hashes_loopback_rpc(
-                            url,
-                            tip_hdr.number,
-                            256,
-                        ) {
-                            for (bn, bh) in recent_hashes {
-                                recorder.record_block_hash(bn, bh);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        revm_core
-            .state_db()
-            .install_read_recorder(Arc::clone(&recorder));
-        Some(recorder)
-    } else {
-        None
-    };
 
     Ok(SharedRevmBundle {
         revm_core,
         executor_code_hex,
         has_mdbx,
-        has_offline_sqlite,
-        sqlite_fixture_path,
-        tape_recorder,
+        has_historical_rpc,
     })
 }
 
-fn copy_or_link_file(src: &Path, dst: &Path) -> Result<(), String> {
-    if let Some(parent) = dst.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| format!("create parent dir '{}': {e}", parent.display()))?;
-    }
-    if dst.exists() {
-        let _ = fs::remove_file(dst);
-    }
-    if fs::hard_link(src, dst).is_ok() {
-        return Ok(());
-    }
-    fs::copy(src, dst)
-        .map(|_| ())
-        .map_err(|e| format!("copy '{}' -> '{}': {e}", src.display(), dst.display()))
-}
-
-fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    fs::create_dir_all(dst).map_err(|e| format!("create dir '{}': {e}", dst.display()))?;
-    for entry in fs::read_dir(src).map_err(|e| format!("read dir '{}': {e}", src.display()))? {
-        let entry = entry.map_err(|e| format!("dir entry '{}': {e}", src.display()))?;
-        let s = entry.path();
-        let d = dst.join(entry.file_name());
-        if s.is_dir() {
-            copy_dir_recursive(&s, &d)?;
-        } else if s.is_file() {
-            copy_or_link_file(&s, &d)?;
-        }
-    }
-    Ok(())
-}
-
-/// Finalizes a self-contained persistent tape directory after orderly 5-step shutdown (`C12.1`):
-/// 1. Flushes `StateDbReadRecorder` to `<tape_dir>/state-snapshot.sqlite`;
-/// 2. Copies/hardlinks `state-stream-frames*.jsonl`, `orderflow-journal/`, `live.log`, and
-///    optional `price-continuation/` from `cfg.run_dir`;
-/// 3. Records `ready_dir` / `release_dir` references and writes `<tape_dir>/manifest.json` with
-///    compile-time `binaryGitSha` (`MEV_BINARY_GIT_SHA`).
-pub fn finalize_recorded_tape(
-    tape_dir: &Path,
-    cfg: &ResolvedRuntimeConfig,
-    ready_report: &ReadyBootstrapReport,
-    recorder: Option<&StateDbReadRecorder>,
-    blocks_processed: u64,
-    frames_count: u64,
-) -> Result<PathBuf, String> {
-    fs::create_dir_all(tape_dir)
-        .map_err(|e| format!("create tape_dir '{}': {e}", tape_dir.display()))?;
-
-    let mut sqlite_rel: Option<String> = None;
-    let mut block_min = ready_report.anchor_block;
-    let mut block_max = ready_report.anchor_block;
-    let mut blocks_count = blocks_processed;
-    if let Some(rec) = recorder {
-        let sqlite_dst = tape_dir.join("state-snapshot.sqlite");
-        let stats = rec
-            .flush_to_sqlite(&sqlite_dst)
-            .map_err(|e| format!("flush recorded tape sqlite '{}': {e}", sqlite_dst.display()))?;
-        sqlite_rel = Some("state-snapshot.sqlite".to_string());
-        if let Some((bmin, bmax, cnt)) = rec.recorded_header_range() {
-            block_min = bmin;
-            block_max = bmax;
-            if blocks_count == 0 {
-                blocks_count = cnt as u64;
-            }
-        } else if stats.base_block > 0 {
-            block_min = stats.base_block;
-            block_max = stats.base_block;
-        }
-    }
-
-    // Copy/link all `state-stream-frames*.jsonl` segments and `live.log`.
-    let mut has_frames = false;
-    if let Ok(rd) = fs::read_dir(&cfg.run_dir) {
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if !p.is_file() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if (name.starts_with("state-stream-frames") && name.ends_with(".jsonl"))
-                || name == "live.log"
-                || name == "orderflow-payloads.jsonl"
-            {
-                if name.starts_with("state-stream-frames") {
-                    has_frames = true;
-                }
-                copy_or_link_file(&p, &tape_dir.join(&name))?;
-            }
-        }
-    }
-
-    // Copy/link `orderflow-journal/` if present.
-    let mut orderflow_rel: Option<String> = None;
-    let src_oj = cfg.run_dir.join("orderflow-journal");
-    if src_oj.is_dir() {
-        copy_dir_recursive(&src_oj, &tape_dir.join("orderflow-journal"))?;
-        orderflow_rel = Some("orderflow-journal".to_string());
-    }
-
-    // Copy/link `price-continuation/` if present.
-    let src_pc = cfg.run_dir.join("price-continuation");
-    if src_pc.is_dir() {
-        copy_dir_recursive(&src_pc, &tape_dir.join("price-continuation"))?;
-    }
-
-    let created_at_utc = format!("unix-ms:{}", cfg.clock.now_unix_ms());
-    let binary_git_sha = option_env!("MEV_BINARY_GIT_SHA")
-        .unwrap_or("unknown")
-        .to_string();
-    let ready_manifest_commit = (!ready_report.identity.release_commit.trim().is_empty())
-        .then(|| ready_report.identity.release_commit.clone());
-
-    let ready_dir_str = cfg
-        .ready_dir
-        .as_ref()
-        .or(ready_report.package_root.as_ref())
-        .map(|p| p.display().to_string());
-    let release_dir_str = cfg
-        .release_dir
-        .as_ref()
-        .or(ready_report.package_root.as_ref())
-        .map(|p| p.display().to_string());
-
-    let initial_quote_overlay_rel = tape_dir
-        .join(TAPE_INITIAL_QUOTE_OVERLAY_FILENAME)
-        .is_file()
-        .then(|| TAPE_INITIAL_QUOTE_OVERLAY_FILENAME.to_string());
-    let logs_rel = tape_dir
-        .join(TAPE_LOGS_FILENAME)
-        .is_file()
-        .then(|| TAPE_LOGS_FILENAME.to_string());
-
-    let manifest = TapeManifest {
-        schema: TAPE_MANIFEST_SCHEMA_V1.to_string(),
-        created_at_utc,
-        binary_git_sha,
-        ready_manifest_commit,
-        block_min,
-        block_max,
-        blocks_count,
-        frames_count,
-        sqlite_path: sqlite_rel,
-        frames_path: has_frames.then(|| "state-stream-frames.jsonl".to_string()),
-        orderflow_dir: orderflow_rel,
-        ready_dir: ready_dir_str,
-        release_dir: release_dir_str,
-        initial_quote_overlay_path: initial_quote_overlay_rel,
-        logs_path: logs_rel,
-    };
-    write_tape_manifest(tape_dir, &manifest)
-}
-
-fn locate_sqlite_state_fixture(path: &Path) -> Option<PathBuf> {
-    if path.is_file()
-        && path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("sqlite"))
-    {
-        return Some(path.to_path_buf());
-    }
-    if path.is_dir() {
-        if let Ok(entries) = fs::read_dir(path) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_file()
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("sqlite"))
-                {
-                    return Some(p);
-                }
-            }
-        }
-    }
-    None
-}
-
 // ============================================================================
-// B1: Production L0 Quoter, Continuation / Fresh-Prices Seeder & Block Pricer
+// B1: Production L0 Quoter, Fresh-Prices Cold-Start Seeder & Block Pricer
 // ============================================================================
-
-fn build_sql_price_edges_from_ready(ready_rt: &LoadedReadyRuntime) -> Vec<SqlPriceEdge> {
-    ready_rt
-        .topology
-        .edge_meta
-        .iter()
-        .map(|m| SqlPriceEdge {
-            candidate_instance_key: m.edge_id.clone(),
-            chain_id: ready_rt.topology.static_topology.chain_id,
-            selector: m.selector.clone(),
-            pool_address: m.pool_address,
-            pool_namespace: m.pool_namespace.clone(),
-            pool_id: m.pool_id.clone(),
-            token_in: m.token_in,
-            token_in_id: None,
-            token_out: m.token_out,
-            token_out_id: None,
-            hook_data: m.hook_data.clone(),
-            observed_params: m.observed_params.clone(),
-        })
-        .collect()
-}
-
-fn load_continuation_deltas_by_block(
-    cont_dir: &Path,
-) -> Result<BTreeMap<u64, ContinuationDeltaRecord>, String> {
-    let cur_path = cont_dir.join("current.bin");
-    if !cur_path.is_file() {
-        return Ok(BTreeMap::new());
-    }
-    let (_, env) = read_journal_envelope(&cur_path)?;
-    let Some(ptr) = env.pointer else {
-        return Ok(BTreeMap::new());
-    };
-    let mut chain = Vec::new();
-    let mut cursor = ptr.head;
-    while let Some(head_ref) = cursor {
-        let delta_path = cont_dir.join(&head_ref.file);
-        if !delta_path.is_file() {
-            break;
-        }
-        let (_, rec) = read_continuation_delta(&delta_path)?;
-        let prev = rec.previous_ptr.clone();
-        chain.push(rec);
-        cursor = prev;
-    }
-    chain.reverse();
-    let mut by_block = BTreeMap::new();
-    for rec in chain {
-        by_block.insert(rec.source.number, rec);
-    }
-    Ok(by_block)
-}
-
-const TAPE_INITIAL_QUOTE_OVERLAY_SCHEMA_V1: &str = "c12.tape.initial-quote-overlay.v1";
-const TAPE_INITIAL_QUOTE_OVERLAY_FILENAME: &str = "initial-quote-overlay.json";
-const TAPE_LOGS_FILENAME: &str = "logs.jsonl";
-const MAX_REPLAY_L0_CATCHUP_BLOCKS: usize = 64;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RecordedInitialQuoteEntry {
-    edge_id: String,
-    amount_in_raw: String,
-    amount_out_raw: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RecordedTokenMarkRate {
-    numerator: String,
-    denominator: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RecordedInitialQuoteOverlay {
-    schema: String,
-    block_number: u64,
-    block_hash: String,
-    parent_hash: String,
-    timestamp_sec: u64,
-    base_fee_per_gas_wei: String,
-    next_base_fee_wei: String,
-    gas_limit: u64,
-    gas_used: u64,
-    graph_generation: u64,
-    quotes: Vec<RecordedInitialQuoteEntry>,
-    #[serde(default)]
-    disabled_edge_ids: Vec<String>,
-    #[serde(default)]
-    token_to_weth_ratios: BTreeMap<String, RecordedTokenMarkRate>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    discovered_readset_bindings: BTreeMap<String, Vec<String>>,
-}
-
-#[cfg(test)]
-fn write_recorded_initial_quote_overlay(
-    tape_dir: &Path,
-    snap: &BlockSnapshot,
-) -> Result<PathBuf, String> {
-    write_recorded_initial_quote_overlay_with_readset(tape_dir, snap, None)
-}
-
-fn write_recorded_initial_quote_overlay_with_readset(
-    tape_dir: &Path,
-    snap: &BlockSnapshot,
-    discovered_readset_bindings: Option<&BTreeMap<Address, BTreeSet<String>>>,
-) -> Result<PathBuf, String> {
-    fs::create_dir_all(tape_dir)
-        .map_err(|e| format!("create tape_dir '{}': {e}", tape_dir.display()))?;
-    let mut quotes: Vec<RecordedInitialQuoteEntry> = Vec::with_capacity(snap.quote_overlay.quotes.len());
-    for (eid, q) in snap.quote_overlay.quotes.to_btree_map() {
-        if !q.amount_in_raw.is_zero() && !q.amount_out_raw.is_zero() {
-            quotes.push(RecordedInitialQuoteEntry {
-                edge_id: eid,
-                amount_in_raw: q.amount_in_raw.to_string(),
-                amount_out_raw: q.amount_out_raw.to_string(),
-            });
-        }
-    }
-    let disabled_edge_ids: Vec<String> = snap.quote_overlay.disabled_edge_ids.iter().cloned().collect();
-    let mut token_to_weth_ratios = BTreeMap::new();
-    for (addr, mark) in &snap.quote_overlay.token_to_weth_ratios {
-        token_to_weth_ratios.insert(
-            format!("{addr:#x}"),
-            RecordedTokenMarkRate {
-                numerator: mark.num.to_string(),
-                denominator: mark.den.to_string(),
-            },
-        );
-    }
-    let mut persisted_readset: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    if let Some(bindings) = discovered_readset_bindings {
-        for (addr, eids) in bindings {
-            if !eids.is_empty() {
-                persisted_readset.insert(format!("{addr:#x}"), eids.iter().cloned().collect());
-            }
-        }
-    }
-    let payload = RecordedInitialQuoteOverlay {
-        schema: TAPE_INITIAL_QUOTE_OVERLAY_SCHEMA_V1.to_string(),
-        block_number: snap.block_number,
-        block_hash: format!("{:#x}", snap.block_hash),
-        parent_hash: format!("{:#x}", snap.parent_hash),
-        timestamp_sec: snap.timestamp_sec,
-        base_fee_per_gas_wei: snap.base_fee_per_gas_wei.to_string(),
-        next_base_fee_wei: snap.next_base_fee_wei.to_string(),
-        gas_limit: snap.gas_limit,
-        gas_used: snap.gas_used,
-        graph_generation: snap.graph_generation,
-        quotes,
-        disabled_edge_ids,
-        token_to_weth_ratios,
-        discovered_readset_bindings: persisted_readset,
-    };
-    let dst = tape_dir.join(TAPE_INITIAL_QUOTE_OVERLAY_FILENAME);
-    let tmp = tape_dir.join(format!(
-        ".{TAPE_INITIAL_QUOTE_OVERLAY_FILENAME}.tmp.{}",
-        std::process::id()
-    ));
-    let mut opts = OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    opts.mode(0o600);
-    let mut f = opts
-        .open(&tmp)
-        .map_err(|e| format!("create temp initial-quote-overlay '{}': {e}", tmp.display()))?;
-    serde_json::to_writer(&mut f, &payload)
-        .map_err(|e| format!("serialize initial-quote-overlay '{}': {e}", tmp.display()))?;
-    f.write_all(b"\n")
-        .and_then(|_| f.flush())
-        .map_err(|e| format!("flush initial-quote-overlay '{}': {e}", tmp.display()))?;
-    drop(f);
-    fs::rename(&tmp, &dst).map_err(|e| {
-        let _ = fs::remove_file(&tmp);
-        format!("rename initial-quote-overlay '{}': {e}", dst.display())
-    })?;
-    Ok(dst)
-}
-
-fn load_recorded_initial_quote_overlay(path: &Path) -> Result<RecordedInitialQuoteOverlay, String> {
-    let f = File::open(path)
-        .map_err(|e| format!("open initial-quote-overlay '{}': {e}", path.display()))?;
-    let reader = BufReader::with_capacity(256 * 1024, f);
-    serde_json::from_reader(reader)
-        .map_err(|e| format!("parse initial-quote-overlay '{}': {e}", path.display()))
-}
-
-fn resolve_tape_initial_quote_overlay_path(cfg: &ResolvedRuntimeConfig) -> Option<PathBuf> {
-    if let Some(ref td) = cfg.tape_dir {
-        let base_dir = if td.is_file() {
-            td.parent().unwrap_or(td)
-        } else {
-            td.as_path()
-        };
-        if td.join("manifest.json").is_file() || td.is_file() {
-            if let Ok(m) = load_tape_manifest(td) {
-                if let Some(p) = m.resolve_initial_quote_overlay_path(base_dir) {
-                    return Some(p);
-                }
-            }
-        }
-        let direct = base_dir.join(TAPE_INITIAL_QUOTE_OVERLAY_FILENAME);
-        if direct.is_file() {
-            return Some(direct);
-        }
-    }
-    if let Some(ref corpus) = cfg.corpus_dir {
-        let direct = corpus.join(TAPE_INITIAL_QUOTE_OVERLAY_FILENAME);
-        if direct.is_file() {
-            return Some(direct);
-        }
-    }
-    None
-}
-
-/// Append-only per-block `logs.jsonl` recorder for `--record-tape-dir` (`C12.1.1`), writing the
-/// exact [`ReplayLogsJsonlLine`] schema consumed by `load_replay_logs_by_block`.
-struct TapeLogsWriter {
-    file: Mutex<File>,
-}
-
-impl TapeLogsWriter {
-    fn open(tape_dir: &Path) -> Result<Self, String> {
-        fs::create_dir_all(tape_dir)
-            .map_err(|e| format!("create tape_dir '{}': {e}", tape_dir.display()))?;
-        let path = tape_dir.join(TAPE_LOGS_FILENAME);
-        let mut opts = OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
-        #[cfg(unix)]
-        opts.mode(0o600);
-        let file = opts
-            .open(&path)
-            .map_err(|e| format!("open tape logs writer '{}': {e}", path.display()))?;
-        Ok(Self {
-            file: Mutex::new(file),
-        })
-    }
-
-    fn append_block_logs(&self, block_number: u64, raw_logs: &[RawEthLog]) -> Result<(), String> {
-        let line_rec = ReplayLogsJsonlLine {
-            block_number,
-            logs: raw_logs
-                .iter()
-                .map(|l| ReplayRawJsonLog {
-                    address: format!("{:#x}", l.address),
-                    topics: l.topics.iter().map(|t| format!("{t:#x}")).collect(),
-                    data: format!("0x{}", hex::encode(&l.data)),
-                })
-                .collect(),
-        };
-        let encoded = serde_json::to_string(&line_rec)
-            .map_err(|e| format!("serialize tape logs for block {block_number}: {e}"))?;
-        let mut guard = self.file.lock().unwrap_or_else(|p| p.into_inner());
-        guard
-            .write_all(encoded.as_bytes())
-            .and_then(|_| guard.write_all(b"\n"))
-            .and_then(|_| guard.flush())
-            .map_err(|e| format!("write tape logs for block {block_number}: {e}"))
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct ReplayLogsJsonlLine {
-    #[serde(rename = "blockNumber")]
-    block_number: u64,
-    logs: Vec<ReplayRawJsonLog>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct ReplayRawJsonLog {
-    address: String,
-    topics: Vec<String>,
-    data: String,
-}
 
 fn parse_raw_eth_log_fields_strict(
     address: &str,
@@ -4722,82 +4107,6 @@ fn parse_raw_eth_log_fields_strict(
         topics: parsed_topics,
         data: data_bytes,
     })
-}
-
-fn load_replay_logs_by_block(fixture_dir: &Path) -> Result<BTreeMap<u64, Vec<RawEthLog>>, String> {
-    let logs_path = if fixture_dir.is_file() {
-        fixture_dir.to_path_buf()
-    } else {
-        fixture_dir.join("logs.jsonl")
-    };
-    if !logs_path.is_file() {
-        return Ok(BTreeMap::new());
-    }
-    let file = File::open(&logs_path)
-        .map_err(|e| format!("open replay logs '{}': {e}", logs_path.display()))?;
-    let reader = BufReader::with_capacity(256 * 1024, file);
-    let mut out: BTreeMap<u64, Vec<RawEthLog>> = BTreeMap::new();
-    for (idx, line_res) in reader.lines().enumerate() {
-        let line = line_res
-            .map_err(|e| format!("read replay logs line {}: {e}", idx + 1))?;
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let parsed: ReplayLogsJsonlLine = serde_json::from_str(trimmed)
-            .map_err(|e| format!("parse replay logs line {}: {e}", idx + 1))?;
-        let mut raw_logs = Vec::with_capacity(parsed.logs.len());
-        for (log_idx, raw) in parsed.logs.iter().enumerate() {
-            let log = parse_raw_eth_log_fields_strict(&raw.address, &raw.topics, &raw.data)
-                .map_err(|e| {
-                    format!(
-                        "replay logs line {} block {} log[{log_idx}] malformed: {e}",
-                        idx + 1,
-                        parsed.block_number
-                    )
-                })?;
-            raw_logs.push(log);
-        }
-        out.insert(parsed.block_number, raw_logs);
-    }
-    Ok(out)
-}
-
-fn resolve_replay_logs_fixture_dir(cfg: &ResolvedRuntimeConfig) -> Option<PathBuf> {
-    if let Some(ref p) = cfg.recent_100b_logs_fixture {
-        if p.exists() {
-            return Some(p.clone());
-        }
-    }
-    if let Some(ref td) = cfg.tape_dir {
-        let base_dir = if td.is_file() {
-            td.parent().unwrap_or(td)
-        } else {
-            td.as_path()
-        };
-        if td.join("manifest.json").is_file() || td.is_file() {
-            if let Ok(m) = load_tape_manifest(td) {
-                if let Some(p) = m.resolve_logs_path(base_dir) {
-                    return Some(p);
-                }
-            }
-        }
-        let cand = base_dir.join(TAPE_LOGS_FILENAME);
-        if cand.is_file() {
-            return Some(cand);
-        }
-    }
-    if let Some(ref corpus) = cfg.corpus_dir {
-        let cand = corpus.join("logs.jsonl");
-        if cand.is_file() {
-            return Some(cand);
-        }
-        let nested = corpus.join("recent-100b-logs-fixture");
-        if nested.join("logs.jsonl").is_file() {
-            return Some(nested);
-        }
-    }
-    None
 }
 
 type DirtyEvmTokenBalancesAndSlots = (HashMap<Address, U256>, HashMap<Address, (Address, U256)>);
@@ -5396,45 +4705,6 @@ pub fn enrich_static_topology_with_readset_conflicts(
     (enriched, added_count)
 }
 
-/// Converts persisted `initial-quote-overlay.json` `discoveredReadsetBindings` back into
-/// per-edge [`L0RawEdgeReadSet`] observations and passes them through the exact same
-/// [`filter_discovered_l0_readsets_with_touch_index`] safety guards (`C12.3B`, `C12.3C`).
-fn filter_persisted_readset_bindings(
-    persisted: &BTreeMap<String, Vec<String>>,
-    topo: &StaticTopology,
-    ctx: &L0ReadSetFilterContext,
-    existing_touch_index: Option<&TouchIndex>,
-) -> FilteredL0ReadSetBindings {
-    if persisted.is_empty() {
-        return FilteredL0ReadSetBindings::default();
-    }
-    let mut by_edge: BTreeMap<String, L0RawEdgeReadSet> = BTreeMap::new();
-    for (addr_hex, edge_ids) in persisted {
-        let Ok(addr) = addr_hex.trim().parse::<Address>() else {
-            continue;
-        };
-        for eid in edge_ids {
-            let Some(&idx) = topo.edge_index_by_id.get(eid) else {
-                continue;
-            };
-            let rec = &topo.edges[idx];
-            by_edge
-                .entry(eid.clone())
-                .or_insert_with(|| L0RawEdgeReadSet {
-                    edge_id: eid.clone(),
-                    pool_address: rec.pool_address,
-                    token_in: rec.token_in,
-                    token_out: rec.token_out,
-                    witnessed_contracts: BTreeSet::new(),
-                })
-                .witnessed_contracts
-                .insert(addr);
-        }
-    }
-    let raw: Vec<L0RawEdgeReadSet> = by_edge.into_values().collect();
-    filter_discovered_l0_readsets_with_touch_index(&raw, ctx, existing_touch_index)
-}
-
 /// Builds a compact `Vec<SqlPriceEdge>` containing ONLY edges referenced in `bindings` so
 /// `TouchIndex::with_discovered_extra_touches` resolves `state_resource_key` in O(|bindings|)
 /// without cloning all 178k `ReadyEdgeMeta` rows.
@@ -5735,62 +5005,6 @@ struct DynamicReadSetBinder {
     applied_state_stream_bindings: BTreeMap<Address, BTreeSet<String>>,
 }
 
-fn edge_probe_result_from_effective_row(
-    req: &EdgeProbeRequest,
-    row: &EffectiveMidRow,
-) -> EdgeProbeResult {
-    match row.status {
-        EffectiveMidStatus::Quoted => EdgeProbeResult {
-            amount_in_raw: row.amount_in.unwrap_or(req.amount_in_raw),
-            amount_out_raw: row.amount_out,
-            amount_spent_raw: row
-                .amount_spent
-                .or(row.amount_in)
-                .or(Some(req.amount_in_raw)),
-            evm_revert_observed: false,
-            unsupported: false,
-            disable_for_run: false,
-            gas_used: 0,
-        },
-        EffectiveMidStatus::DisabledForRun => EdgeProbeResult {
-            amount_in_raw: req.amount_in_raw,
-            amount_out_raw: None,
-            amount_spent_raw: None,
-            evm_revert_observed: row.evm_revert_observed,
-            unsupported: false,
-            disable_for_run: true,
-            gas_used: 0,
-        },
-        EffectiveMidStatus::Unsupported => EdgeProbeResult {
-            amount_in_raw: req.amount_in_raw,
-            amount_out_raw: None,
-            amount_spent_raw: None,
-            evm_revert_observed: row.evm_revert_observed,
-            unsupported: true,
-            disable_for_run: false,
-            gas_used: 0,
-        },
-        EffectiveMidStatus::NoOutput => EdgeProbeResult {
-            amount_in_raw: row.amount_in.unwrap_or(req.amount_in_raw),
-            amount_out_raw: Some(U256::ZERO),
-            amount_spent_raw: row.amount_spent,
-            evm_revert_observed: row.evm_revert_observed,
-            unsupported: false,
-            disable_for_run: false,
-            gas_used: 0,
-        },
-        _ => EdgeProbeResult {
-            amount_in_raw: row.amount_in.unwrap_or(req.amount_in_raw),
-            amount_out_raw: None,
-            amount_spent_raw: row.amount_spent,
-            evm_revert_observed: row.evm_revert_observed,
-            unsupported: false,
-            disable_for_run: false,
-            gas_used: 0,
-        },
-    }
-}
-
 /// Fixed non-zero probe origin fallback used strictly when an offline/unit test passes
 /// `owner == Address::ZERO`, guaranteeing `tx.origin != address(0)` on every L0 DirtyEvm call.
 const FALLBACK_NONZERO_L0_PROBE_ORIGIN: Address = Address::repeat_byte(0x11);
@@ -5939,14 +5153,12 @@ struct EnvSensitiveCandidate {
 /// 1. `mev-revm`'s sole `DirtyEvm` execution path (`run_dirty_edges_inproc_with_hint`,
 ///    `state_diff = None`, `FlatExecHint`) backed by `StateDb::BlockReadCache` (so cutover
 ///    directly warms `StateDb::BlockReadCache` for Frame 1 R2/R3a across BOTH live Reth MDBX
-///    and native `VerifiedReadMode::OfflineSqlite` — ZERO `PoolStateCache`, ZERO second EVM!);
+///    and historical loopback Reth RPC — ZERO `PoolStateCache`, ZERO second EVM!);
 /// 2. The sole shared `Arc<ReadySelectorExecutionLegSession>` (`leg_session` — ZERO duplicate
-///    `leg_program_cache`);
-/// 3. Replay continuation delta exact playback (`delta-*.bin`) when present.
+///    `leg_program_cache`).
 pub struct ProductionL0EdgeQuoter {
     revm_core: Arc<RevmCoreInner>,
     has_mdbx: bool,
-    delta_rows_by_block: Arc<HashMap<u64, HashMap<String, EffectiveMidRow>>>,
     leg_session: Option<Arc<ReadySelectorExecutionLegSession>>,
     executor: Address,
     owner: Address,
@@ -5978,7 +5190,6 @@ impl ProductionL0EdgeQuoter {
     fn new(
         revm_core: Arc<RevmCoreInner>,
         has_mdbx: bool,
-        replay_deltas: &BTreeMap<u64, ContinuationDeltaRecord>,
         leg_session: Option<Arc<ReadySelectorExecutionLegSession>>,
         executor: Address,
         owner: Address,
@@ -5999,19 +5210,9 @@ impl ProductionL0EdgeQuoter {
         if let Ok(rec_code) = build_batch_recorder_code(executor, owner) {
             let _ = revm_core.register_code_bundle_bytes_inproc("default_recorder", &rec_code);
         }
-        let mut delta_rows_by_block: HashMap<u64, HashMap<String, EffectiveMidRow>> =
-            HashMap::with_capacity(replay_deltas.len());
-        for (&blk, rec) in replay_deltas {
-            let mut m = HashMap::with_capacity(rec.updates.len());
-            for row in &rec.updates {
-                m.insert(row.edge_id.clone(), row.clone());
-            }
-            delta_rows_by_block.insert(blk, m);
-        }
         Self {
             revm_core,
             has_mdbx,
-            delta_rows_by_block: Arc::new(delta_rows_by_block),
             leg_session,
             executor,
             owner,
@@ -6820,17 +6021,14 @@ impl ProductionL0EdgeQuoter {
         if reqs.is_empty() {
             return Vec::new();
         }
-        let has_live_or_sqlite =
-            self.has_mdbx || self.revm_core.state_db().has_offline_sqlite();
-        let has_seeded_mem = if has_live_or_sqlite {
-            true
-        } else {
-            self.revm_core
+        let has_live_or_hist = self.has_mdbx
+            || self.revm_core.state_db().has_historical_reader()
+            || self
+                .revm_core
                 .state_db()
                 .verify_tip_for_parent(block_hash)
-                .is_ok()
-        };
-        if !has_seeded_mem {
+                .is_ok();
+        if !has_live_or_hist {
             return reqs
                 .iter()
                 .map(|r| {
@@ -7897,13 +7095,6 @@ impl L0EdgeQuoter for ProductionL0EdgeQuoter {
             (0..reqs.len()).map(|_| None).collect();
         let mut by_block: BTreeMap<(u64, B256), Vec<usize>> = BTreeMap::new();
         for (i, req) in reqs.iter().enumerate() {
-            // 1. Replay continuation delta exact playback when present for `(block_number, edge_id)`.
-            if let Some(block_rows) = self.delta_rows_by_block.get(&req.block_number) {
-                if let Some(row) = block_rows.get(&req.edge_id) {
-                    results[i] = Some(Ok(edge_probe_result_from_effective_row(req, row)));
-                    continue;
-                }
-            }
             by_block
                 .entry((req.block_number, req.block_hash))
                 .or_default()
@@ -10741,12 +9932,6 @@ fn read_owner_nonce_and_balance_from_revm_core(
             run_on_flat_bulk_cutover("live-head-reconcile-owner", read_mdbx)?
         };
     }
-    if let Some(fix) = state_db.offline_sqlite_fixture() {
-        let acct = fix
-            .read_account_at_block(owner, head_block)
-            .map_err(|e| e.to_string())?;
-        return Ok(acct.map(|a| (a.nonce, a.balance)).unwrap_or((0, U256::ZERO)));
-    }
     if let Some(cache) = state_db.active_block_read_cache() {
         if let Some(acct_opt) = cache.get_account(owner) {
             return Ok(acct_opt
@@ -10754,7 +9939,9 @@ fn read_owner_nonce_and_balance_from_revm_core(
                 .unwrap_or((0, U256::ZERO)));
         }
     }
-    Err("live_head_reconcile: no mdbx or offline sqlite state backend available".to_string())
+    Err(format!(
+        "live_head_reconcile: no mdbx state backend available for block {head_block}"
+    ))
 }
 
 /// Real Stage 2 production [`BlockHeadPricer`] wrapping [`L0EngineBlockPricer`] +
@@ -10782,9 +9969,7 @@ pub struct ProductionBlockPricer<Q: HeaderAwareL0EdgeQuoter = ProductionL0EdgeQu
     dynamic_readset_state: Option<DynamicReadSetBinder>,
     live_loopback_rpc: Option<GzipJsonRpcClient>,
     live_mdbx_state_db: Option<Arc<StateDb>>,
-    replay_logs_by_block: BTreeMap<u64, Vec<RawEthLog>>,
-    replay_deltas_by_block: BTreeMap<u64, ContinuationDeltaRecord>,
-    offline_headers_by_hash: HashMap<B256, BlockHeaderSummary>,
+    historical_state_db: Option<Arc<StateDb>>,
     probe_manager: Option<Arc<Mutex<PropAmmR2ProbeTableManager>>>,
     /// Last actually committed `UnifiedEnumTable` baseline (`C12.3C-2` `P5`), updated STRICTLY
     /// inside [`BlockHeadPricer::on_snapshot_committed`] (NEVER overwritten by an uncommitted or
@@ -10813,11 +9998,12 @@ pub struct ProductionBlockPricer<Q: HeaderAwareL0EdgeQuoter = ProductionL0EdgeQu
     /// mismatched topology reorg, or forced rebaseline).
     p5_full_enum_rebuilds_total: u64,
     telemetry: Arc<UnifiedTelemetrySink>,
-    tape_recorder: Option<Arc<StateDbReadRecorder>>,
-    tape_logs_writer: Option<Arc<TapeLogsWriter>>,
     last_cutover_segments: Option<CutoverSegmentTimings>,
     /// Optional `Wall1x` first-block readiness gate signaled once Block 1 commits (`C12.3A`).
     first_block_ready_gate: Option<(Arc<Wall1xFirstBlockReadyGate>, Arc<dyn RuntimeClock>)>,
+    /// Optional deterministic replay committed-head gate signaled on every committed block so
+    /// `ReplayOrderflowFeed` paces `HeadArrival` boundaries with zero `SearcherCore` special cases.
+    committed_head_gate: Option<Arc<ReplayCommittedHeadGate>>,
 }
 
 /// Adaptive `A1` MDBX tip-wait backoff schedule (`U3-1` Item #7):
@@ -11157,84 +10343,41 @@ impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
 
     /// Fetches and matches block logs strictly pinned to `header.hash` (`P0-04`), failing closed
     /// on ANY RPC error, timeout, hash mismatch, `removed=true`, or malformed log!
+    /// Both `Live` and `Replay` use the EXACT same loopback Reth `eth_getLogs` path.
     fn build_touch_set_for_header(
         &self,
         header: &BlockHeaderSummary,
     ) -> Result<(BlockTouchSet, BTreeMap<String, U256>), String> {
         let mut touch_set = BlockTouchSet::default();
-        match self.entry_mode {
-            EntryMode::Live => {
-                if let Some(ref rt) = self.ready_runtime {
-                    let rpc = self.live_loopback_rpc.as_ref().ok_or_else(|| {
-                        format!(
-                            "fail-closed (P0-04): live L0 pricing for block {} ({:#x}) requires local loopback --rpc-url for blockHash-pinned eth_getLogs",
-                            header.number, header.hash
-                        )
-                    })?;
-                    let raw_logs = fetch_block_logs_loopback_rpc(rpc, header.hash).map_err(|err| {
-                        let _ = self.telemetry.emit_live_log_line(&format!(
-                            "[searcher/l0-touch] ABORT incremental commit block={} hash={:#x}: {err}",
-                            header.number, header.hash
-                        ));
-                        format!(
-                            "fail-closed eth_getLogs error for block {} ({:#x}): {err}",
-                            header.number, header.hash
-                        )
-                    })?;
-                    if let Some(ref writer) = self.tape_logs_writer {
-                        if let Err(err) = writer.append_block_logs(header.number, &raw_logs) {
-                            let _ = self.telemetry.emit_live_log_line(&format!(
-                                "[searcher/tape-logs] WARN failed appending block={} logs: {err}",
-                                header.number
-                            ));
-                        }
-                    }
-                    let touch_idx = self
-                        .touch_index_override
-                        .as_deref()
-                        .unwrap_or(&rt.touch_index);
-                    let matched = touch_idx.match_block_logs_canonical_l0(&raw_logs, None);
-                    let claim_targets = extract_claim_target_addresses(&matched.claim_touched, rt);
-                    touch_set = BlockTouchSet::from_match_result(&matched, claim_targets);
-                }
-            }
-            EntryMode::Replay | EntryMode::Accept => {
-                if let (Some(raw_logs), Some(ref rt)) = (
-                    self.replay_logs_by_block.get(&header.number),
-                    &self.ready_runtime,
-                ) {
-                    let touch_idx = self
-                        .touch_index_override
-                        .as_deref()
-                        .unwrap_or(&rt.touch_index);
-                    let matched = touch_idx.match_block_logs_canonical_l0(raw_logs, None);
-                    let claim_targets = extract_claim_target_addresses(&matched.claim_touched, rt);
-                    touch_set = BlockTouchSet::from_match_result(&matched, claim_targets);
-                }
+        if matches!(self.entry_mode, EntryMode::Live | EntryMode::Replay) {
+            if let Some(ref rt) = self.ready_runtime {
+                let rpc = self.live_loopback_rpc.as_ref().ok_or_else(|| {
+                    format!(
+                        "fail-closed (P0-04): {:?} L0 pricing for block {} ({:#x}) requires local loopback --reth-rpc-url / --rpc-url for blockHash-pinned eth_getLogs",
+                        self.entry_mode, header.number, header.hash
+                    )
+                })?;
+                let raw_logs = fetch_block_logs_loopback_rpc(rpc, header.hash).map_err(|err| {
+                    let _ = self.telemetry.emit_live_log_line(&format!(
+                        "[searcher/l0-touch] ABORT incremental commit block={} hash={:#x}: {err}",
+                        header.number, header.hash
+                    ));
+                    format!(
+                        "fail-closed eth_getLogs error for block {} ({:#x}): {err}",
+                        header.number, header.hash
+                    )
+                })?;
+                let touch_idx = self
+                    .touch_index_override
+                    .as_deref()
+                    .unwrap_or(&rt.touch_index);
+                let matched = touch_idx.match_block_logs_canonical_l0(&raw_logs, None);
+                let claim_targets = extract_claim_target_addresses(&matched.claim_touched, rt);
+                touch_set = BlockTouchSet::from_match_result(&matched, claim_targets);
             }
         }
 
-        let mut amount_in_overrides = BTreeMap::new();
-        if let Some(delta) = self.replay_deltas_by_block.get(&header.number) {
-            for row in &delta.updates {
-                touch_set.direct_public_legs.insert(row.edge_id.clone());
-                if let Some(amt_in) = row.amount_in {
-                    if !amt_in.is_zero() {
-                        amount_in_overrides.insert(row.edge_id.clone(), amt_in);
-                    }
-                }
-            }
-            for eid in delta
-                .removals
-                .iter()
-                .chain(delta.disabled.iter())
-                .chain(delta.reopened_disabled.iter())
-            {
-                touch_set.direct_public_legs.insert(eid.clone());
-            }
-        }
-
-        Ok((touch_set, amount_in_overrides))
+        Ok((touch_set, BTreeMap::new()))
     }
 
     fn build_commit_meta_for_snapshot(
@@ -11303,36 +10446,24 @@ impl<Q: HeaderAwareL0EdgeQuoter> ProductionBlockPricer<Q> {
         }
     }
 
-    /// Attempts contiguous parent catch-up (`<= MAX_L0_CATCHUP_BLOCKS` in Live via loopback Reth
-    /// RPC, or `<= MAX_REPLAY_L0_CATCHUP_BLOCKS` in Offline Replay via pre-indexed SQLite headers)
-    /// back to a known ancestor in `L0PricingEngine`'s history (`P0-03` + `C12.1.1`).
+    /// Attempts contiguous parent catch-up (`<= MAX_L0_CATCHUP_BLOCKS` via loopback Reth RPC)
+    /// back to a known ancestor in `L0PricingEngine`'s history (`P0-03`).
     fn resolve_contiguous_catchup_headers(
         &self,
         target: &BlockHeaderSummary,
     ) -> Result<Option<Vec<BlockHeaderSummary>>, String> {
-        let max_depth = if self.live_loopback_rpc.is_some() {
-            MAX_L0_CATCHUP_BLOCKS
-        } else if !self.offline_headers_by_hash.is_empty() {
-            MAX_REPLAY_L0_CATCHUP_BLOCKS
-        } else {
+        let Some(ref rpc) = self.live_loopback_rpc else {
             return Ok(None);
         };
         let mut rev_chain: Vec<BlockHeaderSummary> = vec![target.clone()];
         let mut cursor = target.clone();
-        for _ in 0..max_depth {
+        for _ in 0..MAX_L0_CATCHUP_BLOCKS {
             if cursor.parent_hash == B256::ZERO || cursor.number == 0 {
                 return Ok(None);
             }
-            let parent = if let Some(ref rpc) = self.live_loopback_rpc {
-                match fetch_block_header_by_hash_loopback_rpc(rpc, cursor.parent_hash) {
-                    Ok(hdr) => hdr,
-                    Err(_) => return Ok(None),
-                }
-            } else {
-                match self.offline_headers_by_hash.get(&cursor.parent_hash) {
-                    Some(hdr) => hdr.clone(),
-                    None => return Ok(None),
-                }
+            let parent = match fetch_block_header_by_hash_loopback_rpc(rpc, cursor.parent_hash) {
+                Ok(hdr) => hdr,
+                Err(_) => return Ok(None),
             };
             if parent.number.checked_add(1) != Some(cursor.number) {
                 return Err(format!(
@@ -11495,9 +10626,6 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
             block_number: req.header.number,
             ..CutoverSegmentTimings::default()
         };
-        if let Some(ref rec) = self.tape_recorder {
-            rec.record_block_header(req.header, Address::ZERO, B256::ZERO);
-        }
         let mdbx_wait_t0 = std::time::Instant::now();
         self.wait_for_live_mdbx_tip_if_needed(req.header);
         segs.mdbx_wait_us =
@@ -11505,6 +10633,14 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
         if let Some(ref db) = self.live_mdbx_state_db {
             db.register_canonical_block_hash(req.header.number, req.header.hash);
             if req.header.number > 0 && req.header.parent_hash != B256::ZERO {
+                db.register_canonical_block_hash(req.header.number - 1, req.header.parent_hash);
+            }
+        }
+        if let Some(ref db) = self.historical_state_db {
+            db.register_historical_block(req.header.number, req.header.hash);
+            db.register_canonical_block_hash(req.header.number, req.header.hash);
+            if req.header.number > 0 && req.header.parent_hash != B256::ZERO {
+                db.register_historical_block(req.header.number - 1, req.header.parent_hash);
                 db.register_canonical_block_hash(req.header.number - 1, req.header.parent_hash);
             }
         }
@@ -11595,11 +10731,6 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
                         && self.live_mdbx_state_db.is_some()
                         && total_blocks >= 2
                     {
-                        if let Some(ref rec) = self.tape_recorder {
-                            for hdr in &catchup_headers {
-                                rec.record_block_header(hdr, Address::ZERO, B256::ZERO);
-                            }
-                        }
                         if let Some(ref db) = self.live_mdbx_state_db {
                             for hdr in &catchup_headers {
                                 db.register_canonical_block_hash(hdr.number, hdr.hash);
@@ -11681,6 +10812,14 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
 
                     let mut inputs = Vec::with_capacity(total_blocks);
                     for (idx, hdr) in catchup_headers.iter().enumerate() {
+                        if let Some(ref db) = self.historical_state_db {
+                            db.register_historical_block(hdr.number, hdr.hash);
+                            db.register_canonical_block_hash(hdr.number, hdr.hash);
+                            if hdr.number > 0 && hdr.parent_hash != B256::ZERO {
+                                db.register_historical_block(hdr.number - 1, hdr.parent_hash);
+                                db.register_canonical_block_hash(hdr.number - 1, hdr.parent_hash);
+                            }
+                        }
                         let (touch_set, amount_in_overrides) = self.build_touch_set_for_header(hdr)?;
                         let force_refresh_keys = if idx + 1 == total_blocks {
                             req.force_refresh_keys.edge_ids.clone()
@@ -11884,6 +11023,11 @@ impl<Q: HeaderAwareL0EdgeQuoter> BlockHeadPricer for ProductionBlockPricer<Q> {
             (committed_head_block, self.shared_head_block.as_ref())
         {
             shared_head.store(head_block, Ordering::Release);
+        }
+        if let (Some(head_block), Some(gate)) =
+            (committed_head_block, self.committed_head_gate.as_ref())
+        {
+            gate.notify_committed(head_block);
         }
         if let (Some(head_block), Some(reconciler)) =
             (committed_head_block, self.live_head_reconciler.as_ref())
@@ -12174,7 +11318,6 @@ where
 /// (`C12.3B`) wired into `TouchIndex` and `StateStreamAddressIndex`.
 struct ColdStartSeedOutcome {
     initial_quotes_loaded: usize,
-    replay_deltas_by_block: BTreeMap<u64, ContinuationDeltaRecord>,
     erc20_balance_slots: SharedErc20BalanceSlotMap,
     discovered_readset_bindings: BTreeMap<Address, BTreeSet<String>>,
     state_stream_readset_bindings: BTreeMap<Address, BTreeSet<String>>,
@@ -12182,33 +11325,134 @@ struct ColdStartSeedOutcome {
     raw_readsets: Vec<L0RawEdgeReadSet>,
 }
 
-fn build_overlay_ratios_from_engine(
-    l0_cfg: &L0PricingConfig,
-    continuation_identity: &str,
-    persisted_fp: B256,
-    snap: Arc<BlockSnapshot>,
-    state_keys: BTreeMap<String, String>,
-) -> BTreeMap<Address, TokenMarkRate> {
-    let mut tmp_engine = L0PricingEngine::new(
-        l0_cfg.clone(),
-        continuation_identity.to_string(),
-        persisted_fp,
-        snap,
-        state_keys,
-    );
-    build_token_to_weth_ratios(tmp_engine.recompute_token_to_weth_ratios())
+/// Seeds `boot.snapshots` (`BlockSnapshot.quote_overlay`) BEFORE `SearcherCore` starts:
+/// 1. `EntryMode::Live && cfg.fresh_prices` (default!): runs multi-hop FORWARD-propagation
+///    cold-start L0 pricing (`P0-01`) over local Reth MDBX strictly via `ProductionL0EdgeQuoter`
+///    (`revm_core::DirtyEvm` + shared `leg_session` + `StateDb::BlockReadCache`) at frozen
+const REPLAY_FIRST_BLOCK_L0_CACHE_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SerializableRawEdgeReadSet {
+    edge_id: String,
+    pool_address: Address,
+    token_in: Address,
+    token_out: Address,
+    witnessed_contracts: BTreeSet<Address>,
 }
 
-/// Seeds `boot.snapshots` (`BlockSnapshot.quote_overlay`) BEFORE `SearcherCore` starts:
-/// 1. When `--seed-continuation-dir` is given (or `live --no-fresh-prices` with local
-///    `price-continuation/current.bin`): loads the full quoted edge table via
-///    `load_continuation_snapshot_offline` + computes `token_to_weth_ratios` + retains per-block
-///    deltas for replay (failing closed on empty admitted quotes over non-standby topology);
-/// 2. When `EntryMode::Live && cfg.fresh_prices` (default!) and MDBX is open: runs multi-hop
-///    FORWARD-propagation cold-start L0 pricing (`P0-01`) over local Reth MDBX strictly via
-///    `ProductionL0EdgeQuoter` (`revm_core::DirtyEvm` + shared `leg_session` + `StateDb::BlockReadCache`)
-///    at frozen `0.02 WETH` (`PRODUCTION_REFERENCE_WETH_INPUT_WEI`) with shared partial-fill
-///    admission and fail-closed error propagation!
+/// Pure, deletable-anytime first-block L0 cold-start cache keyed strictly by
+/// `(parent_block_hash, git_sha, release_sha256, ready_dir_hash, config_hash, reference_weth_input)`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReplayFirstBlockL0Cache {
+    schema_version: u32,
+    parent_block: u64,
+    parent_hash: B256,
+    quote_map: BTreeMap<String, EdgeQuoteEntry>,
+    quote_gas_used: BTreeMap<String, u64>,
+    disabled_edge_ids: BTreeSet<String>,
+    token_to_weth_ratios: Vec<(Address, String, String)>,
+    raw_readsets: Vec<SerializableRawEdgeReadSet>,
+    erc20_balance_slots: Vec<(Address, Address, Address, U256)>,
+    hops_executed: usize,
+    propagated_token_count: usize,
+}
+
+fn compute_replay_l0_config_hash(
+    cfg: &ResolvedRuntimeConfig,
+    boot: &BootstrappedRuntime,
+    reference_weth_input: U256,
+) -> String {
+    // Strictly hash ONLY pure L0-pricing-affecting configuration fields (excluding `replayTiming`,
+    // `maxBlocks`, `fromBlock`, `toBlock`, `runDir`, `runId`) so `--mode deterministic` and
+    // `--mode wall-1x` replays cleanly share the exact same pure first-block L0 cache!
+    let material = format!(
+        "chain={}|exec={:#x}|owner={:#x}|ref_weth={}|max_hops={}|family_overrides={:?}",
+        cfg.chain_id,
+        boot.safety_config.executor_address,
+        boot.safety_config.owner_address,
+        reference_weth_input,
+        cfg.max_hops,
+        cfg.family_selector_overrides,
+    );
+    sha256_bare_hex(material.as_bytes())
+}
+
+fn compute_replay_l0_cache_key(
+    parent_hash: B256,
+    git_sha: &str,
+    release_sha256: &str,
+    ready_dir_hash: &str,
+    config_hash: &str,
+    reference_weth_input: U256,
+) -> String {
+    let material = format!(
+        "v{REPLAY_FIRST_BLOCK_L0_CACHE_SCHEMA_VERSION}|{parent_hash:#x}|{git_sha}|{release_sha256}|{ready_dir_hash}|{config_hash}|{reference_weth_input}"
+    );
+    sha256_bare_hex(material.as_bytes())
+}
+
+fn replay_l0_cache_file_path(cache_dir: &Path, cache_key: &str) -> PathBuf {
+    cache_dir.join(format!("l0-cold-start-{cache_key}.json.gz"))
+}
+
+fn try_load_replay_first_block_l0_cache(
+    cache_dir: &Path,
+    cache_key: &str,
+    expected_parent_block: u64,
+    expected_parent_hash: B256,
+) -> Option<ReplayFirstBlockL0Cache> {
+    let path = replay_l0_cache_file_path(cache_dir, cache_key);
+    let compressed = fs::read(&path).ok()?;
+    let json_bytes = gzip_decompress(&compressed).ok()?;
+    let entry: ReplayFirstBlockL0Cache = serde_json::from_slice(&json_bytes).ok()?;
+    if entry.schema_version != REPLAY_FIRST_BLOCK_L0_CACHE_SCHEMA_VERSION
+        || entry.parent_block != expected_parent_block
+        || entry.parent_hash != expected_parent_hash
+    {
+        return None;
+    }
+    Some(entry)
+}
+
+fn write_replay_first_block_l0_cache(
+    cache_dir: &Path,
+    cache_key: &str,
+    entry: &ReplayFirstBlockL0Cache,
+) -> Result<PathBuf, String> {
+    fs::create_dir_all(cache_dir)
+        .map_err(|e| format!("create l0_cache_dir '{}': {e}", cache_dir.display()))?;
+    let target = replay_l0_cache_file_path(cache_dir, cache_key);
+    let json_bytes = serde_json::to_vec(entry)
+        .map_err(|e| format!("serialize ReplayFirstBlockL0Cache: {e}"))?;
+    let compressed = gzip_compress(&json_bytes)?;
+    let tmp = cache_dir.join(format!(
+        ".l0-cold-start-{cache_key}.{}.tmp",
+        std::process::id()
+    ));
+    let mut f = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&tmp)
+        .map_err(|e| format!("create l0 cache tmp '{}': {e}", tmp.display()))?;
+    f.write_all(&compressed)
+        .map_err(|e| format!("write l0 cache tmp '{}': {e}", tmp.display()))?;
+    f.sync_all()
+        .map_err(|e| format!("fsync l0 cache tmp '{}': {e}", tmp.display()))?;
+    drop(f);
+    fs::rename(&tmp, &target)
+        .map_err(|e| format!("rename l0 cache '{}' -> '{}': {e}", tmp.display(), target.display()))?;
+    Ok(target)
+}
+
+/// 1. `EntryMode::Live && cfg.fresh_prices`: multi-hop forward-propagation cold-start L0 over
+///    local Reth MDBX (`0.02 WETH`) with tip-following enabled + live-tip convergence.
+/// 2. `EntryMode::Replay && shared_revm.has_historical_rpc`: reuses the EXACT same
+///    `run_cold_start_forward_propagation_pricing` path over `StateAt(first_block - 1)` with
+///    `set_cold_start_tip_following(false)` (pinned strictly to `(first_block - 1, parent_hash)` —
+///    plus optional pure first-block L0 cache when `--l0-cache-dir` is set).
 fn seed_initial_quote_overlay(
     cfg: &ResolvedRuntimeConfig,
     boot: &BootstrappedRuntime,
@@ -12220,316 +11464,6 @@ fn seed_initial_quote_overlay(
     let topo = Arc::clone(&boot.ready_report.topology);
     let cont_identity = boot.ready_report.identity.l0_pricing_kernel_id.clone();
     let persisted_fp = boot.ready_report.cutoff_hash;
-
-    // C12.1.1: In `Replay` mode, if `--tape-dir` provides `<tape_dir>/initial-quote-overlay.json`,
-    // load the exact converged cold-start `QuoteOverlay` (exact ~44k public-AMM base quotes,
-    // disabled set, and token-to-WETH ratios) so offline replay starts 100% identical to Live!
-    if cfg.entry_mode == EntryMode::Replay {
-        if let Some(overlay_path) = resolve_tape_initial_quote_overlay_path(cfg) {
-            let rec = load_recorded_initial_quote_overlay(&overlay_path)?;
-            let block_hash = rec
-                .block_hash
-                .trim()
-                .parse::<B256>()
-                .map_err(|e| format!("parse initial-quote-overlay blockHash: {e}"))?;
-            let parent_hash = rec
-                .parent_hash
-                .trim()
-                .parse::<B256>()
-                .map_err(|e| format!("parse initial-quote-overlay parentHash: {e}"))?;
-            let base_fee_per_gas_wei = rec
-                .base_fee_per_gas_wei
-                .trim()
-                .parse::<u128>()
-                .unwrap_or(0);
-            let next_base_fee_wei = rec.next_base_fee_wei.trim().parse::<u128>().unwrap_or(0);
-
-            let mut quote_map = BTreeMap::new();
-            for row in &rec.quotes {
-                if !topo.edges.is_empty() && !topo.edge_index_by_id.contains_key(&row.edge_id) {
-                    continue;
-                }
-                let Ok(amount_in_raw) = U256::from_str_radix(row.amount_in_raw.trim(), 10) else {
-                    continue;
-                };
-                let Ok(amount_out_raw) = U256::from_str_radix(row.amount_out_raw.trim(), 10) else {
-                    continue;
-                };
-                if !amount_in_raw.is_zero() && !amount_out_raw.is_zero() {
-                    quote_map.insert(
-                        row.edge_id.clone(),
-                        EdgeQuoteEntry {
-                            amount_in_raw,
-                            amount_out_raw,
-                        },
-                    );
-                }
-            }
-            let has_non_standby = topo.edges.iter().any(|e| !e.is_standby);
-            if has_non_standby && quote_map.is_empty() {
-                return Err(format!(
-                    "tape initial-quote-overlay '{}' yielded 0 admitted quotes for non-empty topology",
-                    overlay_path.display()
-                ));
-            }
-            let disabled_edge_ids: BTreeSet<String> = rec.disabled_edge_ids.into_iter().collect();
-            let mut token_to_weth_ratios = BTreeMap::new();
-            for (addr_hex, mark) in &rec.token_to_weth_ratios {
-                if let (Ok(addr), Some(rate)) = (
-                    addr_hex.trim().parse::<Address>(),
-                    TokenMarkRate::from_decimal_pair(&mark.numerator, &mark.denominator),
-                ) {
-                    token_to_weth_ratios.insert(addr, rate);
-                }
-            }
-            let loaded_count = quote_map.len();
-            let mut discovered_readset_bindings = BTreeMap::new();
-            let mut state_stream_readset_bindings = BTreeMap::new();
-            let mut enriched_touch_index = None;
-            let mut effective_topo = Arc::clone(&topo);
-            if !rec.discovered_readset_bindings.is_empty() {
-                let ready_rt_opt = boot.ready_report.loaded_runtime.as_deref();
-                let filter_ctx = L0ReadSetFilterContext::from_boot_and_ready(boot, ready_rt_opt);
-                let filtered = filter_persisted_readset_bindings(
-                    &rec.discovered_readset_bindings,
-                    topo.as_ref(),
-                    &filter_ctx,
-                    ready_rt_opt.map(|rt| &rt.touch_index),
-                );
-                let (next_topo, added_conflicts) = enrich_static_topology_with_readset_conflicts(
-                    &topo,
-                    &filtered.wrapper_underlying_pool_conflicts,
-                    &filter_ctx.priced_pool_addresses,
-                );
-                effective_topo = next_topo;
-                let _ = boot.telemetry.emit_live_log_line(&format!(
-                    "[l0-readset] source=tape-initial-quote-overlay targeted_manager_edges={} auto_bound_contracts={} auto_bound_edges={} state_stream_oracle_bound_contracts={} state_stream_oracle_bound_edges={} underlying_pool_conflicts={} skipped_already_bound={} skipped_non_target_edges={} filtered_high_fanout={} filtered_noisy_edges={} raw_edges_observed={}",
-                    filtered.targeted_manager_edges,
-                    filtered.auto_bound_contracts,
-                    filtered.auto_bound_edges,
-                    filtered.state_stream_oracle_bound_contracts,
-                    filtered.state_stream_oracle_bound_edges,
-                    added_conflicts,
-                    filtered.skipped_already_bound,
-                    filtered.skipped_non_target_edges,
-                    filtered.filtered_high_fanout,
-                    filtered.filtered_noisy_edges,
-                    filtered.raw_edges_observed,
-                ));
-                if !filtered.bindings.is_empty() {
-                    if let Some(ready_rt) = boot.ready_report.loaded_runtime.as_deref() {
-                        let ref_edges =
-                            build_referenced_sql_price_edges_from_ready(ready_rt, &filtered.bindings);
-                        let enriched = ready_rt
-                            .touch_index
-                            .with_discovered_extra_touches_and_priced_pools(
-                                &filtered.bindings,
-                                &ref_edges,
-                                Some(&filter_ctx.priced_pool_addresses),
-                            )?;
-                        enriched_touch_index = Some(Arc::new(enriched));
-                    }
-                    discovered_readset_bindings = filtered.bindings;
-                }
-                state_stream_readset_bindings = filtered.state_stream_bindings;
-            }
-            let cur = boot.snapshots.load();
-            let pre_snap = Arc::new(BlockSnapshot {
-                execution_epoch: cur.execution_epoch,
-                graph_generation: cur.graph_generation.max(rec.graph_generation),
-                block_number: rec.block_number,
-                block_hash,
-                parent_hash,
-                timestamp_sec: rec.timestamp_sec,
-                base_fee_per_gas_wei,
-                next_base_fee_wei,
-                gas_limit: rec.gas_limit,
-                gas_used: rec.gas_used,
-                static_topology: Arc::clone(&effective_topo),
-                quote_overlay: Arc::new(QuoteOverlay {
-                    block_number: rec.block_number,
-                    block_hash,
-                    quotes: ShardedQuoteMap::from_btree_map(&quote_map),
-                    changed_edge_ids: quote_map.keys().cloned().collect(),
-                    removed_edge_ids: BTreeSet::new(),
-                    disabled_edge_ids: disabled_edge_ids.clone(),
-                    token_to_weth_ratios: token_to_weth_ratios.clone(),
-                    force_refresh_edge_ids: BTreeSet::new(),
-                }),
-            });
-            let ratios = if token_to_weth_ratios.is_empty() {
-                build_overlay_ratios_from_engine(
-                    l0_cfg,
-                    &cont_identity,
-                    persisted_fp,
-                    Arc::clone(&pre_snap),
-                    pricing_state_keys.clone(),
-                )
-            } else {
-                token_to_weth_ratios
-            };
-            let seeded_snap = Arc::new(BlockSnapshot {
-                quote_overlay: Arc::new(QuoteOverlay {
-                    block_number: rec.block_number,
-                    block_hash,
-                    quotes: pre_snap.quote_overlay.quotes.clone(),
-                    changed_edge_ids: pre_snap.quote_overlay.changed_edge_ids.clone(),
-                    removed_edge_ids: BTreeSet::new(),
-                    disabled_edge_ids,
-                    token_to_weth_ratios: ratios,
-                    force_refresh_edge_ids: BTreeSet::new(),
-                }),
-                ..(*pre_snap).clone()
-            });
-            let _ = boot.snapshots.publish(seeded_snap);
-            let _ = boot.telemetry.emit_live_log_line(&format!(
-                "[searcher/l0-cold-start] source=tape-initial-quote-overlay path={} block={} hash={:#x} quotedEdges={}",
-                overlay_path.display(),
-                rec.block_number,
-                block_hash,
-                loaded_count,
-            ));
-            return Ok(ColdStartSeedOutcome {
-                initial_quotes_loaded: loaded_count,
-                replay_deltas_by_block: BTreeMap::new(),
-                erc20_balance_slots: Arc::new(RwLock::new(HashMap::new())),
-                discovered_readset_bindings,
-                state_stream_readset_bindings,
-                enriched_touch_index,
-                raw_readsets: Vec::new(),
-            });
-        }
-    }
-
-    // Resolve continuation directory (explicit `--seed-continuation-dir`, or `live --no-fresh-prices`
-    // fallback to `<run_dir>/price-continuation` if `current.bin` is present).
-    let continuation_dir = cfg.seed_continuation_dir.clone().or_else(|| {
-        if cfg.entry_mode == EntryMode::Live && !cfg.fresh_prices {
-            let local_cont = boot.telemetry.run_dir_contract().price_continuation_dir.clone();
-            local_cont.join("current.bin").is_file().then_some(local_cont)
-        } else {
-            None
-        }
-    });
-
-    if let Some(ref cont_dir) = continuation_dir {
-        if cont_dir.join("current.bin").is_file() {
-            let sql_edges: Vec<SqlPriceEdge> = boot
-                .ready_report
-                .loaded_runtime
-                .as_ref()
-                .map(|rt| build_sql_price_edges_from_ready(rt))
-                .unwrap_or_default();
-            let edges_by_id: HashMap<String, &SqlPriceEdge> = sql_edges
-                .iter()
-                .map(|e| (e.candidate_instance_key.clone(), e))
-                .collect();
-
-            let cont = load_continuation_snapshot_offline(cont_dir, &edges_by_id)?;
-            let replay_deltas_by_block = if cfg.entry_mode == EntryMode::Replay {
-                load_continuation_deltas_by_block(cont_dir)?
-            } else {
-                BTreeMap::new()
-            };
-
-            let mut quote_map = BTreeMap::new();
-            for (eid, row) in &cont.quoted_rows {
-                if !topo.edges.is_empty() && !topo.edge_index_by_id.contains_key(eid) {
-                    continue;
-                }
-                if !row.amount_in.is_zero() && !row.amount_out.is_zero() {
-                    quote_map.insert(
-                        eid.clone(),
-                        EdgeQuoteEntry {
-                            amount_in_raw: row.amount_in,
-                            amount_out_raw: row.amount_out,
-                        },
-                    );
-                }
-            }
-            let has_non_standby = topo.edges.iter().any(|e| !e.is_standby);
-            if has_non_standby && quote_map.is_empty() {
-                return Err(format!(
-                    "continuation snapshot '{}' yielded 0 admitted quotes for non-empty topology",
-                    cont_dir.display()
-                ));
-            }
-            let disabled_edge_ids: BTreeSet<String> = cont.disabled_edge_ids.into_iter().collect();
-            let loaded_count = quote_map.len();
-            let cur = boot.snapshots.load();
-            let block_number = if cont.source.number > 0 {
-                cont.source.number
-            } else {
-                cur.block_number
-            };
-            let block_hash = if cont.source.hash != B256::ZERO {
-                cont.source.hash
-            } else {
-                cur.block_hash
-            };
-
-            let pre_snap = Arc::new(BlockSnapshot {
-                execution_epoch: cur.execution_epoch,
-                graph_generation: cur.graph_generation.max(cont.source.generation),
-                block_number,
-                block_hash,
-                parent_hash: cur.parent_hash,
-                timestamp_sec: cur.timestamp_sec,
-                base_fee_per_gas_wei: cur.base_fee_per_gas_wei,
-                next_base_fee_wei: cur.next_base_fee_wei,
-                gas_limit: cur.gas_limit,
-                gas_used: cur.gas_used,
-                static_topology: Arc::clone(&topo),
-                quote_overlay: Arc::new(QuoteOverlay {
-                    block_number,
-                    block_hash,
-                    quotes: ShardedQuoteMap::from_btree_map(&quote_map),
-                    changed_edge_ids: quote_map.keys().cloned().collect(),
-                    removed_edge_ids: BTreeSet::new(),
-                    disabled_edge_ids: disabled_edge_ids.clone(),
-                    token_to_weth_ratios: BTreeMap::new(),
-                    force_refresh_edge_ids: BTreeSet::new(),
-                }),
-            });
-            let ratios = build_overlay_ratios_from_engine(
-                l0_cfg,
-                &cont_identity,
-                persisted_fp,
-                Arc::clone(&pre_snap),
-                pricing_state_keys.clone(),
-            );
-            let seeded_snap = Arc::new(BlockSnapshot {
-                quote_overlay: Arc::new(QuoteOverlay {
-                    block_number,
-                    block_hash,
-                    quotes: pre_snap.quote_overlay.quotes.clone(),
-                    changed_edge_ids: pre_snap.quote_overlay.changed_edge_ids.clone(),
-                    removed_edge_ids: BTreeSet::new(),
-                    disabled_edge_ids,
-                    token_to_weth_ratios: ratios,
-                    force_refresh_edge_ids: BTreeSet::new(),
-                }),
-                ..(*pre_snap).clone()
-            });
-            let _ = boot.snapshots.publish(seeded_snap);
-            let _ = boot.telemetry.emit_live_log_line(&format!(
-                "[searcher/l0-cold-start] source=continuation dir={} block={} quotedEdges={} deltas={}",
-                cont_dir.display(),
-                block_number,
-                loaded_count,
-                replay_deltas_by_block.len()
-            ));
-            return Ok(ColdStartSeedOutcome {
-                initial_quotes_loaded: loaded_count,
-                replay_deltas_by_block,
-                erc20_balance_slots: Arc::new(RwLock::new(HashMap::new())),
-                discovered_readset_bindings: BTreeMap::new(),
-                state_stream_readset_bindings: BTreeMap::new(),
-                enriched_touch_index: None,
-                raw_readsets: Vec::new(),
-            });
-        }
-    }
 
     // Live `--fresh-prices` multi-hop FORWARD-propagation cold-start L0 pricing directly over
     // local Reth MDBX on `BULK_POOL` (0 CU, P0-01 fail-closed on missing MDBX / deps / infra / 0 quotes).
@@ -12575,7 +11509,6 @@ fn seed_initial_quote_overlay(
             spec_id: RevmBlockContext::mainnet_spec_for_timestamp(ts_sec.saturating_add(12)),
         };
         let shared_balance_slots: SharedErc20BalanceSlotMap = Arc::new(RwLock::new(HashMap::new()));
-        let empty_deltas = BTreeMap::new();
         let (target_pool_managers, target_hook_edges) = collect_readset_capture_targets(ready_rt);
         let cold_readset_collector = Arc::new(L0ReadSetCollector::new(
             target_pool_managers,
@@ -12587,7 +11520,6 @@ fn seed_initial_quote_overlay(
         let quoter = ProductionL0EdgeQuoter::new(
             Arc::clone(&shared_revm.revm_core),
             true,
-            &empty_deltas,
             Some(Arc::clone(&leg_session_arc)),
             boot.safety_config.executor_address,
             boot.safety_config.owner_address,
@@ -12798,41 +11730,355 @@ fn seed_initial_quote_overlay(
         }
 
         let final_quoted = final_snap.quote_overlay.quotes.len();
-        if let Some(ref tape_dir) = cfg.record_tape_dir {
-            if let Some(ref rec) = shared_revm.tape_recorder {
-                rec.record_block_header(
-                    &BlockHeaderSummary {
-                        number: final_snap.block_number,
-                        hash: final_snap.block_hash,
-                        parent_hash: final_snap.parent_hash,
-                        timestamp_sec: final_snap.timestamp_sec,
-                        base_fee_per_gas_wei: final_snap.base_fee_per_gas_wei,
-                        gas_limit: final_snap.gas_limit,
-                        gas_used: final_snap.gas_used,
-                        slot: None,
-                    },
-                    Address::ZERO,
-                    B256::ZERO,
-                );
-            }
-            let saved_path = write_recorded_initial_quote_overlay_with_readset(
-                tape_dir,
-                final_snap.as_ref(),
-                (!filtered_readsets.state_stream_bindings.is_empty())
-                    .then_some(&filtered_readsets.state_stream_bindings),
-            )?;
-            let _ = boot.telemetry.emit_live_log_line(&format!(
-                "[searcher/tape-initial-quote-overlay] path={} block={} hash={:#x} quotedEdges={}",
-                saved_path.display(),
-                final_snap.block_number,
-                final_snap.block_hash,
-                final_quoted,
-            ));
-        }
         let _ = boot.snapshots.publish(final_snap);
         return Ok(ColdStartSeedOutcome {
             initial_quotes_loaded: final_quoted,
-            replay_deltas_by_block: BTreeMap::new(),
+            erc20_balance_slots: shared_balance_slots,
+            discovered_readset_bindings: filtered_readsets.bindings,
+            state_stream_readset_bindings: filtered_readsets.state_stream_bindings,
+            enriched_touch_index,
+            raw_readsets,
+        });
+    }
+
+    // Cut 1 Replay L0 Cold Start: reuses the EXACT same `run_cold_start_forward_propagation_pricing`
+    // over `StateAt(first_block - 1)` via `LoopbackRethHistoricalStateReader` with
+    // `set_cold_start_tip_following(false)` (plus optional pure `--l0-cache-dir` cache).
+    if cfg.entry_mode == EntryMode::Replay && shared_revm.has_historical_rpc {
+        let jpath = cfg.input_journal_path.as_ref().ok_or_else(|| {
+            "replay L0 cold start requires --input-journal path".to_string()
+        })?;
+        let arrivals = read_journal_head_arrivals(
+            jpath,
+            &ReplayBlockFeedOptions {
+                from_block: cfg.replay_from_block,
+                to_block: cfg.replay_to_block,
+                ..ReplayBlockFeedOptions::default()
+            },
+        )
+        .map_err(|e| format!("read journal HeadArrivals for replay L0 cold start: {e}"))?;
+        let Some(first_arrival) = arrivals.first().copied() else {
+            return Ok(ColdStartSeedOutcome {
+                initial_quotes_loaded: boot.snapshots.load().quote_overlay.quotes.len(),
+                erc20_balance_slots: Arc::new(RwLock::new(HashMap::new())),
+                discovered_readset_bindings: BTreeMap::new(),
+                state_stream_readset_bindings: BTreeMap::new(),
+                enriched_touch_index: None,
+                raw_readsets: Vec::new(),
+            });
+        };
+        let parent_block = first_arrival.block_number.checked_sub(1).ok_or_else(|| {
+            "replay L0 cold start fail-closed: first journal block cannot be block 0".to_string()
+        })?;
+        let rpc_url = cfg.rpc_url.as_deref().ok_or_else(|| {
+            "replay L0 cold start fail-closed: missing local loopback Reth RPC URL (--reth-rpc-url)"
+                .to_string()
+        })?;
+        let rpc = cached_loopback_rpc_client(rpc_url)?;
+        let parent_hdr = fetch_block_header_by_number_loopback_rpc(&rpc, parent_block)?;
+        if !first_arrival.parent_hash.is_zero() && parent_hdr.hash != first_arrival.parent_hash {
+            return Err(format!(
+                "replay L0 cold-start parent hash mismatch for block {}: Reth returned {:#x} for parent {} but journal HeadArrival recorded parent_hash {:#x}",
+                first_arrival.block_number, parent_hdr.hash, parent_block, first_arrival.parent_hash
+            ));
+        }
+
+        let state_db = Arc::clone(shared_revm.revm_core.state_db());
+        state_db.register_historical_block(parent_hdr.number, parent_hdr.hash);
+        state_db.register_canonical_block_hash(parent_hdr.number, parent_hdr.hash);
+        if parent_hdr.number > 0 && parent_hdr.parent_hash != B256::ZERO {
+            state_db.register_historical_block(parent_hdr.number - 1, parent_hdr.parent_hash);
+            state_db.register_canonical_block_hash(parent_hdr.number - 1, parent_hdr.parent_hash);
+        }
+        if let Ok(recent_hashes) =
+            prefetch_recent_canonical_block_hashes_loopback_rpc(rpc_url, parent_hdr.number, 256)
+        {
+            state_db.register_canonical_block_hashes(recent_hashes);
+        }
+
+        if topo.edges.is_empty() {
+            return Ok(ColdStartSeedOutcome {
+                initial_quotes_loaded: 0,
+                erc20_balance_slots: Arc::new(RwLock::new(HashMap::new())),
+                discovered_readset_bindings: BTreeMap::new(),
+                state_stream_readset_bindings: BTreeMap::new(),
+                enriched_touch_index: None,
+                raw_readsets: Vec::new(),
+            });
+        }
+        let ready_rt = boot.ready_report.loaded_runtime.as_ref().ok_or_else(|| {
+            "replay L0 cold start requires LoadedReadyRuntime (fail-closed)".to_string()
+        })?;
+        let leg_session_arc = leg_session.ok_or_else(|| {
+            "replay L0 cold start requires ReadySelectorExecutionLegSession (fail-closed)"
+                .to_string()
+        })?;
+
+        let git_sha = option_env!("MEV_BINARY_GIT_SHA").unwrap_or("unknown");
+        let release_sha256 = cfg
+            .expected_release_sha256
+            .as_deref()
+            .unwrap_or(ready_rt.topology.release_sha256.as_str());
+        let ready_dir_hash = boot.ready_report.identity.runtime_input_edge_sha256.as_str();
+        let config_hash = compute_replay_l0_config_hash(cfg, boot, l0_cfg.reference_weth_input);
+        let cache_key = compute_replay_l0_cache_key(
+            parent_hdr.hash,
+            git_sha,
+            release_sha256,
+            ready_dir_hash,
+            &config_hash,
+            l0_cfg.reference_weth_input,
+        );
+
+        let cold_t0_ms = boot.clock.now_unix_ms();
+        let (
+            quote_map,
+            quote_gas_used,
+            disabled_edge_ids,
+            token_to_weth_ratios,
+            hops_executed,
+            propagated_token_count,
+            raw_readsets,
+            shared_balance_slots,
+            cache_source_label,
+        ) = if let Some(cached) = cfg.l0_cache_dir.as_deref().and_then(|dir| {
+            try_load_replay_first_block_l0_cache(dir, &cache_key, parent_hdr.number, parent_hdr.hash)
+        }) {
+            let mut ratios: BTreeMap<Address, TokenMarkRate> = BTreeMap::new();
+            for (addr, num_s, den_s) in cached.token_to_weth_ratios {
+                if let Some(rate) = TokenMarkRate::from_decimal_pair(&num_s, &den_s) {
+                    ratios.insert(addr, rate);
+                }
+            }
+            let raw_rs: Vec<L0RawEdgeReadSet> = cached
+                .raw_readsets
+                .into_iter()
+                .map(|r| L0RawEdgeReadSet {
+                    edge_id: r.edge_id,
+                    pool_address: r.pool_address,
+                    token_in: r.token_in,
+                    token_out: r.token_out,
+                    witnessed_contracts: r.witnessed_contracts,
+                })
+                .collect();
+            let slots_map: HashMap<(Address, Address), (Address, U256)> = cached
+                .erc20_balance_slots
+                .into_iter()
+                .map(|(tok, owner, storage_addr, slot)| ((tok, owner), (storage_addr, slot)))
+                .collect();
+            (
+                cached.quote_map,
+                cached.quote_gas_used,
+                cached.disabled_edge_ids,
+                ratios,
+                cached.hops_executed,
+                cached.propagated_token_count,
+                raw_rs,
+                Arc::new(RwLock::new(slots_map)),
+                "replay-l0-cache",
+            )
+        } else {
+            let ts_sec = parent_hdr.timestamp_sec;
+            let next_base_fee = compute_next_base_fee_from_header(&parent_hdr);
+            let block_ctx = RevmBlockContext {
+                number: parent_hdr.number,
+                timestamp: ts_sec,
+                gas_limit: parent_hdr.gas_limit.max(30_000_000),
+                basefee: u64::try_from(next_base_fee).unwrap_or(10_000_000_000).max(1),
+                coinbase: Address::ZERO,
+                prevrandao: B256::ZERO,
+                spec_id: RevmBlockContext::mainnet_spec_for_timestamp(ts_sec.saturating_add(12)),
+            };
+            let shared_balance_slots: SharedErc20BalanceSlotMap =
+                Arc::new(RwLock::new(HashMap::new()));
+            let (target_pool_managers, target_hook_edges) = collect_readset_capture_targets(ready_rt);
+            let cold_readset_collector = Arc::new(L0ReadSetCollector::new(
+                target_pool_managers,
+                target_hook_edges,
+                false,
+                true,
+                true,
+            ));
+            let quoter = ProductionL0EdgeQuoter::new(
+                Arc::clone(&shared_revm.revm_core),
+                false,
+                Some(Arc::clone(&leg_session_arc)),
+                boot.safety_config.executor_address,
+                boot.safety_config.owner_address,
+                block_ctx,
+                Arc::clone(&shared_balance_slots),
+            )
+            .with_loopback_rpc_url(cfg.rpc_url.clone())
+            .with_readset_collector(Arc::clone(&cold_readset_collector));
+            // CRITICAL: Replay cold start is pinned strictly to `(first_block - 1, parent_hash)`!
+            quoter.set_cold_start_tip_following(false);
+
+            let cold = run_cold_start_forward_propagation_pricing(
+                &topo,
+                parent_hdr.number,
+                parent_hdr.hash,
+                l0_cfg,
+                &cont_identity,
+                persisted_fp,
+                pricing_state_keys,
+                &quoter,
+                boot.clock.as_ref(),
+                COLD_START_FORWARD_MAX_HOPS,
+            )?;
+            cold_readset_collector.set_force_witness_during_cold_start(false);
+            let raw_rs = cold_readset_collector.snapshot_raw_readsets();
+
+            if let Some(cache_dir) = cfg.l0_cache_dir.as_deref() {
+                let mut serializable_ratios: Vec<(Address, String, String)> = cold
+                    .token_to_weth_ratios
+                    .iter()
+                    .map(|(a, r)| (*a, r.num.to_str_radix(10), r.den.to_str_radix(10)))
+                    .collect();
+                serializable_ratios.sort_by_key(|(a, _, _)| *a);
+                let mut serializable_slots: Vec<(Address, Address, Address, U256)> =
+                    shared_balance_slots
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .iter()
+                        .map(|((tok, owner), (storage_addr, slot))| {
+                            (*tok, *owner, *storage_addr, *slot)
+                        })
+                        .collect();
+                serializable_slots.sort_by_key(|(tok, owner, _, _)| (*tok, *owner));
+                let cache_payload = ReplayFirstBlockL0Cache {
+                    schema_version: REPLAY_FIRST_BLOCK_L0_CACHE_SCHEMA_VERSION,
+                    parent_block: parent_hdr.number,
+                    parent_hash: parent_hdr.hash,
+                    quote_map: cold.quote_map.clone(),
+                    quote_gas_used: cold.quote_gas_used.clone(),
+                    disabled_edge_ids: cold.disabled_edge_ids.clone(),
+                    token_to_weth_ratios: serializable_ratios,
+                    raw_readsets: raw_rs
+                        .iter()
+                        .map(|r| SerializableRawEdgeReadSet {
+                            edge_id: r.edge_id.clone(),
+                            pool_address: r.pool_address,
+                            token_in: r.token_in,
+                            token_out: r.token_out,
+                            witnessed_contracts: r.witnessed_contracts.clone(),
+                        })
+                        .collect(),
+                    erc20_balance_slots: serializable_slots,
+                    hops_executed: cold.hops_executed,
+                    propagated_token_count: cold.propagated_token_count,
+                };
+                if let Err(err) = write_replay_first_block_l0_cache(cache_dir, &cache_key, &cache_payload) {
+                    let _ = boot.telemetry.emit_live_log_line(&format!(
+                        "[searcher/l0-cold-start-cache] warning=write_failed err={err}"
+                    ));
+                }
+            }
+
+            (
+                cold.quote_map,
+                cold.quote_gas_used,
+                cold.disabled_edge_ids,
+                cold.token_to_weth_ratios,
+                cold.hops_executed,
+                cold.propagated_token_count,
+                raw_rs,
+                shared_balance_slots,
+                "replay-historical-rpc",
+            )
+        };
+
+        let cold_elapsed_ms = boot.clock.now_unix_ms().saturating_sub(cold_t0_ms);
+        let loaded_count = quote_map.len();
+        let filter_ctx = L0ReadSetFilterContext::from_boot_and_ready(boot, Some(ready_rt));
+        let filtered_readsets = filter_discovered_l0_readsets_with_touch_index(
+            &raw_readsets,
+            &filter_ctx,
+            Some(&ready_rt.touch_index),
+        );
+        let (effective_topo, added_conflicts) = enrich_static_topology_with_readset_conflicts(
+            &topo,
+            &filtered_readsets.wrapper_underlying_pool_conflicts,
+            &filter_ctx.priced_pool_addresses,
+        );
+        let _ = boot.telemetry.emit_live_log_line(&format!(
+            "[l0-readset] targeted_manager_edges={} auto_bound_contracts={} auto_bound_edges={} state_stream_oracle_bound_contracts={} state_stream_oracle_bound_edges={} underlying_pool_conflicts={} skipped_already_bound={} skipped_non_target_edges={} filtered_high_fanout={} filtered_noisy_edges={} raw_edges_observed={}",
+            filtered_readsets.targeted_manager_edges,
+            filtered_readsets.auto_bound_contracts,
+            filtered_readsets.auto_bound_edges,
+            filtered_readsets.state_stream_oracle_bound_contracts,
+            filtered_readsets.state_stream_oracle_bound_edges,
+            added_conflicts,
+            filtered_readsets.skipped_already_bound,
+            filtered_readsets.skipped_non_target_edges,
+            filtered_readsets.filtered_high_fanout,
+            filtered_readsets.filtered_noisy_edges,
+            filtered_readsets.raw_edges_observed,
+        ));
+        let enriched_touch_index: Option<Arc<TouchIndex>> = if filtered_readsets.bindings.is_empty()
+        {
+            None
+        } else {
+            let ref_edges =
+                build_referenced_sql_price_edges_from_ready(ready_rt, &filtered_readsets.bindings);
+            Some(Arc::new(
+                ready_rt
+                    .touch_index
+                    .with_discovered_extra_touches_and_priced_pools(
+                        &filtered_readsets.bindings,
+                        &ref_edges,
+                        Some(&filter_ctx.priced_pool_addresses),
+                    )?,
+            ))
+        };
+        let has_non_standby = effective_topo.edges.iter().any(|e| !e.is_standby);
+        if has_non_standby && loaded_count == 0 {
+            return Err(format!(
+                "replay L0 cold start fail-closed: yielded 0 admitted quotes for non-empty topology at parent block {} ({:#x})",
+                parent_hdr.number, parent_hdr.hash
+            ));
+        }
+
+        let cur = boot.snapshots.load();
+        let next_base_fee = compute_next_base_fee_from_header(&parent_hdr);
+        let mut seeded_quotes = ShardedQuoteMap::from_btree_map(&quote_map);
+        seeded_quotes.apply_gas_updates(quote_gas_used, std::iter::empty());
+        let start_snap = Arc::new(BlockSnapshot {
+            execution_epoch: cur.execution_epoch,
+            graph_generation: cur.graph_generation.saturating_add(1),
+            block_number: parent_hdr.number,
+            block_hash: parent_hdr.hash,
+            parent_hash: parent_hdr.parent_hash,
+            timestamp_sec: parent_hdr.timestamp_sec,
+            base_fee_per_gas_wei: parent_hdr.base_fee_per_gas_wei,
+            next_base_fee_wei: next_base_fee,
+            gas_limit: parent_hdr.gas_limit.max(30_000_000),
+            gas_used: parent_hdr.gas_used,
+            static_topology: Arc::clone(&effective_topo),
+            quote_overlay: Arc::new(QuoteOverlay {
+                block_number: parent_hdr.number,
+                block_hash: parent_hdr.hash,
+                quotes: seeded_quotes,
+                changed_edge_ids: quote_map.keys().cloned().collect(),
+                removed_edge_ids: BTreeSet::new(),
+                disabled_edge_ids,
+                token_to_weth_ratios,
+                force_refresh_edge_ids: BTreeSet::new(),
+            }),
+        });
+        let _ = boot.telemetry.emit_live_log_line(&format!(
+            "[searcher/l0-cold-start] source={} block={} hash={:#x} quotedEdges={} hops={} propagatedTokens={} refWethWei={} elapsedMs={}",
+            cache_source_label,
+            parent_hdr.number,
+            parent_hdr.hash,
+            loaded_count,
+            hops_executed,
+            propagated_token_count,
+            l0_cfg.reference_weth_input,
+            cold_elapsed_ms
+        ));
+        let _ = boot.snapshots.publish(start_snap);
+        return Ok(ColdStartSeedOutcome {
+            initial_quotes_loaded: loaded_count,
             erc20_balance_slots: shared_balance_slots,
             discovered_readset_bindings: filtered_readsets.bindings,
             state_stream_readset_bindings: filtered_readsets.state_stream_bindings,
@@ -12843,7 +12089,6 @@ fn seed_initial_quote_overlay(
 
     Ok(ColdStartSeedOutcome {
         initial_quotes_loaded: boot.snapshots.load().quote_overlay.quotes.len(),
-        replay_deltas_by_block: BTreeMap::new(),
         erc20_balance_slots: Arc::new(RwLock::new(HashMap::new())),
         discovered_readset_bindings: BTreeMap::new(),
         state_stream_readset_bindings: BTreeMap::new(),
@@ -12854,7 +12099,7 @@ fn seed_initial_quote_overlay(
 
 /// Builds the production [`BlockHeadPricer`] wrapping [`L0EngineBlockPricer`] + [`L0PricingEngine`]
 /// (frozen at `0.02 WETH` reference input), falling back to [`ZeroCopyOverlayCarryPricer`] ONLY
-/// when no topology, quoter, or continuation is attached (e.g. empty smoke fixture).
+/// when no topology or quoter is attached (e.g. empty smoke fixture).
 #[allow(clippy::too_many_arguments)]
 fn build_production_block_pricer(
     cfg: &ResolvedRuntimeConfig,
@@ -12862,7 +12107,6 @@ fn build_production_block_pricer(
     shared_revm: &SharedRevmBundle,
     l0_cfg: L0PricingConfig,
     pricing_state_keys: BTreeMap<String, String>,
-    replay_deltas_by_block: BTreeMap<u64, ContinuationDeltaRecord>,
     leg_session: Option<Arc<ReadySelectorExecutionLegSession>>,
     erc20_balance_slots: SharedErc20BalanceSlotMap,
     probe_manager: Option<Arc<Mutex<PropAmmR2ProbeTableManager>>>,
@@ -12872,30 +12116,25 @@ fn build_production_block_pricer(
     discovered_readset_bindings: BTreeMap<Address, BTreeSet<String>>,
     state_stream_readset_bindings: BTreeMap<Address, BTreeSet<String>>,
     initial_raw_readsets: Vec<L0RawEdgeReadSet>,
+    wall1x_first_block_gate: Option<Arc<Wall1xFirstBlockReadyGate>>,
+    replay_committed_head_gate: Option<Arc<ReplayCommittedHeadGate>>,
 ) -> Result<Box<dyn BlockHeadPricer>, String> {
     let has_topology = !boot.ready_report.topology.edges.is_empty();
-    let has_continuation = !replay_deltas_by_block.is_empty()
-        || cfg
-            .seed_continuation_dir
-            .as_ref()
-            .is_some_and(|d| d.join("current.bin").is_file());
-    let has_quoter = shared_revm.has_mdbx
-        || shared_revm.has_offline_sqlite
-        || shared_revm.sqlite_fixture_path.is_some();
+    let has_quoter = shared_revm.has_mdbx || shared_revm.has_historical_rpc;
 
-    if !has_topology && !has_continuation && !has_quoter {
+    if !has_topology && !has_quoter {
         if cfg.entry_mode == EntryMode::Live {
             return Err(
-                "fail-closed (C12.0): EntryMode::Live requires topology, continuation, or MDBX/SQLite quoter — refusing ZeroCopyOverlayCarryPricer fallback"
+                "fail-closed (C12.0): EntryMode::Live requires topology or MDBX quoter — refusing ZeroCopyOverlayCarryPricer fallback"
                     .to_string(),
             );
         }
         return Ok(Box::new(ZeroCopyOverlayCarryPricer));
     }
 
-    // In Live mode, enforce strict 0-Alchemy-CU loopback RPC invariant before creating the
-    // `eth_getLogs` client.
-    let live_loopback_rpc = if cfg.entry_mode == EntryMode::Live {
+    // Both Live and Replay enforce strict 0-Alchemy-CU loopback RPC invariant before creating the
+    // `eth_getLogs` / header catch-up client.
+    let live_loopback_rpc = if matches!(cfg.entry_mode, EntryMode::Live | EntryMode::Replay) {
         if let Some(ref url) = cfg.rpc_url {
             Some(cached_loopback_rpc_client(url)?)
         } else {
@@ -12903,16 +12142,6 @@ fn build_production_block_pricer(
         }
     } else {
         None
-    };
-
-    let replay_logs_by_block = if cfg.entry_mode == EntryMode::Replay {
-        if let Some(logs_dir) = resolve_replay_logs_fixture_dir(cfg) {
-            load_replay_logs_by_block(&logs_dir)?
-        } else {
-            BTreeMap::new()
-        }
-    } else {
-        BTreeMap::new()
     };
 
     let initial_snap = boot.snapshots.load();
@@ -12948,7 +12177,6 @@ fn build_production_block_pricer(
         let q = ProductionL0EdgeQuoter::new(
             Arc::clone(&shared_revm.revm_core),
             shared_revm.has_mdbx,
-            &replay_deltas_by_block,
             leg_session,
             boot.safety_config.executor_address,
             boot.safety_config.owner_address,
@@ -12982,22 +12210,6 @@ fn build_production_block_pricer(
     };
     let inner = L0EngineBlockPricer::new(engine, quoter);
 
-    let offline_headers_by_hash: HashMap<B256, BlockHeaderSummary> = shared_revm
-        .revm_core
-        .state_db()
-        .offline_sqlite_fixture()
-        .and_then(|fix| fix.all_block_headers().ok())
-        .map(|hs| hs.into_iter().map(|h| (h.hash, h)).collect())
-        .unwrap_or_default();
-    let tape_logs_writer = if cfg.entry_mode == EntryMode::Live {
-        match cfg.record_tape_dir {
-            Some(ref tape_dir) => Some(Arc::new(TapeLogsWriter::open(tape_dir)?)),
-            None => None,
-        }
-    } else {
-        None
-    };
-
     let pricer = ProductionBlockPricer {
         entry_mode: cfg.entry_mode,
         inner,
@@ -13010,9 +12222,9 @@ fn build_production_block_pricer(
         live_mdbx_state_db: shared_revm
             .has_mdbx
             .then(|| Arc::clone(shared_revm.revm_core.state_db())),
-        replay_logs_by_block,
-        replay_deltas_by_block,
-        offline_headers_by_hash,
+        historical_state_db: shared_revm
+            .has_historical_rpc
+            .then(|| Arc::clone(shared_revm.revm_core.state_db())),
         probe_manager,
         committed_enum_table: None,
         pending_enum_table: None,
@@ -13023,17 +12235,16 @@ fn build_production_block_pricer(
         p5_incremental_enum_rebuilds_total: 0,
         p5_full_enum_rebuilds_total: 0,
         telemetry: Arc::clone(&boot.telemetry),
-        tape_recorder: shared_revm.tape_recorder.clone(),
-        tape_logs_writer,
         last_cutover_segments: None,
-        first_block_ready_gate: None,
+        first_block_ready_gate: wall1x_first_block_gate.map(|g| (g, Arc::clone(&boot.clock))),
+        committed_head_gate: replay_committed_head_gate,
     };
     let _ = boot.telemetry.emit_live_log_line(&format!(
-        "[searcher/l0-pricer] mode={:?} refWethWei={} mdbx={} sqlite={}",
+        "[searcher/l0-pricer] mode={:?} refWethWei={} mdbx={} historicalRpc={}",
         cfg.entry_mode,
         pricer.reference_weth_input(),
         shared_revm.has_mdbx,
-        shared_revm.sqlite_fixture_path.is_some(),
+        shared_revm.has_historical_rpc,
     ));
     Ok(Box::new(pricer))
 }
@@ -13097,6 +12308,7 @@ pub fn compile_and_register_prop_amm_r2_probes(
 ///   `measure_wide_cap_2000_recall_for_target_route`; when no wide-cap replay ran, BOTH
 ///   `recall_opportunities` and `non_adapted_or_unresolved` are empty `Vec::new()` (zero
 ///   synthetic `unverified-local-frame:...` placeholders or local bids in on-chain fields, `G-02`)!
+#[cfg(test)]
 #[derive(Debug, Clone)]
 pub struct ReplayGapAndRecallMetrics {
     pub first_block: u64,
@@ -13109,15 +12321,16 @@ pub struct ReplayGapAndRecallMetrics {
     pub dry_run_signed_ready_waves: u64,
     pub verified_onchain_we_won: u64,
     pub missed_or_unwon_local_tasks: u64,
-    pub recall_opportunities: Vec<WideCapRecallOpportunity>,
-    pub non_adapted_or_unresolved: Vec<WideCapNonAdaptedEntry>,
+    pub recall_opportunities: Vec<mev_core::telemetry::WideCapRecallOpportunity>,
+    pub non_adapted_or_unresolved: Vec<mev_core::telemetry::WideCapNonAdaptedEntry>,
 }
 
-/// Converts real [`UnifiedEvaluatorMetrics`] captured by [`UnifiedOpportunityEvaluator`] into
+/// Converts real [`mev_core::evaluator::UnifiedEvaluatorMetrics`] captured by [`UnifiedOpportunityEvaluator`] into
 /// strictly honest inputs for `UnifiedTelemetrySink::write_gap_report_v2` (`G-01`) and
 /// `UnifiedTelemetrySink::write_wide_cap_2000_recall` (`G-02`).
+#[cfg(test)]
 pub fn aggregate_replay_gap_and_recall_metrics(
-    metrics: &UnifiedEvaluatorMetrics,
+    metrics: &mev_core::evaluator::UnifiedEvaluatorMetrics,
     configured_from_block: Option<u64>,
     configured_to_block: Option<u64>,
     anchor_block: u64,
@@ -13135,7 +12348,7 @@ pub fn aggregate_replay_gap_and_recall_metrics(
     // when no on-chain recall replay ran, emit empty `Vec::new()` (honest unmeasured state,
     // zero synthetic local stream refs or local bid values in on-chain fields!).
     let (raw_recall_opps, raw_non_adapted) = metrics.build_wide_cap_recall_inputs();
-    let measured_recall: Vec<WideCapRecallOpportunity> = raw_recall_opps
+    let measured_recall: Vec<mev_core::telemetry::WideCapRecallOpportunity> = raw_recall_opps
         .into_iter()
         .filter(|opp| opp.wide_cap_replayed)
         .collect();
@@ -13199,7 +12412,8 @@ pub struct ProductionRuntimeComponents {
     pub registered_probe_audit: R2ProbeRegistrationAudit,
     pub claim_provider_attached: bool,
     pub reference_weth_input_wei: U256,
-    pub tape_recorder: Option<Arc<StateDbReadRecorder>>,
+    pub wall1x_first_block_gate: Option<Arc<Wall1xFirstBlockReadyGate>>,
+    pub replay_committed_head_gate: Option<Arc<ReplayCommittedHeadGate>>,
 }
 
 fn resolve_overlay_dispatch_policy_from_env(env: &dyn EnvSource) -> OverlayDispatchPolicy {
@@ -13351,7 +12565,8 @@ fn build_production_opportunity_evaluator_with_shared_and_env(
         scale_down_config.scale_bps,
         scale_down_config.min_primary_gross_wei,
     ));
-
+    let disable_wall_deadlines = cfg.entry_mode == EntryMode::Replay
+        && cfg.replay_discipline == ReplayDiscipline::DeterministicParity;
     let eval_cfg = UnifiedEvaluatorConfig {
         chain_id: boot.chain_id,
         executor_address: boot.safety_config.executor_address,
@@ -13386,6 +12601,7 @@ fn build_production_opportunity_evaluator_with_shared_and_env(
         // single-table eviction path as Live while keeping steady-state RAM flat under 24G!
         max_cached_enum_tables: 1,
         replay_discipline: cfg.replay_discipline,
+        disable_wall_deadlines,
         overlay_dispatch_policy: resolve_overlay_dispatch_policy_from_env(env),
         mev_blocker_ab_breaker: Some(Arc::new(MevBlockerAbCircuitBreaker::default())),
         pass_b_max_hops_cap: resolve_pass_b_max_hops_from_env(env, cfg.max_hops as usize),
@@ -13471,7 +12687,8 @@ fn build_production_opportunity_evaluator_with_shared_and_env(
             .with_chain_id(boot.chain_id)
             .with_base_r3a_overrides(base_r3a_for_claim)
             .with_required_code_bundle_ids(required_bundles_for_claim)
-            .with_settlement_tokens(settlement_tokens);
+            .with_settlement_tokens(settlement_tokens)
+            .with_disable_wall_deadlines(disable_wall_deadlines);
             let claim_count = provider.claim_instance_count();
             evaluator = evaluator.with_claim_provider(Arc::new(provider));
             claim_provider_attached = claim_count > 0;
@@ -13494,30 +12711,12 @@ pub fn build_production_opportunity_evaluator(
     _wave_sink: Arc<dyn WaveSink>,
 ) -> Result<Arc<UnifiedOpportunityEvaluator>, String> {
     let shared_revm = match r2_overlay.probe_executor() {
-        Some(pe) => {
-            let sqlite_fixture_path = cfg
-                .package_b_state_fixture
-                .as_deref()
-                .and_then(locate_sqlite_state_fixture);
-            let executor_code_hex = sqlite_fixture_path.as_ref().and_then(|p| {
-                let anchor = boot.ready_report.anchor_block.max(26_708_683);
-                let sqlite = OfflineSqliteStateFixture::open_readonly(p, anchor).ok()?;
-                let (_, code_opt) = sqlite
-                    .read_account_and_code(boot.safety_config.executor_address, anchor)
-                    .ok()??;
-                code_opt
-                    .filter(|c| !c.is_empty())
-                    .map(|c| format!("0x{}", hex::encode(&c)))
-            });
-            SharedRevmBundle {
-                revm_core: Arc::clone(pe.revm_core()),
-                executor_code_hex,
-                has_mdbx: pe.revm_core().state_db().has_mdbx(),
-                has_offline_sqlite: pe.revm_core().state_db().has_offline_sqlite(),
-                sqlite_fixture_path,
-                tape_recorder: pe.revm_core().state_db().read_recorder().cloned(),
-            }
-        }
+        Some(pe) => SharedRevmBundle {
+            revm_core: Arc::clone(pe.revm_core()),
+            executor_code_hex: None,
+            has_mdbx: pe.revm_core().state_db().has_mdbx(),
+            has_historical_rpc: pe.revm_core().state_db().has_historical_reader(),
+        },
         None => build_shared_revm_core(cfg, boot)?,
     };
 
@@ -13737,6 +12936,18 @@ pub fn build_production_runtime_components_with_env(
         }
     });
 
+    let has_production_pricer = !boot.ready_report.topology.edges.is_empty()
+        || shared_revm.has_mdbx
+        || shared_revm.has_historical_rpc;
+    let wall1x_first_block_gate = (cfg.entry_mode == EntryMode::Replay
+        && cfg.replay_timing == ReplayTimingMode::Wall1x
+        && has_production_pricer)
+        .then(Wall1xFirstBlockReadyGate::new);
+    let replay_committed_head_gate = (cfg.entry_mode == EntryMode::Replay
+        && cfg.replay_timing != ReplayTimingMode::Wall1x
+        && has_production_pricer)
+        .then(ReplayCommittedHeadGate::new);
+
     // 5b. Real L0 `ProductionBlockPricer` (`0.02 WETH` frozen reference input + atomic R2 probe
     //     refresh + C12.3B/C13-2/C14.3 enriched `TouchIndex` & synced R2 `StateStreamAddressIndex` +
     //     P0 per-head live nonce reconciliation).
@@ -13746,7 +12957,6 @@ pub fn build_production_runtime_components_with_env(
         &shared_revm,
         l0_cfg.clone(),
         pricing_state_keys,
-        seed_outcome.replay_deltas_by_block,
         leg_session.clone(),
         Arc::clone(&seed_outcome.erc20_balance_slots),
         shared_probe_manager,
@@ -13756,6 +12966,8 @@ pub fn build_production_runtime_components_with_env(
         seed_outcome.discovered_readset_bindings.clone(),
         seed_outcome.state_stream_readset_bindings.clone(),
         seed_outcome.raw_readsets,
+        wall1x_first_block_gate.clone(),
+        replay_committed_head_gate.clone(),
     )?;
 
     // 6. Concrete `Arc<UnifiedOpportunityEvaluator>` (with Claim provider + ColdProbeCompiler +
@@ -13778,7 +12990,7 @@ pub fn build_production_runtime_components_with_env(
         )?;
 
     let _ = boot.telemetry.emit_live_log_line(&format!(
-        "[searcher/runtime-wired] mode={:?} initialQuotes={} r2ProbesRegistered={}/{} hasProbeExec={} claimProvider={} refWethWei={} mdbx={} offlineSqlite={} channels={:?} syncedNonce={:?} sessionBounds={:?} sessionRemainingWei={:?}",
+        "[searcher/runtime-wired] mode={:?} initialQuotes={} r2ProbesRegistered={}/{} hasProbeExec={} claimProvider={} refWethWei={} mdbx={} historicalRpc={} channels={:?} syncedNonce={:?} sessionBounds={:?} sessionRemainingWei={:?}",
         cfg.entry_mode,
         seed_outcome.initial_quotes_loaded,
         registered_probe_audit.succeeded_edges,
@@ -13787,7 +12999,7 @@ pub fn build_production_runtime_components_with_env(
         claim_provider_attached,
         l0_cfg.reference_weth_input,
         shared_revm.has_mdbx,
-        shared_revm.has_offline_sqlite,
+        shared_revm.has_historical_rpc,
         built_sink.wired_channels,
         built_sink.synced_onchain_nonce,
         built_sink.bounded_session_bounds,
@@ -13806,7 +13018,8 @@ pub fn build_production_runtime_components_with_env(
         registered_probe_audit,
         claim_provider_attached,
         reference_weth_input_wei: l0_cfg.reference_weth_input,
-        tape_recorder: shared_revm.tape_recorder,
+        wall1x_first_block_gate,
+        replay_committed_head_gate,
     })
 }
 
@@ -13819,7 +13032,8 @@ mod tests {
     use crate::env_config::{resolve_live_config, resolve_replay_config, MapEnv};
     use clap::Parser;
     use mev_contracts::{OpportunitySource, StaticEdgeRecord};
-    use mev_core::evaluator::UnifiedEvalRecord;
+    use mev_core::evaluator::{UnifiedEvalRecord, UnifiedEvaluatorMetrics};
+    use mev_core::pricing::build_token_to_weth_ratios;
     use mev_core::ready::{
         ActivationDocument, ClaimInstanceRow, ReadyTopologyBundle, SelectorFamilyCatalog,
     };
@@ -14378,17 +13592,35 @@ mod tests {
     #[test]
     fn replay_gap_and_recall_aggregation_emits_honest_g01_g02_metrics() {
         let run_dir = make_unique_temp_dir("gap_recall");
+        let src_journal = run_dir.join("src-input-journal.zst");
+        let ij = AsyncInputJournalWriter::open_default(
+            &src_journal,
+            InputJournalHeader::new(
+                "gap-recall-src",
+                1,
+                "cut1-test",
+                "0".repeat(64),
+                "1".repeat(64),
+                "2".repeat(64),
+                1_766_620_000_000,
+                &[],
+                Vec::new(),
+            ),
+        )
+        .expect("open src input-journal");
+        ij.flush_and_close().expect("close src input-journal");
+
         let cli = Cli::try_parse_from([
             "mev-searcher",
             "replay",
-            "--run-dir",
+            "--out-dir",
             run_dir.to_str().expect("utf8"),
+            "--input-journal",
+            src_journal.to_str().expect("utf8"),
             "--from-block",
             "26708683",
             "--to-block",
             "26708685",
-            "--emit-gap-report",
-            "--emit-wide-cap-recall",
         ])
         .expect("parse replay args");
         let cfg = match cli.command {
@@ -15163,9 +14395,7 @@ mod tests {
                     .expect("rpc"),
             ),
             live_mdbx_state_db: None,
-            replay_logs_by_block: BTreeMap::new(),
-            replay_deltas_by_block: BTreeMap::new(),
-            offline_headers_by_hash: HashMap::new(),
+            historical_state_db: None,
             probe_manager: None,
             committed_enum_table: None,
             pending_enum_table: None,
@@ -15176,10 +14406,9 @@ mod tests {
             p5_incremental_enum_rebuilds_total: 0,
             p5_full_enum_rebuilds_total: 0,
             telemetry,
-            tape_recorder: None,
-            tape_logs_writer: None,
             last_cutover_segments: None,
             first_block_ready_gate: None,
+            committed_head_gate: None,
         };
 
         // Part A: Skipped height 100 -> 102 (pool_p changed ONLY in 101, untouched in 102!).
@@ -15470,8 +14699,11 @@ mod tests {
             Some("missing_quote_version_tracker")
         );
 
-        // Delivering the State-Stream frame via `R2SyncedOrderflowFeed` syncs THE SINGLE authoritative
-        // `r2.overlay_store()` tracker synchronously BEFORE returning the event!
+        // Delivering the State-Stream frame via `GuardedOverlayQuoteVersionSyncSink` (the SOLE
+        // production sync path shared by Live & Replay) syncs THE SINGLE authoritative
+        // `r2.overlay_store()` tracker synchronously BEFORE dispatch!
+        let sync_sink = GuardedOverlayQuoteVersionSyncSink::new(r2.overlay_store_arc());
+        sync_sink.on_stream_connected("bombora", 1);
         let frame = mev_contracts::StreamFrameSnapshot {
             stream_name: "bombora".to_string(),
             ws_url: "wss://bombora.invalid".to_string(),
@@ -15504,26 +14736,18 @@ mod tests {
             slot_count: 0,
             venue_input_digests: None,
         };
-        let raw_feed = UnifiedOrderflowFeed::from_events(
-            vec![OrderflowStreamKind::StateStream],
-            vec![OrderflowEvent {
-                stream_kind: OrderflowStreamKind::StateStream,
-                stream_name: "bombora".to_string(),
-                tier: OrderflowStreamKind::StateStream.hot_pool_tier(),
-                connection_epoch: 1,
-                seq: 1,
-                target_block: Some(101),
-                received_at_ms: 1_798_200_000_000,
-                payload: OrderflowPayload::StateStream(Box::new(frame)),
-                cancel_token: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            }],
+        sync_sink.on_frame_quote_versions(
+            "bombora",
+            1,
+            1,
+            &frame,
+            &mev_contracts::QuoteVersionSyncSnapshot {
+                venue_versions: BTreeMap::from([("venue-a".to_string(), 1)]),
+                shared_state_versions: BTreeMap::new(),
+                withdrawn_venues: Vec::new(),
+                active_venue_count: 1,
+            },
         );
-        let mut synced_feed = R2SyncedOrderflowFeed::new(Box::new(raw_feed), Arc::clone(&r2));
-        let ev = synced_feed
-            .next_event(clock.as_ref())
-            .await
-            .expect("synced frame emitted");
-        assert_eq!(ev.seq, 1);
 
         let accepted = validator.validate(&req);
         assert!(
@@ -15810,9 +15034,7 @@ mod tests {
             revm_core: Arc::new(RevmCoreInner::new_memory_only_inproc(2).expect("mem revm")),
             executor_code_hex: None,
             has_mdbx: false,
-            has_offline_sqlite: false,
-            sqlite_fixture_path: None,
-            tape_recorder: None,
+            has_historical_rpc: false,
         };
         let err_seed = match seed_initial_quote_overlay(
             &cfg,
@@ -15853,10 +15075,8 @@ mod tests {
         let _ = fs::remove_dir_all(&run_dir);
     }
 
-    #[tokio::test]
-    async fn p0_09_r2_synced_feed_drops_out_of_order_seq_and_rejects_epoch_regression() {
-        let clock: Arc<dyn RuntimeClock> =
-            Arc::new(mev_contracts::VirtualClock::new(1_798_200_000_000));
+    #[test]
+    fn p0_09_overlay_store_drops_out_of_order_seq_and_rejects_epoch_regression() {
         let topo = StaticTopology::build(1, "p0-09-ooo-fp", B256::repeat_byte(0x11), Vec::new());
         let snap = Arc::new(BlockSnapshot {
             execution_epoch: 1,
@@ -15877,103 +15097,59 @@ mod tests {
         r2.commit_block_snapshot(snap, CommitSnapshotMeta::default())
             .expect("commit");
 
-        let make_frame_event = |epoch: u64, seq: u64, digest: &str| {
-            let frame = mev_contracts::StreamFrameSnapshot {
-                stream_name: "bombora".to_string(),
-                ws_url: "wss://bombora.invalid".to_string(),
-                connection_epoch: epoch,
-                seq,
-                target_block: Some(101),
-                target_slot: None,
-                fee_recipient: None,
-                has_trusted_metadata: true,
-                received_at_ms: 1_798_200_000_000.0,
-                earliest_expires_at_ms: 1_798_200_005_000.0,
-                active_venue_count: 1,
-                venues: vec![mev_contracts::StreamVenueSnapshot {
-                    venue_key: "venue-a".to_string(),
-                    quote_address: None,
-                    maker: None,
-                    priced_addresses: Vec::new(),
-                    state_diff_addresses: Vec::new(),
-                    state_diff: BTreeMap::new(),
-                    input_digest: digest.to_string(),
-                    updated_at_ms: 1_798_200_000_000.0,
-                    expires_at_ms: 1_798_200_005_000.0,
-                }],
+        let make_frame = |epoch: u64, seq: u64, digest: &str| mev_contracts::StreamFrameSnapshot {
+            stream_name: "bombora".to_string(),
+            ws_url: "wss://bombora.invalid".to_string(),
+            connection_epoch: epoch,
+            seq,
+            target_block: Some(101),
+            target_slot: None,
+            fee_recipient: None,
+            has_trusted_metadata: true,
+            received_at_ms: 1_798_200_000_000.0,
+            earliest_expires_at_ms: 1_798_200_005_000.0,
+            active_venue_count: 1,
+            venues: vec![mev_contracts::StreamVenueSnapshot {
+                venue_key: "venue-a".to_string(),
+                quote_address: None,
+                maker: None,
                 priced_addresses: Vec::new(),
                 state_diff_addresses: Vec::new(),
-                withdrawn_addresses: Vec::new(),
-                conflicting_addresses: Vec::new(),
-                merged_state_diff: BTreeMap::new(),
-                state_diff_digest: format!("{:#x}", B256::repeat_byte(seq as u8)),
-                slot_count: 0,
-                venue_input_digests: None,
-            };
-            OrderflowEvent {
-                stream_kind: OrderflowStreamKind::StateStream,
-                stream_name: "bombora".to_string(),
-                tier: OrderflowStreamKind::StateStream.hot_pool_tier(),
-                connection_epoch: epoch,
-                seq,
-                target_block: Some(101),
-                received_at_ms: 1_798_200_000_000,
-                payload: OrderflowPayload::StateStream(Box::new(frame)),
-                cancel_token: Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            }
+                state_diff: BTreeMap::new(),
+                input_digest: digest.to_string(),
+                updated_at_ms: 1_798_200_000_000.0,
+                expires_at_ms: 1_798_200_005_000.0,
+            }],
+            priced_addresses: Vec::new(),
+            state_diff_addresses: Vec::new(),
+            withdrawn_addresses: Vec::new(),
+            conflicting_addresses: Vec::new(),
+            merged_state_diff: BTreeMap::new(),
+            state_diff_digest: format!("{:#x}", B256::repeat_byte(seq as u8)),
+            slot_count: 0,
+            venue_input_digests: None,
         };
 
-        // Sequence:
-        // 1. (epoch=1, seq=9) -> ACCEPTED
-        // 2. (epoch=1, seq=8) -> OUT-OF-ORDER! MUST BE DROPPED
-        // 3. (epoch=1, seq=9) -> DUPLICATE! MUST BE DROPPED
-        // 4. (epoch=2, seq=1) -> STRICTLY ADVANCING EPOCH -> ACCEPTED
-        // 5. (epoch=1, seq=10) -> EPOCH REGRESSION (1 < 2)! MUST BE DROPPED WITHOUT RECONNECTING
-        // 6. (epoch=2, seq=2) -> ACCEPTED
-        let events = vec![
-            make_frame_event(1, 9, "0x0109"),
-            make_frame_event(1, 8, "0x0108"),
-            make_frame_event(1, 9, "0x0109-dup"),
-            make_frame_event(2, 1, "0x0201"),
-            make_frame_event(1, 10, "0x0110-regressed"),
-            make_frame_event(2, 2, "0x0202"),
-        ];
-        let raw_feed =
-            UnifiedOrderflowFeed::from_events(vec![OrderflowStreamKind::StateStream], events);
-        let mut synced = R2SyncedOrderflowFeed::new(Box::new(raw_feed), Arc::clone(&r2));
+        let ov = r2.overlay_store();
+        ov.on_stream_connect("bombora", 1);
+        assert!(ov.apply_snapshot(&make_frame(1, 9, "0x0109")).is_ok());
+        assert!(ov.apply_snapshot(&make_frame(1, 8, "0x0108")).is_err());
+        assert!(ov.apply_snapshot(&make_frame(1, 9, "0x0109-dup")).is_err());
+        ov.on_stream_connect("bombora", 2);
+        assert!(ov.apply_snapshot(&make_frame(2, 1, "0x0201")).is_ok());
+        assert!(ov.apply_snapshot(&make_frame(1, 10, "0x0110-regressed")).is_err());
+        assert!(ov.apply_snapshot(&make_frame(2, 2, "0x0202")).is_ok());
 
-        let ev1 = synced.next_event(clock.as_ref()).await.expect("ev1");
-        assert_eq!((ev1.connection_epoch, ev1.seq), (1, 9));
-        assert_eq!(synced.rejected_frame_count(), 0);
-
-        // Fetching next valid event MUST drop (1, 8) and (1, 9) and return (2, 1)!
-        let ev2 = synced.next_event(clock.as_ref()).await.expect("ev2");
-        assert_eq!((ev2.connection_epoch, ev2.seq), (2, 1));
-        assert_eq!(synced.rejected_frame_count(), 2);
-        assert_eq!(synced.rejected_stale_seq_count(), 2);
-        assert_eq!(synced.rejected_epoch_regression_count(), 0);
-
-        // Fetching next valid event MUST drop regressed (1, 10) without overwriting epoch=2, and return (2, 2)!
-        let ev3 = synced.next_event(clock.as_ref()).await.expect("ev3");
-        assert_eq!((ev3.connection_epoch, ev3.seq), (2, 2));
-        assert_eq!(synced.rejected_frame_count(), 3);
-        assert_eq!(synced.rejected_epoch_regression_count(), 1);
-        let tracker_after = r2
-            .overlay_store()
-            .with_tracker("bombora", |t| (t.is_connected(), t.connection_epoch(), t.last_applied_seq()))
+        let tracker_after = ov
+            .with_tracker("bombora", |t| {
+                (t.is_connected(), t.connection_epoch(), t.last_applied_seq())
+            })
             .expect("tracker present");
         assert_eq!(tracker_after, (true, 2, Some(2)));
 
-        // Disconnecting stream at epoch 3 MUST reject same-epoch (3, 1) without silent resurrection.
-        let _ = r2.overlay_store().on_stream_disconnect("bombora", 3);
-        let raw_disc = UnifiedOrderflowFeed::from_events(
-            vec![OrderflowStreamKind::StateStream],
-            vec![make_frame_event(2, 3, "0x0203"), make_frame_event(3, 1, "0x0301")],
-        );
-        let mut synced_disc = R2SyncedOrderflowFeed::new(Box::new(raw_disc), Arc::clone(&r2));
-        assert!(synced_disc.next_event(clock.as_ref()).await.is_none());
-        assert_eq!(synced_disc.rejected_frame_count(), 2);
-        assert_eq!(synced_disc.rejected_epoch_regression_count(), 1);
+        let _ = ov.on_stream_disconnect("bombora", 3);
+        assert!(ov.apply_snapshot(&make_frame(2, 3, "0x0203")).is_err());
+        assert!(ov.apply_snapshot(&make_frame(3, 1, "0x0301")).is_err());
     }
 
     #[test]
@@ -17708,12 +16884,13 @@ mod tests {
         let cli = Cli::parse_from([
             "mev-searcher",
             "replay",
-            "--run-dir",
+            "--out-dir",
             run_dir.to_str().unwrap(),
             "--from-block",
             "26708683",
             "--to-block",
             "26708683",
+            "--verify-ready-only",
         ]);
         let Command::Replay(args) = cli.command else {
             unreachable!()
@@ -17778,6 +16955,7 @@ mod tests {
             snapshots,
             shared_head_block: Arc::new(AtomicU64::new(26_708_683)),
             shared_mev_blocker_ws_sender: Arc::new(RwLock::new(None)),
+            input_journal: None,
             telemetry: Arc::clone(&telemetry),
             clock,
         };
@@ -17785,9 +16963,7 @@ mod tests {
             revm_core: Arc::new(RevmCoreInner::new_memory_only_inproc(2).expect("revm")),
             executor_code_hex: None,
             has_mdbx: false,
-            has_offline_sqlite: false,
-            sqlite_fixture_path: None,
-            tape_recorder: None,
+            has_historical_rpc: false,
         };
         let (evaluator, _) = build_production_opportunity_evaluator_with_shared(
             &cfg,
@@ -18613,9 +17789,13 @@ mod tests {
             "on_async_finalize must persist exact committed spend after wave 1 settles"
         );
 
-        // 3. Wave 2 returns < 30ms; dropping `persisting` drains cleanly and persists final spend!
+        // 3. Wave 2 targets `target_block + 1` (distinct mutually-exclusive `(signer, target_block, nonce)`
+        //    slot under C13.3/C14.1 marginal-max spend accounting), returns < 30ms, and dropping
+        //    `persisting` drains cleanly and persists final cumulative spend!
         let mut cand2 = cand1.clone();
         cand2.seq = 102;
+        cand2.target_block = target_block + 1;
+        cand2.parent_block = target_block;
         cand2.logical_replacement_uuid = "c10:persisting:nb:w2".to_string();
         {
             let dyn_sink: &dyn WaveSink = &persisting;
@@ -19190,9 +18370,7 @@ mod tests {
             dynamic_readset_state: None,
             live_loopback_rpc: None,
             live_mdbx_state_db: None,
-            replay_logs_by_block: BTreeMap::new(),
-            replay_deltas_by_block: BTreeMap::new(),
-            offline_headers_by_hash: HashMap::new(),
+            historical_state_db: None,
             probe_manager: Some(Arc::clone(&probe_mgr_arc)),
             committed_enum_table: None,
             pending_enum_table: None,
@@ -19203,10 +18381,9 @@ mod tests {
             p5_incremental_enum_rebuilds_total: 0,
             p5_full_enum_rebuilds_total: 0,
             telemetry,
-            tape_recorder: None,
-            tape_logs_writer: None,
             last_cutover_segments: None,
             first_block_ready_gate: None,
+            committed_head_gate: None,
         };
 
         // Cutover N+1 (block 101): `probe X` updates `v1 -> v2`, `probe Y` is removed.
@@ -19947,9 +19124,7 @@ mod tests {
             dynamic_readset_state: None,
             live_loopback_rpc: None,
             live_mdbx_state_db: None,
-            replay_logs_by_block: BTreeMap::new(),
-            replay_deltas_by_block: BTreeMap::new(),
-            offline_headers_by_hash: HashMap::new(),
+            historical_state_db: None,
             probe_manager: None,
             committed_enum_table: None,
             pending_enum_table: None,
@@ -19960,10 +19135,9 @@ mod tests {
             p5_incremental_enum_rebuilds_total: 0,
             p5_full_enum_rebuilds_total: 0,
             telemetry,
-            tape_recorder: None,
-            tape_logs_writer: None,
             last_cutover_segments: None,
             first_block_ready_gate: None,
+            committed_head_gate: None,
         };
 
         let head_a2_snap = pricer.inner.engine.current_snapshot();
@@ -20005,197 +19179,6 @@ mod tests {
         assert!(pricer.inner.engine.native_eth_edges().contains("eth-weth"));
         assert_eq!(pricer.inner.engine.recent_snapshots_len(), 2);
         let _ = std::fs::remove_dir_all(&run_dir);
-    }
-
-    #[test]
-    fn c12_1_1_recorded_tape_header_json_overlay_and_logs_roundtrip() {
-        use mev_revm::sqlite_fixture::{
-            write_recorded_sqlite_fixture, RecordedTapeHeader, RecordedTapeStateDump,
-        };
-        use mev_streams::block_feed::replay::{
-            load_headers_from_sqlite, ReplayBlockFeed, ReplayBlockFeedOptions,
-        };
-
-        let dir = std::env::temp_dir().join(format!(
-            "mev_c12_1_1_tape_roundtrip_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("mkdir");
-
-        // 1. Full RPC `header_json` round-trip via `write_recorded_sqlite_fixture` -> `ReplayBlockFeed::from_sqlite`
-        let h100 = B256::repeat_byte(0xa0);
-        let h101 = B256::repeat_byte(0xa1);
-        let h99 = B256::repeat_byte(0x99);
-        let sqlite_path = dir.join("state-snapshot.sqlite");
-        let dump = RecordedTapeStateDump {
-            base_block: 100,
-            headers: vec![
-                RecordedTapeHeader {
-                    header: BlockHeaderSummary {
-                        number: 100,
-                        hash: h100,
-                        parent_hash: h99,
-                        timestamp_sec: 1_798_437_000,
-                        base_fee_per_gas_wei: 12_345_678_900,
-                        gas_limit: 36_000_000,
-                        gas_used: 18_111_222,
-                        slot: None,
-                    },
-                    coinbase: Address::repeat_byte(0x11),
-                    prevrandao: B256::repeat_byte(0x22),
-                },
-                RecordedTapeHeader {
-                    header: BlockHeaderSummary {
-                        number: 101,
-                        hash: h101,
-                        parent_hash: h100,
-                        timestamp_sec: 1_798_437_012,
-                        base_fee_per_gas_wei: 12_500_000_000,
-                        gas_limit: 36_000_000,
-                        gas_used: 19_222_333,
-                        slot: None,
-                    },
-                    coinbase: Address::repeat_byte(0x11),
-                    prevrandao: B256::repeat_byte(0x33),
-                },
-            ],
-            metadata: BTreeMap::from([("schema".to_string(), "c12.tape.sqlite.v1".to_string())]),
-            ..RecordedTapeStateDump::default()
-        };
-        write_recorded_sqlite_fixture(&sqlite_path, &dump).expect("write sqlite");
-        let headers = load_headers_from_sqlite(&sqlite_path, None, None)
-            .expect("decode full header_json sqlite");
-        assert_eq!(headers.len(), 2);
-        assert_eq!(headers[0].number, 100);
-        assert_eq!(headers[0].hash, h100);
-        assert_eq!(headers[0].gas_used, 18_111_222);
-        assert_eq!(headers[1].parent_hash, h100);
-        assert_eq!(headers[1].gas_used, 19_222_333);
-        let feed_full =
-            ReplayBlockFeed::from_sqlite(&sqlite_path, ReplayBlockFeedOptions::default())
-                .expect("ReplayBlockFeed::from_sqlite full header_json");
-        assert_eq!(feed_full.remaining_headers(), 2);
-
-        // 2. `initial-quote-overlay.json` + `logs.jsonl` + `TapeManifest` write & auto-discovery
-        let tok_usdc = Address::repeat_byte(0xaa);
-        let topo = StaticTopology::build(1, "c12-1-1-fp", h100, Vec::new());
-        let mut quotes = BTreeMap::new();
-        quotes.insert(
-            "edge-1".to_string(),
-            EdgeQuoteEntry {
-                amount_in_raw: U256::from(20_000_000_000_000_000u128),
-                amount_out_raw: U256::from(55_000_000u64),
-            },
-        );
-        let mut ratios = BTreeMap::new();
-        ratios.insert(
-            tok_usdc,
-            TokenMarkRate::from_u256(
-                U256::from(20_000_000_000_000_000u128),
-                U256::from(55_000_000u64),
-            )
-            .expect("ratio"),
-        );
-        let snap = BlockSnapshot {
-            execution_epoch: 1,
-            graph_generation: 7,
-            block_number: 100,
-            block_hash: h100,
-            parent_hash: h99,
-            timestamp_sec: 1_798_437_000,
-            base_fee_per_gas_wei: 12_345_678_900,
-            next_base_fee_wei: 12_500_000_000,
-            gas_limit: 36_000_000,
-            gas_used: 18_111_222,
-            static_topology: topo,
-            quote_overlay: Arc::new(QuoteOverlay {
-                block_number: 100,
-                block_hash: h100,
-                quotes: ShardedQuoteMap::from_btree_map(&quotes),
-                changed_edge_ids: BTreeSet::from(["edge-1".to_string()]),
-                removed_edge_ids: BTreeSet::new(),
-                disabled_edge_ids: BTreeSet::from(["edge-dead".to_string()]),
-                token_to_weth_ratios: ratios,
-                force_refresh_edge_ids: BTreeSet::new(),
-            }),
-        };
-        let ov_path =
-            write_recorded_initial_quote_overlay(&dir, &snap).expect("write initial overlay");
-        let loaded_ov = load_recorded_initial_quote_overlay(&ov_path).expect("load initial overlay");
-        assert_eq!(loaded_ov.block_number, 100);
-        assert_eq!(loaded_ov.quotes.len(), 1);
-        assert_eq!(loaded_ov.quotes[0].edge_id, "edge-1");
-        assert_eq!(loaded_ov.disabled_edge_ids, vec!["edge-dead".to_string()]);
-        assert_eq!(loaded_ov.token_to_weth_ratios.len(), 1);
-
-        let logs_writer = TapeLogsWriter::open(&dir).expect("open tape logs writer");
-        logs_writer
-            .append_block_logs(
-                101,
-                &[RawEthLog {
-                    address: Address::repeat_byte(0xbb),
-                    topics: vec![B256::repeat_byte(0xcc)],
-                    data: Bytes::from(vec![0xde, 0xad, 0xbe, 0xef]),
-                }],
-            )
-            .expect("append block 101 logs");
-        drop(logs_writer);
-
-        let manifest = TapeManifest {
-            schema: TAPE_MANIFEST_SCHEMA_V1.to_string(),
-            created_at_utc: "unix-ms:1798437000000".to_string(),
-            binary_git_sha: "52a23e9391f0".to_string(),
-            ready_manifest_commit: Some("729c7db18cdd".to_string()),
-            block_min: 100,
-            block_max: 101,
-            blocks_count: 2,
-            frames_count: 42,
-            sqlite_path: Some("state-snapshot.sqlite".to_string()),
-            frames_path: None,
-            orderflow_dir: None,
-            ready_dir: None,
-            release_dir: None,
-            initial_quote_overlay_path: Some(TAPE_INITIAL_QUOTE_OVERLAY_FILENAME.to_string()),
-            logs_path: Some(TAPE_LOGS_FILENAME.to_string()),
-        };
-        write_tape_manifest(&dir, &manifest).expect("write manifest");
-        let loaded_manifest = load_tape_manifest(&dir).expect("load manifest");
-        assert_eq!(
-            loaded_manifest.resolve_initial_quote_overlay_path(&dir),
-            Some(ov_path.clone())
-        );
-        let logs_path = loaded_manifest
-            .resolve_logs_path(&dir)
-            .expect("resolve logs.jsonl");
-        let loaded_logs = load_replay_logs_by_block(&logs_path).expect("load logs.jsonl");
-        assert_eq!(loaded_logs.len(), 1);
-        assert_eq!(loaded_logs[&101].len(), 1);
-        assert_eq!(loaded_logs[&101][0].address, Address::repeat_byte(0xbb));
-        assert_eq!(loaded_logs[&101][0].data.as_ref(), &[0xde, 0xad, 0xbe, 0xef]);
-
-        let run_dir = dir.join("replay-run");
-        let cli = Cli::parse_from([
-            "mev-searcher",
-            "replay",
-            "--tape-dir",
-            dir.to_str().unwrap(),
-            "--run-dir",
-            run_dir.to_str().unwrap(),
-            "--from-block",
-            "100",
-            "--to-block",
-            "101",
-        ]);
-        let Command::Replay(args) = cli.command else {
-            unreachable!()
-        };
-        let cfg = resolve_replay_config(&args, &MapEnv::default()).expect("resolve replay cfg");
-        assert_eq!(resolve_tape_initial_quote_overlay_path(&cfg), Some(ov_path));
-        assert_eq!(resolve_replay_logs_fixture_dir(&cfg), Some(logs_path.clone()));
-        assert_eq!(cfg.recent_100b_logs_fixture, Some(logs_path));
-
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -20360,7 +19343,6 @@ mod tests {
         let quoter = ProductionL0EdgeQuoter::new(
             Arc::clone(&revm_core),
             false,
-            &BTreeMap::new(),
             Some(Arc::clone(&leg_session)),
             exec,
             owner,
@@ -21252,7 +20234,6 @@ mod tests {
         let quoter = ProductionL0EdgeQuoter::new(
             Arc::clone(&revm_core),
             false,
-            &BTreeMap::new(),
             Some(Arc::clone(&leg_session)),
             exec,
             owner,
@@ -21418,68 +20399,6 @@ mod tests {
                 && addr_idx.edges_for_state_diff_address(pool_manager).is_empty(),
             "raw PoolManager must remain excluded from StateStreamAddressIndex"
         );
-
-        // 5. Verify `RecordedInitialQuoteOverlay` persistence, reload-filter, + backward compatibility!
-        let tmp_dir = std::env::temp_dir().join(format!(
-            "mev_c12_3b_readset_overlay_{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&tmp_dir);
-        fs::create_dir_all(&tmp_dir).expect("mkdir tmp");
-        let snap = BlockSnapshot {
-            execution_epoch: 1,
-            graph_generation: 1,
-            block_number: block_num,
-            block_hash,
-            parent_hash: B256::ZERO,
-            timestamp_sec: 1_798_217_567,
-            base_fee_per_gas_wei: 1_000_000_000,
-            next_base_fee_wei: 1_000_000_000,
-            gas_limit: 30_000_000,
-            gas_used: 15_000_000,
-            static_topology: Arc::clone(&ready_rt.topology.static_topology),
-            quote_overlay: Arc::new(QuoteOverlay {
-                block_number: block_num,
-                block_hash,
-                quotes: ShardedQuoteMap::from_btree_map(&BTreeMap::from([(
-                    v4_edge_id.clone(),
-                    EdgeQuoteEntry {
-                        amount_in_raw: amount_in,
-                        amount_out_raw: expected_out,
-                    },
-                )])),
-                changed_edge_ids: BTreeSet::from([v4_edge_id.clone()]),
-                removed_edge_ids: BTreeSet::new(),
-                disabled_edge_ids: BTreeSet::new(),
-                token_to_weth_ratios: BTreeMap::new(),
-                force_refresh_edge_ids: BTreeSet::new(),
-            }),
-        };
-        let saved = write_recorded_initial_quote_overlay_with_readset(
-            &tmp_dir,
-            &snap,
-            Some(&filtered.bindings),
-        )
-        .expect("write overlay with readset");
-        let loaded = load_recorded_initial_quote_overlay(&saved).expect("load overlay");
-        assert_eq!(
-            loaded
-                .discovered_readset_bindings
-                .get(&format!("{univ3_usdc_weth:#x}")),
-            Some(&vec![v4_edge_id.clone()])
-        );
-        let reloaded_filtered = filter_persisted_readset_bindings(
-            &loaded.discovered_readset_bindings,
-            ready_rt.topology.static_topology.as_ref(),
-            &filter_ctx,
-            Some(&base_touch),
-        );
-        assert_eq!(reloaded_filtered.bindings, filtered.bindings);
-        // Legacy overlay without `discoveredReadsetBindings` must still deserialize cleanly!
-        let legacy_path = write_recorded_initial_quote_overlay(&tmp_dir, &snap).expect("legacy");
-        let legacy_loaded = load_recorded_initial_quote_overlay(&legacy_path).expect("load legacy");
-        assert!(legacy_loaded.discovered_readset_bindings.is_empty());
-        let _ = fs::remove_dir_all(&tmp_dir);
     }
 
     #[test]
@@ -21626,7 +20545,6 @@ mod tests {
         let quoter = ProductionL0EdgeQuoter::new(
             Arc::clone(&revm_core),
             false,
-            &BTreeMap::new(),
             Some(Arc::clone(&leg_session)),
             exec,
             owner,
@@ -21687,7 +20605,6 @@ mod tests {
         let quoter_remote = ProductionL0EdgeQuoter::new(
             Arc::clone(&revm_core),
             false,
-            &BTreeMap::new(),
             Some(Arc::clone(&leg_session)),
             exec,
             owner,
@@ -22876,9 +21793,7 @@ mod tests {
             dynamic_readset_state: None,
             live_loopback_rpc: None,
             live_mdbx_state_db: None,
-            replay_logs_by_block: BTreeMap::new(),
-            replay_deltas_by_block: BTreeMap::new(),
-            offline_headers_by_hash: HashMap::new(),
+            historical_state_db: None,
             probe_manager: None,
             committed_enum_table: None,
             pending_enum_table: None,
@@ -22889,10 +21804,9 @@ mod tests {
             p5_incremental_enum_rebuilds_total: 0,
             p5_full_enum_rebuilds_total: 0,
             telemetry,
-            tape_recorder: None,
-            tape_logs_writer: None,
             last_cutover_segments: None,
             first_block_ready_gate: None,
+            committed_head_gate: None,
         };
 
         let assert_bit_identical_to_full = |label: &str, tbl: &UnifiedEnumTable, snap: &BlockSnapshot| {
@@ -24028,7 +22942,6 @@ mod tests {
             let quoter = ProductionL0EdgeQuoter::new(
                 Arc::clone(&revm_core),
                 false,
-                &BTreeMap::new(),
                 Some(Arc::clone(&leg_session)),
                 exec,
                 owner_in,
@@ -24521,9 +23434,7 @@ mod tests {
             }),
             live_loopback_rpc: None,
             live_mdbx_state_db: None,
-            replay_logs_by_block: BTreeMap::new(),
-            replay_deltas_by_block: BTreeMap::new(),
-            offline_headers_by_hash: HashMap::new(),
+            historical_state_db: None,
             probe_manager: None,
             committed_enum_table: None,
             pending_enum_table: None,
@@ -24534,10 +23445,9 @@ mod tests {
             p5_incremental_enum_rebuilds_total: 0,
             p5_full_enum_rebuilds_total: 0,
             telemetry,
-            tape_recorder: None,
-            tape_logs_writer: None,
             last_cutover_segments: None,
             first_block_ready_gate: None,
+            committed_head_gate: None,
         }
         .with_r2_address_index(Arc::clone(&shared_r2_idx));
 
@@ -24845,9 +23755,7 @@ mod tests {
             dynamic_readset_state: None,
             live_loopback_rpc: None,
             live_mdbx_state_db: None,
-            replay_logs_by_block: BTreeMap::new(),
-            replay_deltas_by_block: BTreeMap::new(),
-            offline_headers_by_hash: HashMap::new(),
+            historical_state_db: None,
             probe_manager: None,
             committed_enum_table: None,
             pending_enum_table: None,
@@ -24858,10 +23766,9 @@ mod tests {
             p5_incremental_enum_rebuilds_total: 0,
             p5_full_enum_rebuilds_total: 0,
             telemetry,
-            tape_recorder: None,
-            tape_logs_writer: None,
             last_cutover_segments: None,
             first_block_ready_gate: None,
+            committed_head_gate: None,
         }
         .with_live_head_reconciler_reader(
             Arc::clone(&live_sink),
@@ -25349,9 +24256,7 @@ mod tests {
             dynamic_readset_state: None,
             live_loopback_rpc: None,
             live_mdbx_state_db: None,
-            replay_logs_by_block: BTreeMap::new(),
-            replay_deltas_by_block: BTreeMap::new(),
-            offline_headers_by_hash: HashMap::new(),
+            historical_state_db: None,
             probe_manager: None,
             committed_enum_table: None,
             pending_enum_table: None,
@@ -25362,10 +24267,9 @@ mod tests {
             p5_incremental_enum_rebuilds_total: 0,
             p5_full_enum_rebuilds_total: 0,
             telemetry,
-            tape_recorder: None,
-            tape_logs_writer: None,
             last_cutover_segments: None,
             first_block_ready_gate: None,
+            committed_head_gate: None,
         }
         .with_live_head_reconciler_reader(
             Arc::clone(&live_sink),
@@ -25508,9 +24412,7 @@ mod tests {
             dynamic_readset_state: None,
             live_loopback_rpc: None,
             live_mdbx_state_db: None,
-            replay_logs_by_block: BTreeMap::new(),
-            replay_deltas_by_block: BTreeMap::new(),
-            offline_headers_by_hash: HashMap::new(),
+            historical_state_db: None,
             probe_manager: None,
             committed_enum_table: None,
             pending_enum_table: None,
@@ -25521,10 +24423,9 @@ mod tests {
             p5_incremental_enum_rebuilds_total: 0,
             p5_full_enum_rebuilds_total: 0,
             telemetry: Arc::clone(&boot.telemetry),
-            tape_recorder: None,
-            tape_logs_writer: None,
             last_cutover_segments: None,
             first_block_ready_gate: None,
+            committed_head_gate: None,
         }
         .with_shared_head_block(Arc::clone(&boot.shared_head_block));
 
@@ -26406,6 +25307,7 @@ mod tests {
             snapshots: Arc::new(BlockSnapshotStore::new(init_snap)),
             shared_head_block: Arc::new(AtomicU64::new(26_738_050)),
             shared_mev_blocker_ws_sender: Arc::new(RwLock::new(None)),
+            input_journal: None,
             telemetry,
             ready_report: ReadyBootstrapReport {
                 topology: Arc::clone(&static_topology),
@@ -26969,6 +25871,7 @@ mod tests {
             snapshots: Arc::new(BlockSnapshotStore::new(Arc::clone(&init_snap))),
             shared_head_block: Arc::new(AtomicU64::new(26_738_051)),
             shared_mev_blocker_ws_sender: Arc::new(RwLock::new(None)),
+            input_journal: None,
             telemetry: Arc::clone(&telemetry),
             ready_report: ReadyBootstrapReport {
                 topology: Arc::clone(&static_topology),
@@ -27200,9 +26103,7 @@ mod tests {
             }),
             live_loopback_rpc: None,
             live_mdbx_state_db: None,
-            replay_logs_by_block: BTreeMap::new(),
-            replay_deltas_by_block: BTreeMap::new(),
-            offline_headers_by_hash: HashMap::new(),
+            historical_state_db: None,
             probe_manager: None,
             committed_enum_table: None,
             pending_enum_table: None,
@@ -27213,10 +26114,9 @@ mod tests {
             p5_incremental_enum_rebuilds_total: 0,
             p5_full_enum_rebuilds_total: 0,
             telemetry,
-            tape_recorder: None,
-            tape_logs_writer: None,
             last_cutover_segments: None,
             first_block_ready_gate: None,
+            committed_head_gate: None,
         }
         .with_r2_address_index(Arc::clone(&shared_r2_idx));
 
@@ -27426,7 +26326,6 @@ mod tests {
         let quoter = ProductionL0EdgeQuoter::new(
             Arc::clone(&revm_core),
             false,
-            &BTreeMap::new(),
             Some(Arc::clone(&leg_session)),
             exec,
             owner,
@@ -27790,7 +26689,6 @@ mod tests {
         let quoter = ProductionL0EdgeQuoter::new(
             Arc::clone(&revm_core),
             true,
-            &BTreeMap::new(),
             Some(Arc::clone(&leg_session)),
             exec,
             owner,
@@ -28034,5 +26932,327 @@ mod tests {
             vec![1],
             "post-Step-1 tip refresh MUST advance effective_parent_hash before Step 3 (0 stale_tip retries)"
         );
+    }
+
+    #[test]
+    fn cut1_replay_first_block_l0_cache_roundtrip_key_invalidation_and_corrupt_tolerance() {
+        let dir = std::env::temp_dir().join(format!(
+            "mev_bin_cut1_l0_cache_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let parent_hash = B256::repeat_byte(0x44);
+        let parent_block = 26_800_000u64;
+        let ref_weth = U256::from(PRODUCTION_REFERENCE_WETH_INPUT_WEI);
+
+        let k_base = compute_replay_l0_cache_key(
+            parent_hash,
+            "abc1234",
+            "rel-sha",
+            "ready-sha",
+            "cfg-sha",
+            ref_weth,
+        );
+        // Changing ANY input dimension MUST invalidate the cache key!
+        assert_ne!(
+            k_base,
+            compute_replay_l0_cache_key(
+                B256::repeat_byte(0x45),
+                "abc1234",
+                "rel-sha",
+                "ready-sha",
+                "cfg-sha",
+                ref_weth,
+            )
+        );
+        assert_ne!(
+            k_base,
+            compute_replay_l0_cache_key(
+                parent_hash,
+                "def5678",
+                "rel-sha",
+                "ready-sha",
+                "cfg-sha",
+                ref_weth,
+            )
+        );
+        assert_ne!(
+            k_base,
+            compute_replay_l0_cache_key(
+                parent_hash,
+                "abc1234",
+                "rel-sha-2",
+                "ready-sha",
+                "cfg-sha",
+                ref_weth,
+            )
+        );
+        assert_ne!(
+            k_base,
+            compute_replay_l0_cache_key(
+                parent_hash,
+                "abc1234",
+                "rel-sha",
+                "ready-sha-2",
+                "cfg-sha",
+                ref_weth,
+            )
+        );
+        assert_ne!(
+            k_base,
+            compute_replay_l0_cache_key(
+                parent_hash,
+                "abc1234",
+                "rel-sha",
+                "ready-sha",
+                "cfg-sha-2",
+                ref_weth,
+            )
+        );
+
+        let tok: Address = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+            .parse()
+            .expect("usdc");
+        let pool: Address = "0x1111111111111111111111111111111111111111"
+            .parse()
+            .expect("pool");
+        let oracle: Address = "0x2222222222222222222222222222222222222222"
+            .parse()
+            .expect("oracle");
+
+        let entry = ReplayFirstBlockL0Cache {
+            schema_version: REPLAY_FIRST_BLOCK_L0_CACHE_SCHEMA_VERSION,
+            parent_block,
+            parent_hash,
+            quote_map: BTreeMap::from([(
+                "edge-1".to_string(),
+                EdgeQuoteEntry {
+                    amount_in_raw: U256::from(20_000_000_000_000_000u128),
+                    amount_out_raw: U256::from(60_000_000u64),
+                },
+            )]),
+            quote_gas_used: BTreeMap::from([("edge-1".to_string(), 145_000u64)]),
+            disabled_edge_ids: BTreeSet::from(["edge-disabled".to_string()]),
+            token_to_weth_ratios: vec![(tok, "1000000000000000000".to_string(), "3000000000".to_string())],
+            raw_readsets: vec![SerializableRawEdgeReadSet {
+                edge_id: "edge-1".to_string(),
+                pool_address: pool,
+                token_in: WETH_ADDRESS,
+                token_out: tok,
+                witnessed_contracts: BTreeSet::from([oracle]),
+            }],
+            erc20_balance_slots: vec![(tok, pool, tok, U256::from(9u64))],
+            hops_executed: 3,
+            propagated_token_count: 12,
+        };
+
+        let cache_file = write_replay_first_block_l0_cache(&dir, &k_base, &entry)
+            .expect("write ReplayFirstBlockL0Cache");
+        assert!(cache_file.is_file());
+
+        let loaded = try_load_replay_first_block_l0_cache(&dir, &k_base, parent_block, parent_hash)
+            .expect("cache hit must deserialize losslessly");
+        assert_eq!(loaded.quote_map.len(), 1);
+        assert_eq!(loaded.quote_gas_used.get("edge-1"), Some(&145_000));
+        assert!(loaded.disabled_edge_ids.contains("edge-disabled"));
+        assert_eq!(loaded.raw_readsets.len(), 1);
+        assert!(loaded.raw_readsets[0].witnessed_contracts.contains(&oracle));
+        assert_eq!(
+            loaded.erc20_balance_slots,
+            vec![(tok, pool, tok, U256::from(9u64))]
+        );
+        assert_eq!(loaded.hops_executed, 3);
+
+        // Wrong parent block or parent hash must miss cleanly.
+        assert!(try_load_replay_first_block_l0_cache(&dir, &k_base, parent_block + 1, parent_hash).is_none());
+        assert!(try_load_replay_first_block_l0_cache(&dir, &k_base, parent_block, B256::repeat_byte(0x99)).is_none());
+
+        // Corrupt cache file must return None (deletable pure cache, never fails replay).
+        fs::write(&cache_file, b"not-valid-gzip-data").expect("corrupt cache");
+        assert!(try_load_replay_first_block_l0_cache(&dir, &k_base, parent_block, parent_hash).is_none());
+
+        // `compute_replay_l0_config_hash` MUST be identical across `--mode deterministic` and
+        // `--mode wall-1x` (and different `--max-blocks` / `--out-dir`), while invalidating when
+        // L0-affecting fields (`--botvm-address` / `--max-hops`) change!
+        let j_path = dir.join("dummy.zst");
+        fs::create_dir_all(&dir).expect("mkdir");
+        let ij = AsyncInputJournalWriter::open_default(
+            &j_path,
+            InputJournalHeader::new(
+                "l0-cache-mode-parity",
+                1,
+                "abc1234",
+                "0".repeat(64),
+                "1".repeat(64),
+                "2".repeat(64),
+                1_766_620_000_000,
+                &[],
+                Vec::new(),
+            ),
+        )
+        .expect("open dummy journal");
+        ij.flush_and_close().expect("close dummy journal");
+
+        let parse_replay = |extra: &[&str]| {
+            let mut argv = vec![
+                "mev-searcher",
+                "replay",
+                "--input-journal",
+                j_path.to_str().expect("utf8"),
+                "--out-dir",
+                dir.to_str().expect("utf8"),
+            ];
+            argv.extend_from_slice(extra);
+            let cli = Cli::try_parse_from(argv).expect("parse replay");
+            let Command::Replay(args) = cli.command else {
+                panic!("expected replay");
+            };
+            resolve_replay_config(&args, &MapEnv::default()).expect("resolve replay")
+        };
+        let cfg_det = parse_replay(&["--mode", "deterministic", "--max-blocks", "25"]);
+        let cfg_w1x = parse_replay(&["--mode", "wall-1x", "--max-blocks", "3"]);
+        let cfg_hops = parse_replay(&["--mode", "deterministic", "--max-hops", "4"]);
+        let boot_det = bootstrap_ready_and_telemetry_with_env(
+            &cfg_det,
+            &SealedStage0ReadyProvider,
+            &WorkspaceSelectorVmProvider,
+            &MapEnv::default(),
+        )
+        .expect("boot det");
+        assert_eq!(
+            compute_replay_l0_config_hash(&cfg_det, &boot_det, ref_weth),
+            compute_replay_l0_config_hash(&cfg_w1x, &boot_det, ref_weth),
+            "deterministic and wall-1x replays MUST share the exact same L0 cold-start cache key"
+        );
+        assert_ne!(
+            compute_replay_l0_config_hash(&cfg_det, &boot_det, ref_weth),
+            compute_replay_l0_config_hash(&cfg_hops, &boot_det, ref_weth),
+            "changing max_hops MUST invalidate the L0 cold-start cache key"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cut1_live_bootstrap_opens_input_journal_with_scrubbed_endpoints_and_disables_legacy_orderflow_journal() {
+        let dir = std::env::temp_dir().join(format!(
+            "mev_bin_cut1_live_ij_boot_{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let env = MapEnv::default()
+            .with("MEV_EXPECTED_RELEASE_SHA256", "a".repeat(64))
+            .with(
+                "SEARCHER_BUILDER_STATE_STREAM_URLS",
+                "wss://us-rpc.bombora.build/ws?api_key=TOP_SECRET_TOKEN",
+            )
+            .with("SEARCHER_BOMBORA_STATE_STREAM_API_KEY", "Bearer SUPER_SECRET");
+        let cli = Cli::try_parse_from([
+            "mev-searcher",
+            "live",
+            "--dry-run",
+            "--run-dir",
+            dir.to_str().expect("utf8"),
+        ])
+        .expect("parse live cli");
+        let Command::Live(args) = cli.command else {
+            panic!("expected live command");
+        };
+        let cfg = resolve_live_config(&args, &env).expect("resolve live config");
+
+        struct StubLiveReadyProvider;
+        impl ReadyTopologyProvider for StubLiveReadyProvider {
+            fn load(&self, cfg: &ResolvedRuntimeConfig) -> Result<ReadyBootstrapReport, String> {
+                Ok(ReadyBootstrapReport {
+                    topology: StaticTopology::build(
+                        cfg.chain_id,
+                        "6cb19adf4c6e90dd8ce0083ad5b31544f35e33c898246c439a39e573f7522167",
+                        B256::repeat_byte(0x11),
+                        Vec::new(),
+                    ),
+                    loaded_runtime: None,
+                    identity: JournalRunIdentity {
+                        release_commit: "729c7db18cdd87782a9bab4267bd07263314796a".to_string(),
+                        l0_pricing_kernel_id: "8f34954d28ee247378cf225a7420c31b8d109a5d801cbe07c59811f8d1ae4562".to_string(),
+                        l1_family_fingerprint: "6cb19adf4c6e90dd8ce0083ad5b31544f35e33c898246c439a39e573f7522167".to_string(),
+                        runtime_input_edge_sha256: "f6cc3ed070b7b8de72e09330cc8ebc63b5e09c03a2b62ec80fab5ff7e7914930".to_string(),
+                        botvm_address: format!("{:#x}", cfg.safety_config.executor_address),
+                        botvm_code_hash: "0x1a62607778fe3c1c1af0a32626e39ed53d7141cc3cae1554f0fe6a835003c914".to_string(),
+                    },
+                    package_root: None,
+                    expected_edge_rows: 0,
+                    admitted_edge_count: 0,
+                    standby_edge_count: 0,
+                    verified_call_target_count: 0,
+                    funding_token_count: 0,
+                    claim_rows: 0,
+                    anchor_block: 26_800_000,
+                    cutoff_hash: B256::repeat_byte(0x22),
+                    active_selectors: Vec::new(),
+                    verified_files: Vec::new(),
+                    verified_release_file_count: 0,
+                    ready_load_elapsed_ms: 0,
+                })
+            }
+        }
+
+        let boot = bootstrap_ready_and_telemetry_with_env(
+            &cfg,
+            &StubLiveReadyProvider,
+            &WorkspaceSelectorVmProvider,
+            &env,
+        )
+        .expect("bootstrap live with InputJournal");
+
+        let ij = boot
+            .input_journal
+            .as_ref()
+            .expect("Live bootstrap MUST open AsyncInputJournalWriter");
+        ij.flush_and_close().expect("flush_and_close InputJournal");
+        boot.telemetry
+            .execute_ordered_shutdown(false)
+            .expect("ordered shutdown");
+
+        assert!(
+            !dir.join("orderflow-journal").exists(),
+            "Cut 1 Item 1: legacy orderflow-journal/ must NOT be written"
+        );
+        let ij_path = dir.join(mev_contracts::INPUT_JOURNAL_FILENAME);
+        assert!(ij_path.is_file(), "input-journal.zst must exist");
+
+        let peek = mev_contracts::InputJournalReader::peek_metadata(&ij_path)
+            .expect("peek input-journal.zst metadata");
+        assert_eq!(peek.header.run_id, cfg.run_id);
+        assert_eq!(peek.header.chain_id, 1);
+        assert_eq!(peek.header.release_sha256, "a".repeat(64));
+        assert!(!peek.header.config_hash.is_empty());
+        assert!(!peek.header.ready_dir_hash.is_empty());
+        assert_eq!(peek.header.state_stream_endpoints.len(), 1);
+        assert_eq!(
+            peek.header.state_stream_endpoints[0].scrubbed_ws_url,
+            "wss://us-rpc.bombora.build"
+        );
+        let header_json = serde_json::to_string(&peek.header).expect("serialize header");
+        assert!(
+            !header_json.contains("TOP_SECRET_TOKEN") && !header_json.contains("SUPER_SECRET"),
+            "InputJournalHeader must NEVER leak secrets: {header_json}"
+        );
+
+        let manifest = mev_core::telemetry::verify_run_artifacts_manifest(&dir)
+            .expect("manifest must verify cleanly with input-journal.zst and without legacy orderflow-journal");
+        assert!(!manifest.had_gap);
+        assert!(manifest.orderflow_journal.clean);
+        assert!(
+            manifest
+                .required_artifacts
+                .contains(&mev_contracts::INPUT_JOURNAL_FILENAME.to_string()),
+            "required_artifacts={:?}",
+            manifest.required_artifacts
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

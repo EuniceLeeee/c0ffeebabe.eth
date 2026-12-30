@@ -32,7 +32,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use alloy_primitives::map::{AddressHashMap, B256HashMap, HashMap as FastHashMap};
-use mev_contracts::BlockHeaderSummary;
 use revm::bytecode::Bytecode;
 use revm::database::DatabaseRef;
 use revm::primitives::{keccak256, Address, Bytes, B256, KECCAK_EMPTY, U256};
@@ -40,10 +39,6 @@ use revm::state::AccountInfo;
 use signet_libmdbx::{Database, Environment, EnvironmentFlags, Mode, Ro, RoSync, TxSync, TxUnsync};
 
 use crate::exec_facts::CanonicalStateDiff;
-use crate::sqlite_fixture::{
-    write_recorded_sqlite_fixture, OfflineSqliteStateFixture, RecordedTapeAccountState,
-    RecordedTapeHeader, RecordedTapeStateDump, SqliteFixtureError,
-};
 
 type RoTxSync = TxSync<RoSync>;
 type RoTxUnsync = TxUnsync<Ro>;
@@ -75,7 +70,6 @@ pub const DEFAULT_L1_MAX_ACCOUNTS: usize = 65_536;
 pub const DEFAULT_L1_MAX_SLOTS: usize = 262_144;
 pub const DEFAULT_L1_MAX_BYTECODE_BYTES: usize = 64 * 1024 * 1024;
 pub const L1_NUM_SHARDS: usize = 16;
-pub const MAX_HISTORICAL_UNWIND_BLOCKS: usize = 64;
 
 // Process-wide immutable content-addressed bytecode cache bounds (Item #3)
 pub const IMMUTABLE_BYTECODE_CACHE_SHARDS: usize = 64;
@@ -91,6 +85,16 @@ pub const BLOCK_READ_CACHE_MAX_ACCOUNTS_PER_SHARD: usize =
     BLOCK_READ_CACHE_MAX_ACCOUNTS / BLOCK_READ_CACHE_SHARDS;
 pub const BLOCK_READ_CACHE_MAX_SLOTS_PER_SHARD: usize =
     BLOCK_READ_CACHE_MAX_SLOTS / BLOCK_READ_CACHE_SHARDS;
+
+// Larger strictly block-scoped cache bounds used ONLY for `HistoricalRpc` replay so a full
+// 178k-edge L0 cold-start block (>100k accounts, >1M slots) fits without HTTP eviction thrashing.
+// Still atomically dropped on every block advance.
+pub const BLOCK_READ_CACHE_HISTORICAL_MAX_ACCOUNTS: usize = 524_288;
+pub const BLOCK_READ_CACHE_HISTORICAL_MAX_SLOTS: usize = 4_194_304;
+pub const BLOCK_READ_CACHE_HISTORICAL_MAX_ACCOUNTS_PER_SHARD: usize =
+    BLOCK_READ_CACHE_HISTORICAL_MAX_ACCOUNTS / BLOCK_READ_CACHE_SHARDS;
+pub const BLOCK_READ_CACHE_HISTORICAL_MAX_SLOTS_PER_SHARD: usize =
+    BLOCK_READ_CACHE_HISTORICAL_MAX_SLOTS / BLOCK_READ_CACHE_SHARDS;
 
 // ---------------------------------------------------------------------------
 // Process-Wide Immutable Content-Addressed Bytecode Cache (Item #3)
@@ -360,18 +364,20 @@ fn block_storage_shard_idx(addr: Address, slot: U256) -> usize {
 }
 
 /// Strictly block-scoped 64-shard read-through cache for immutable persisted `DirectMdbxTip`
-/// state, keyed by `(db_instance_id, block_hash, meta_txnid)`.
+/// and `HistoricalRpc` state, keyed by `(db_instance_id, block_hash, meta_txnid)`.
 ///
 /// Coherence invariants:
-/// - ONLY populated and read for `VerifiedReadMode::DirectMdbxTip` with non-zero `block_hash`,
-///   matching `db_instance_id`, and matching `meta_txnid` (enforced in Release mode).
-/// - NEVER mixed with `MdbxPlusTipDelta`, `MdbxWithUnwind`, or `L0Overlay` mutations.
+/// - ONLY populated and read for `VerifiedReadMode::DirectMdbxTip` or
+///   `VerifiedReadMode::HistoricalRpc` with non-zero `block_hash`, matching `db_instance_id`,
+///   and matching `meta_txnid` (or `block_number` for `HistoricalRpc`, enforced in Release mode).
+/// - NEVER mixed with `L0Overlay` mutations or `VerifiedSeedOnly`.
 /// - Atomically replaced with a brand-new empty `Arc<BlockReadCache>` on every block advance
-///   or same-height reorg (`tip_hash` change), immediately dropping the previous block's cache.
+///   or same-height reorg (`block_hash` change), immediately dropping the previous block's cache.
 pub struct BlockReadCache {
     db_instance_id: u64,
     block_hash: B256,
     meta_txnid: u64,
+    is_historical_rpc: bool,
     accounts: [PaddedBlockAccountShard; BLOCK_READ_CACHE_SHARDS],
     storages: [PaddedBlockStorageShard; BLOCK_READ_CACHE_SHARDS],
     max_accounts_per_shard: usize,
@@ -391,6 +397,22 @@ impl BlockReadCache {
             BLOCK_READ_CACHE_MAX_ACCOUNTS_PER_SHARD,
             BLOCK_READ_CACHE_MAX_SLOTS_PER_SHARD,
         )
+    }
+
+    pub fn new_historical_for_instance(
+        db_instance_id: u64,
+        block_hash: B256,
+        block_number: u64,
+    ) -> Self {
+        let mut cache = Self::with_bounds_for_instance(
+            db_instance_id,
+            block_hash,
+            block_number,
+            BLOCK_READ_CACHE_HISTORICAL_MAX_ACCOUNTS_PER_SHARD,
+            BLOCK_READ_CACHE_HISTORICAL_MAX_SLOTS_PER_SHARD,
+        );
+        cache.is_historical_rpc = true;
+        cache
     }
 
     pub fn with_bounds(
@@ -419,6 +441,7 @@ impl BlockReadCache {
             db_instance_id,
             block_hash,
             meta_txnid,
+            is_historical_rpc: false,
             accounts: std::array::from_fn(|_| PaddedBlockAccountShard::default()),
             storages: std::array::from_fn(|_| PaddedBlockStorageShard::default()),
             max_accounts_per_shard: max_accounts_per_shard.max(1),
@@ -439,6 +462,16 @@ impl BlockReadCache {
     #[inline]
     pub fn meta_txnid(&self) -> u64 {
         self.meta_txnid
+    }
+
+    #[inline]
+    pub fn max_accounts_per_shard(&self) -> usize {
+        self.max_accounts_per_shard
+    }
+
+    #[inline]
+    pub fn max_slots_per_shard(&self) -> usize {
+        self.max_slots_per_shard
     }
 
     #[inline]
@@ -2937,6 +2970,7 @@ impl<'a> MdbxBatchTx<'a> {
     pub fn meta_txnid(&self) -> u64 {
         self.meta_txnid
     }
+
     #[inline]
     pub fn read_account(&self, address: Address) -> Result<Option<RethAccount>, StateDbError> {
         match &self.inner {
@@ -3484,170 +3518,98 @@ impl L0Overlay {
     }
 }
 
-/// Verified single-block post-state diff bridging `parent_hash -> block_hash`.
-#[derive(Debug, Clone)]
-pub struct VerifiedBlockDelta {
-    pub block_number: u64,
-    pub block_hash: B256,
-    pub parent_hash: B256,
-    /// Post-state accounts modified or destroyed (`None` = deleted/selfdestructed).
-    pub accounts: HashMap<Address, Option<AccountInfo>>,
-    /// Post-state storage slots modified in this block.
-    pub storages: HashMap<(Address, U256), U256>,
-    /// Newly deployed bytecodes in this block.
-    pub bytecodes: HashMap<B256, Bytecode>,
-}
+// ---------------------------------------------------------------------------
+// Unified Historical State Reader (`StateAt(N-1)` via local Reth JSON-RPC)
+// ---------------------------------------------------------------------------
 
-/// Verified contiguous delta chain bridging `base_block_hash (MDBX tip) -> head_block_hash`.
-#[derive(Debug, Clone)]
-pub struct TipDeltaOverlay {
-    pub base_block_number: u64,
-    pub base_block_hash: B256,
-    pub head_block_number: u64,
-    pub head_block_hash: B256,
-    /// Flattened post-state across `base+1 ..= head`.
-    pub accounts: HashMap<Address, Option<AccountInfo>>,
-    pub storages: HashMap<(Address, U256), U256>,
-    pub bytecodes: HashMap<B256, Bytecode>,
-    pub block_hashes: HashMap<u64, B256>,
-}
-
-impl TipDeltaOverlay {
-    /// Validate hash chain continuity (`base_hash -> deltas[0] -> ... -> deltas[last]`)
-    /// and flatten into an O(1) lookup overlay.
-    pub fn from_verified_chain(
-        base_block_number: u64,
-        base_block_hash: B256,
-        deltas: &[VerifiedBlockDelta],
-    ) -> Result<Self, StateDbError> {
-        if deltas.is_empty() {
-            return Err(StateDbError::DecodeError("empty tip delta chain".into()));
-        }
-        let mut expected_parent = base_block_hash;
-        let mut expected_num = base_block_number + 1;
-        let mut accounts = HashMap::new();
-        let mut storages = HashMap::new();
-        let mut bytecodes = HashMap::new();
-        let mut block_hashes = HashMap::new();
-        block_hashes.insert(base_block_number, base_block_hash);
-
-        for d in deltas {
-            if d.parent_hash != expected_parent || d.block_number != expected_num {
-                return Err(StateDbError::StaleTip {
-                    requested_hash: d.block_hash,
-                    mdbx_persisted_block: base_block_number,
-                    tip_delta_head: Some(expected_parent),
-                });
-            }
-            for (addr, info) in &d.accounts {
-                accounts.insert(*addr, info.clone());
-            }
-            for (k, v) in &d.storages {
-                storages.insert(*k, *v);
-            }
-            for (h, c) in &d.bytecodes {
-                bytecodes.insert(*h, c.clone());
-            }
-            block_hashes.insert(d.block_number, d.block_hash);
-            expected_parent = d.block_hash;
-            expected_num += 1;
-        }
-
-        let last = deltas.last().unwrap();
-        Ok(Self {
-            base_block_number,
-            base_block_hash,
-            head_block_number: last.block_number,
-            head_block_hash: last.block_hash,
-            accounts,
-            storages,
-            bytecodes,
-            block_hashes,
-        })
-    }
-}
-
-/// Partial pre-block account patch for hash-verified historical unwind (`MdbxWithUnwind`).
+/// Point-in-time Ethereum account state returned by [`HistoricalStateReader::read_account`].
 ///
-/// - `deleted == true`: account did NOT exist prior to the block (`basic_ref -> None`, `storage_ref -> 0`).
-/// - `deleted == false`: merge any `Some(...)` fields over the MDBX base account so unchanged
-///   fields (especially large contract `code_hash`) stay untouched without shipping 24 KB of bytecode!
-///   Setting `code = Some(Bytecode::default())` / `code_hash = Some(KECCAK_EMPTY)` explicitly clears
-///   code back to empty (e.g., if an EOA gained EIP-7702 delegation in that block).
-#[derive(Debug, Clone, Default)]
-pub struct PreAccountPatch {
-    pub deleted: bool,
-    pub balance: Option<U256>,
-    pub nonce: Option<u64>,
-    pub code: Option<Bytecode>,
-    pub code_hash: Option<B256>,
+/// Includes optional raw deployed `code` bytes fetched alongside `nonce` and `balance` (e.g., via
+/// `eth_getTransactionCount` + `eth_getBalance` + `eth_getCode` at an explicit historical block).
+/// When `code` is non-empty, [`StateDb`] computes `keccak256(&code)` if `code_hash` is not already
+/// populated and inserts the analyzed [`Bytecode`] directly into [`global_immutable_bytecode_cache`]
+/// so subsequent `code_by_hash_ref` calls hit in O(1) with ZERO extra RPCs!
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HistoricalAccountState {
+    pub nonce: u64,
+    pub balance: U256,
+    pub code_hash: B256,
+    pub code: Option<Bytes>,
 }
 
-impl PreAccountPatch {
-    /// Merge a newer block's pre-state patch into an older block's pre-state patch
-    /// (oldest-wins per field).
-    pub fn merge_newer(&mut self, newer: &PreAccountPatch) {
-        if self.deleted || newer.deleted {
-            return;
+impl HistoricalAccountState {
+    /// Construct an account state from `(nonce, balance, raw_code)` computing `code_hash` cleanly.
+    pub fn from_parts(nonce: u64, balance: U256, raw_code: Bytes) -> Self {
+        if raw_code.is_empty() {
+            Self {
+                nonce,
+                balance,
+                code_hash: KECCAK_EMPTY,
+                code: None,
+            }
+        } else {
+            let code_hash = keccak256(raw_code.as_ref());
+            Self {
+                nonce,
+                balance,
+                code_hash,
+                code: Some(raw_code),
+            }
         }
-        if self.balance.is_none() {
-            self.balance = newer.balance;
-        }
-        if self.nonce.is_none() {
-            self.nonce = newer.nonce;
-        }
-        if self.code.is_none() && self.code_hash.is_none() {
-            self.code = newer.code.clone();
-            self.code_hash = newer.code_hash;
-        } else if self.code.is_none() && self.code_hash == newer.code_hash {
-            self.code = newer.code.clone();
-        }
-    }
-
-    #[inline]
-    pub fn is_complete(&self) -> bool {
-        self.deleted
-            || (self.balance.is_some()
-                && self.nonce.is_some()
-                && (self.code.is_some() || self.code_hash.is_some()))
     }
 }
 
-/// Per-block pre-state diff enabling hash-verified historical unwind from `block_hash -> parent_hash`.
-#[derive(Debug, Clone)]
-pub struct BlockPrestateUnwind {
-    pub block_number: u64,
-    pub block_hash: B256,
-    pub parent_hash: B256,
-    /// Per-account pre-block patches (`deleted: true` means account did not exist before `block_number`).
-    pub pre_accounts: HashMap<Address, PreAccountPatch>,
-    /// Pre-block storage values (`U256::ZERO` for slots newly written in `block_number`).
-    pub pre_storages: HashMap<(Address, U256), U256>,
-    /// Optional pre-block bytecodes (for selfdestructed/replaced accounts if any).
-    pub pre_bytecodes: HashMap<B256, Bytecode>,
-}
+/// Synchronous historical state reader injected into [`StateDb`] for `StateAt(N-1)` replay
+/// against a local Reth node (JSON-RPC / IPC).
+///
+/// Implementations MUST be thread-safe (`Send + Sync`) and safe to call from `HOT_POOL` /
+/// `BULK_POOL` / rayon worker threads (never panicking on nested Tokio runtimes).
+pub trait HistoricalStateReader: Send + Sync {
+    /// Resolve a canonical block hash to its exact block number (returning `Ok(None)` if the
+    /// block hash is unknown or unavailable on the backing node).
+    fn resolve_block_number(&self, block_hash: B256) -> Result<Option<u64>, String>;
 
-/// Composed oldest-wins pre-state overlay unwinding MDBX from `mdbx_tip` back to `target_block`.
-#[derive(Debug, Clone)]
-pub struct UnwindOverlay {
-    pub target_block_number: u64,
-    pub target_block_hash: B256,
-    pub mdbx_tip_block_number: u64,
-    pub mdbx_tip_block_hash: B256,
-    pub accounts: HashMap<Address, PreAccountPatch>,
-    pub storages: HashMap<(Address, U256), U256>,
-    pub bytecodes: HashMap<B256, Bytecode>,
-    pub block_hashes: HashMap<u64, B256>,
-}
+    /// Read full point-in-time account state (`nonce`, `balance`, `code_hash`, and deployed `code`
+    /// bytes when non-empty) at `(block_number, block_hash)`.
+    ///
+    /// Returning `Ok(None)` indicates an empty / non-existent account (`nonce == 0`, `balance == 0`,
+    /// empty code). Returning `Some(HistoricalAccountState { code: Some(bytes), .. })` populates
+    /// the global immutable bytecode cache on read so `code_by_hash_ref` requires zero extra RPCs.
+    fn read_account(
+        &self,
+        block_number: u64,
+        block_hash: B256,
+        address: Address,
+    ) -> Result<Option<HistoricalAccountState>, String>;
 
-#[derive(Default)]
-struct HistoricalUnwindChain {
-    /// Bounded (max `MAX_HISTORICAL_UNWIND_BLOCKS = 64`) per-block pre-state unwinds keyed by `block_hash`.
-    by_hash: HashMap<B256, BlockPrestateUnwind>,
-    /// `(block_number, block_hash)` pairs for deterministic eviction of oldest blocks beyond 64.
-    entries: Vec<(u64, B256)>,
-    /// O(1) cache of composed overlays keyed by `(requested_hash, meta_txnid)`.
-    composed_cache: HashMap<(B256, u64), Arc<UnwindOverlay>>,
+    /// Read a single storage slot `(address, slot)` at `(block_number, block_hash)`.
+    fn read_storage(
+        &self,
+        block_number: u64,
+        block_hash: B256,
+        address: Address,
+        slot: U256,
+    ) -> Result<U256, String>;
+
+    /// Read raw contract bytecode at `(block_number, block_hash, address)` (e.g., `eth_getCode`).
+    ///
+    /// Used when an explicit code lookup by address is needed outside `read_account`.
+    fn read_code_at_address(
+        &self,
+        block_number: u64,
+        block_hash: B256,
+        address: Address,
+    ) -> Result<Bytes, String>;
+
+    /// Optional fallback for content-addressed bytecode lookup when `code_by_hash_ref` misses
+    /// the global immutable bytecode cache (for example, if a caller asks for a code hash without
+    /// first calling `basic_ref` on its account). Default implementation returns `Ok(None)`.
+    fn read_code_by_hash(&self, _code_hash: B256) -> Result<Option<Bytes>, String> {
+        Ok(None)
+    }
+
+    /// Read canonical `block_hash` for `block_number` (used for EVM `BLOCKHASH(n)`).
+    fn read_block_hash(&self, block_number: u64) -> Result<B256, String>;
 }
 
 #[derive(Debug, Clone)]
@@ -3728,8 +3690,6 @@ fn current_metrics_shard_idx() -> usize {
 struct PaddedMetricsShard {
     l0_hits: AtomicU64,
     l1_hits: AtomicU64,
-    tip_delta_hits: AtomicU64,
-    unwind_hits: AtomicU64,
     l2_mdbx_reads: AtomicU64,
     l2_bytecode_reads: AtomicU64,
 }
@@ -3738,8 +3698,6 @@ struct PaddedMetricsShard {
 pub struct StateDbMetrics {
     pub l0_hits: CachePaddedAtomicU64,
     pub l1_hits: CachePaddedAtomicU64,
-    pub tip_delta_hits: CachePaddedAtomicU64,
-    pub unwind_hits: CachePaddedAtomicU64,
     pub l2_mdbx_reads: CachePaddedAtomicU64,
     pub l2_bytecode_reads: CachePaddedAtomicU64,
     pub stale_tip_rejects: CachePaddedAtomicU64,
@@ -3761,20 +3719,6 @@ impl StateDbMetrics {
     pub fn inc_l1_hit(&self) {
         self.shards[current_metrics_shard_idx()]
             .l1_hits
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub fn inc_tip_delta_hit(&self) {
-        self.shards[current_metrics_shard_idx()]
-            .tip_delta_hits
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    #[inline]
-    pub fn inc_unwind_hit(&self) {
-        self.shards[current_metrics_shard_idx()]
-            .unwind_hits
             .fetch_add(1, Ordering::Relaxed);
     }
 
@@ -3811,24 +3755,6 @@ impl StateDbMetrics {
     }
 
     #[inline]
-    pub fn load_tip_delta_hits(&self) -> u64 {
-        let mut total = self.tip_delta_hits.load(Ordering::Relaxed);
-        for s in &self.shards {
-            total += s.tip_delta_hits.load(Ordering::Relaxed);
-        }
-        total
-    }
-
-    #[inline]
-    pub fn load_unwind_hits(&self) -> u64 {
-        let mut total = self.unwind_hits.load(Ordering::Relaxed);
-        for s in &self.shards {
-            total += s.unwind_hits.load(Ordering::Relaxed);
-        }
-        total
-    }
-
-    #[inline]
     pub fn load_l2_mdbx_reads(&self) -> u64 {
         let mut total = self.l2_mdbx_reads.load(Ordering::Relaxed);
         for s in &self.shards {
@@ -3851,8 +3777,6 @@ impl StateDbMetrics {
 pub struct StateDbMetricsSnapshot {
     pub l0_hits: u64,
     pub l1_hits: u64,
-    pub tip_delta_hits: u64,
-    pub unwind_hits: u64,
     pub l2_mdbx_reads: u64,
     pub l2_bytecode_reads: u64,
     pub stale_tip_rejects: u64,
@@ -3867,7 +3791,6 @@ struct L1Header {
     parent_number: u64,
     epoch: u64,
     block_hashes: HashMap<u64, B256>,
-    tip_delta: Option<Arc<TipDeltaOverlay>>,
 }
 
 #[derive(Default)]
@@ -3896,520 +3819,58 @@ fn storage_shard_idx(addr: Address, slot: U256) -> usize {
     ((addr.as_slice()[19] ^ slot_low) & 0x0f) as usize
 }
 
-/// Verified read strategy locked for the duration of one execution / batch.
+/// Verified read strategy locked for the duration of one execution / batch (`StateAt(N-1)`).
 #[derive(Debug, Clone)]
 pub enum VerifiedReadMode {
     /// MDBX is unmasked AND `HeaderNumbers[parent_hash] == persisted_tip` (or `CanonicalHeaders`),
     /// pinned to exact `meta_txnid` so concurrent Reth commits can never produce cross-block torn reads.
     DirectMdbxTip { mdbx_persisted_block: u64, meta_txnid: u64 },
-    /// MDBX is unmasked at `mdbx_tip` AND verified `Arc<TipDeltaOverlay>` bridges `mdbx_tip -> parent_hash`,
-    /// pinned to exact `meta_txnid` (immune to concurrent `set_block_head` mutations).
-    MdbxPlusTipDelta {
-        mdbx_persisted_block: u64,
-        meta_txnid: u64,
-        overlay: Arc<TipDeltaOverlay>,
-    },
-    /// MDBX is unmasked at `mdbx_tip` AND verified hash-chained `Arc<UnwindOverlay>` unwinds
-    /// `mdbx_tip -> parent_hash` (`requested_block < mdbx_tip`, depth <= 64), pinned to `meta_txnid`.
-    MdbxWithUnwind {
-        mdbx_persisted_block: u64,
-        meta_txnid: u64,
-        layout: StorageLayout,
-        overlay: Arc<UnwindOverlay>,
-    },
+    /// Historical block served by local Reth JSON-RPC/IPC via [`HistoricalStateReader`] + per-block
+    /// `BlockReadCache` bound to `(db_instance_id, block_hash, block_number)`.
+    HistoricalRpc { block_number: u64, block_hash: B256 },
     /// Verified complete L1 block seed for `parent_hash` (+ optional immutable MDBX `Bytecodes`).
     VerifiedSeedOnly,
-    /// Native read-only offline SQLite fixture pinned to exact `(block_number, block_hash)` (`C12.1`).
-    OfflineSqlite {
-        block_number: u64,
-        block_hash: B256,
-    },
 }
 
 impl VerifiedReadMode {
     #[inline]
     pub fn pinned_txnid(&self) -> Option<u64> {
         match self {
-            Self::DirectMdbxTip { meta_txnid, .. }
-            | Self::MdbxPlusTipDelta { meta_txnid, .. }
-            | Self::MdbxWithUnwind { meta_txnid, .. } => Some(*meta_txnid),
-            Self::VerifiedSeedOnly | Self::OfflineSqlite { .. } => None,
+            Self::DirectMdbxTip { meta_txnid, .. } => Some(*meta_txnid),
+            Self::HistoricalRpc { .. } | Self::VerifiedSeedOnly => None,
         }
     }
 }
 
 static NEXT_DB_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
-// ---------------------------------------------------------------------------
-// Native Offline SQLite Read-Only Backend & Opt-In Read-Through Tape Recorder (`C12.1`)
-// ---------------------------------------------------------------------------
-
-struct OfflineSqliteBackend {
-    fixture: Arc<OfflineSqliteStateFixture>,
-    /// Pre-indexed `block_hash -> block_number` populated ONCE at open/attach time for O(1)
-    /// `verify_tip_for_parent` without hitting SQLite per `view()` call.
-    hash_to_block: B256HashMap<u64>,
-    /// Pre-indexed `block_number -> block_hash` populated ONCE at open/attach time for O(1)
-    /// `BLOCKHASH` queries.
-    number_to_hash: BTreeMap<u64, B256>,
-}
-
-impl OfflineSqliteBackend {
-    fn from_fixture(fixture: Arc<OfflineSqliteStateFixture>) -> Result<Self, StateDbError> {
-        let headers = fixture
-            .all_block_headers()
-            .map_err(|e| StateDbError::DecodeError(format!("offline sqlite headers index: {e}")))?;
-        let mut hash_to_block = B256HashMap::default();
-        hash_to_block.reserve(headers.len());
-        let mut number_to_hash = BTreeMap::new();
-        for hdr in headers {
-            if hdr.hash != B256::ZERO {
-                hash_to_block.insert(hdr.hash, hdr.number);
-                number_to_hash.insert(hdr.number, hdr.hash);
-            }
-        }
-        Ok(Self {
-            fixture,
-            hash_to_block,
-            number_to_hash,
-        })
-    }
-}
-
-/// Summary statistics returned by [`StateDbReadRecorder::flush_to_sqlite`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct RecordedTapeStats {
-    pub base_block: u64,
-    pub headers_written: usize,
-    pub base_accounts_written: usize,
-    pub account_deltas_written: usize,
-    pub bytecodes_written: usize,
-    pub base_storage_written: usize,
-    pub storage_deltas_written: usize,
-}
-
-#[repr(align(64))]
-struct PaddedRecorderAccountShard(RwLock<AddressHashMap<BTreeMap<u64, RecordedTapeAccountState>>>);
-
-impl Default for PaddedRecorderAccountShard {
-    fn default() -> Self {
-        Self(RwLock::new(AddressHashMap::default()))
-    }
-}
-
-#[repr(align(64))]
-struct PaddedRecorderStorageShard(RwLock<FastHashMap<(Address, U256), BTreeMap<u64, U256>>>);
-
-impl Default for PaddedRecorderStorageShard {
-    fn default() -> Self {
-        Self(RwLock::new(FastHashMap::default()))
-    }
-}
-
-#[repr(align(64))]
-struct PaddedRecorderBytecodeShard(RwLock<B256HashMap<Vec<u8>>>);
-
-impl Default for PaddedRecorderBytecodeShard {
-    fn default() -> Self {
-        Self(RwLock::new(B256HashMap::default()))
-    }
-}
-
-/// Opt-in 64-shard read-through tape state recorder attached to [`StateDb`] ONLY when
-/// `--record-tape-dir` is enabled (ZERO overhead in normal live runs where `read_recorder` is unset).
+/// Thread-safe modular `StateAt(N-1)` `StateDb` shared across L0, R1, R2, R3a, and Settlement.
 ///
-/// Captures every MDBX-served account, bytecode, storage slot, and block hash across L0, R1, R2,
-/// SelfHeal, Claim, R3a, and Settlement keyed by `(block_number, ...)`, then flushes a compact,
-/// self-contained SQLite file matching [`OfflineSqliteStateFixture`]'s exact schema so offline
-/// replay reproduces point-in-time state identically at every recorded block height.
-pub struct StateDbReadRecorder {
-    accounts: [PaddedRecorderAccountShard; BLOCK_READ_CACHE_SHARDS],
-    storages: [PaddedRecorderStorageShard; BLOCK_READ_CACHE_SHARDS],
-    bytecodes: [PaddedRecorderBytecodeShard; IMMUTABLE_BYTECODE_CACHE_SHARDS],
-    headers: RwLock<BTreeMap<u64, RecordedTapeHeader>>,
-    block_hashes: RwLock<BTreeMap<u64, B256>>,
-    metadata: RwLock<BTreeMap<String, String>>,
-}
-
-impl Default for StateDbReadRecorder {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl StateDbReadRecorder {
-    pub fn new() -> Self {
-        Self {
-            accounts: std::array::from_fn(|_| PaddedRecorderAccountShard::default()),
-            storages: std::array::from_fn(|_| PaddedRecorderStorageShard::default()),
-            bytecodes: std::array::from_fn(|_| PaddedRecorderBytecodeShard::default()),
-            headers: RwLock::new(BTreeMap::new()),
-            block_hashes: RwLock::new(BTreeMap::new()),
-            metadata: RwLock::new(BTreeMap::new()),
-        }
-    }
-
-    pub fn set_metadata(&self, key: impl Into<String>, value: impl Into<String>) {
-        self.metadata
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key.into(), value.into());
-    }
-
-    /// Records a canonical block header + EVM block environment (`coinbase`, `prevrandao`).
-    pub fn record_block_header(
-        &self,
-        header: &BlockHeaderSummary,
-        coinbase: Address,
-        prevrandao: B256,
-    ) {
-        if header.hash != B256::ZERO {
-            self.record_block_hash(header.number, header.hash);
-        }
-        if header.number > 0 && header.parent_hash != B256::ZERO {
-            self.record_block_hash(header.number - 1, header.parent_hash);
-        }
-        self.headers
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(
-                header.number,
-                RecordedTapeHeader {
-                    header: header.clone(),
-                    coinbase,
-                    prevrandao,
-                },
-            );
-    }
-
-    /// Records a canonical `(block_number, block_hash)` mapping for EVM `BLOCKHASH` lookback.
-    pub fn record_block_hash(&self, block_number: u64, block_hash: B256) {
-        if block_hash == B256::ZERO {
-            return;
-        }
-        {
-            let guard = self.block_hashes.read().unwrap_or_else(|e| e.into_inner());
-            if guard.get(&block_number) == Some(&block_hash) {
-                return;
-            }
-        }
-        self.block_hashes
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(block_number, block_hash);
-    }
-
-    /// Records an observed point-in-time account state at `block_number`.
-    pub fn record_account(
-        &self,
-        block_number: u64,
-        address: Address,
-        account: Option<&AccountInfo>,
-    ) {
-        let state = match account {
-            Some(info) => RecordedTapeAccountState {
-                exists: true,
-                nonce: info.nonce,
-                balance: info.balance,
-                code_hash: info.code_hash,
-            },
-            None => RecordedTapeAccountState {
-                exists: false,
-                nonce: 0,
-                balance: U256::ZERO,
-                code_hash: KECCAK_EMPTY,
-            },
-        };
-        if let Some(info) = account {
-            if let Some(ref code) = info.code {
-                if info.code_hash != KECCAK_EMPTY && info.code_hash != B256::ZERO {
-                    self.record_bytecode(info.code_hash, code);
-                }
-            }
-        }
-        let shard_idx = block_account_shard_idx(address);
-        {
-            let shard = self.accounts[shard_idx]
-                .0
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            if shard
-                .get(&address)
-                .and_then(|m| m.get(&block_number))
-                .is_some_and(|existing| existing == &state)
-            {
-                return;
-            }
-        }
-        let mut shard = self.accounts[shard_idx]
-            .0
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        shard.entry(address).or_default().insert(block_number, state);
-    }
-
-    /// Records an observed point-in-time storage slot value at `block_number`.
-    pub fn record_storage(&self, block_number: u64, address: Address, slot: U256, value: U256) {
-        let shard_idx = block_storage_shard_idx(address, slot);
-        {
-            let shard = self.storages[shard_idx]
-                .0
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            if shard
-                .get(&(address, slot))
-                .and_then(|m| m.get(&block_number))
-                .is_some_and(|&existing| existing == value)
-            {
-                return;
-            }
-        }
-        let mut shard = self.storages[shard_idx]
-            .0
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        shard
-            .entry((address, slot))
-            .or_default()
-            .insert(block_number, value);
-    }
-
-    /// Records an immutable contract bytecode keyed by `code_hash`.
-    pub fn record_bytecode(&self, code_hash: B256, bytecode: &Bytecode) {
-        if code_hash == KECCAK_EMPTY || code_hash == B256::ZERO {
-            return;
-        }
-        let shard_idx = immutable_bytecode_shard_idx(code_hash);
-        {
-            let shard = self.bytecodes[shard_idx]
-                .0
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            if shard.contains_key(&code_hash) {
-                return;
-            }
-        }
-        let raw = bytecode.original_bytes().to_vec();
-        let mut shard = self.bytecodes[shard_idx]
-            .0
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        shard.entry(code_hash).or_insert(raw);
-    }
-
-    /// Records raw contract bytecode bytes keyed by `code_hash`.
-    pub fn record_bytecode_raw(&self, code_hash: B256, raw: &[u8]) {
-        if code_hash == KECCAK_EMPTY || code_hash == B256::ZERO {
-            return;
-        }
-        let shard_idx = immutable_bytecode_shard_idx(code_hash);
-        {
-            let shard = self.bytecodes[shard_idx]
-                .0
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            if shard.contains_key(&code_hash) {
-                return;
-            }
-        }
-        let mut shard = self.bytecodes[shard_idx]
-            .0
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        shard.entry(code_hash).or_insert_with(|| raw.to_vec());
-    }
-
-    /// Returns `(min_block, max_block, active_header_count)` across full recorded block headers.
-    pub fn recorded_header_range(&self) -> Option<(u64, u64, usize)> {
-        let headers = self.headers.read().unwrap_or_else(|e| e.into_inner());
-        let first = *headers.keys().next()?;
-        let last = *headers.keys().next_back()?;
-        Some((first, last, headers.len()))
-    }
-
-    /// Flushes all recorded headers, base state, per-block deltas, and bytecodes into a
-    /// self-contained SQLite file readable directly by [`OfflineSqliteStateFixture`] &
-    /// [`StateDb::open_offline_sqlite`].
-    pub fn flush_to_sqlite(&self, path: &Path) -> Result<RecordedTapeStats, SqliteFixtureError> {
-        let mut min_read_block: Option<u64> = None;
-        let mut all_accounts: Vec<(Address, Vec<(u64, RecordedTapeAccountState)>)> = Vec::new();
-        for shard_slot in &self.accounts {
-            let shard = shard_slot.0.read().unwrap_or_else(|e| e.into_inner());
-            for (&addr, by_blk) in shard.iter() {
-                if let Some(&first_bn) = by_blk.keys().next() {
-                    min_read_block = Some(min_read_block.map_or(first_bn, |m| m.min(first_bn)));
-                }
-                let entries: Vec<(u64, RecordedTapeAccountState)> =
-                    by_blk.iter().map(|(&bn, st)| (bn, st.clone())).collect();
-                if !entries.is_empty() {
-                    all_accounts.push((addr, entries));
-                }
-            }
-        }
-
-        let mut all_storages: Vec<((Address, U256), Vec<(u64, U256)>)> = Vec::new();
-        for shard_slot in &self.storages {
-            let shard = shard_slot.0.read().unwrap_or_else(|e| e.into_inner());
-            for (&key, by_blk) in shard.iter() {
-                if let Some(&first_bn) = by_blk.keys().next() {
-                    min_read_block = Some(min_read_block.map_or(first_bn, |m| m.min(first_bn)));
-                }
-                let entries: Vec<(u64, U256)> = by_blk.iter().map(|(&bn, &v)| (bn, v)).collect();
-                if !entries.is_empty() {
-                    all_storages.push((key, entries));
-                }
-            }
-        }
-
-        let mut merged_headers: BTreeMap<u64, RecordedTapeHeader> = self
-            .headers
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        {
-            let bhs = self.block_hashes.read().unwrap_or_else(|e| e.into_inner());
-            for (&bn, &bh) in bhs.iter() {
-                merged_headers.entry(bn).or_insert_with(|| RecordedTapeHeader {
-                    header: BlockHeaderSummary {
-                        number: bn,
-                        hash: bh,
-                        parent_hash: B256::ZERO,
-                        timestamp_sec: 0,
-                        base_fee_per_gas_wei: 0,
-                        gas_limit: 36_000_000,
-                        gas_used: 0,
-                        slot: None,
-                    },
-                    coinbase: Address::ZERO,
-                    prevrandao: B256::ZERO,
-                });
-            }
-        }
-
-        let base_block = min_read_block
-            .or_else(|| merged_headers.keys().next().copied())
-            .unwrap_or(0);
-
-        let mut bytecodes: BTreeMap<B256, Vec<u8>> = BTreeMap::new();
-        for shard_slot in &self.bytecodes {
-            let shard = shard_slot.0.read().unwrap_or_else(|e| e.into_inner());
-            for (&ch, raw) in shard.iter() {
-                if ch != KECCAK_EMPTY && ch != B256::ZERO {
-                    bytecodes.insert(ch, raw.clone());
-                }
-            }
-        }
-
-        let mut base_accounts = BTreeMap::new();
-        let mut block_account_deltas = Vec::new();
-        let mut referenced_code_hashes = Vec::new();
-        for (addr, entries) in all_accounts {
-            let mut iter = entries.into_iter();
-            let Some((_, first_state)) = iter.next() else {
-                continue;
-            };
-            if first_state.code_hash != KECCAK_EMPTY && first_state.code_hash != B256::ZERO {
-                referenced_code_hashes.push(first_state.code_hash);
-            }
-            base_accounts.insert(addr, first_state.clone());
-            let mut prev = first_state;
-            for (bn, state) in iter {
-                if state.code_hash != KECCAK_EMPTY && state.code_hash != B256::ZERO {
-                    referenced_code_hashes.push(state.code_hash);
-                }
-                if bn > base_block && state != prev {
-                    block_account_deltas.push((bn, addr, state.clone()));
-                    prev = state;
-                }
-            }
-        }
-        block_account_deltas.sort_by_key(|(bn, addr, _)| (*bn, *addr));
-
-        // Ensure every non-empty account `code_hash` present in the global immutable bytecode
-        // cache is also persisted into `bytecodes` even if no direct `code_by_hash_ref` missed.
-        let global_bc = global_immutable_bytecode_cache();
-        for ch in referenced_code_hashes {
-            if let std::collections::btree_map::Entry::Vacant(e) = bytecodes.entry(ch) {
-                if let Some(bc) = global_bc.get(ch) {
-                    e.insert(bc.original_bytes().to_vec());
-                }
-            }
-        }
-
-        let mut base_storage = BTreeMap::new();
-        let mut block_storage_deltas = Vec::new();
-        for ((addr, slot), entries) in all_storages {
-            let mut iter = entries.into_iter();
-            let Some((_, first_val)) = iter.next() else {
-                continue;
-            };
-            if !first_val.is_zero() {
-                base_storage.insert((addr, slot), first_val);
-            }
-            let mut prev = first_val;
-            for (bn, val) in iter {
-                if bn > base_block && val != prev {
-                    block_storage_deltas.push((bn, addr, slot, val));
-                    prev = val;
-                }
-            }
-        }
-        block_storage_deltas.sort_by_key(|(bn, addr, slot, _)| (*bn, *addr, *slot));
-
-        let headers: Vec<RecordedTapeHeader> = merged_headers.into_values().collect();
-        let metadata = self
-            .metadata
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-
-        let stats = RecordedTapeStats {
-            base_block,
-            headers_written: headers.len(),
-            base_accounts_written: base_accounts.len(),
-            account_deltas_written: block_account_deltas.len(),
-            bytecodes_written: bytecodes.len(),
-            base_storage_written: base_storage.len(),
-            storage_deltas_written: block_storage_deltas.len(),
-        };
-        let dump = RecordedTapeStateDump {
-            base_block,
-            metadata,
-            headers,
-            base_accounts,
-            block_account_deltas,
-            bytecodes,
-            base_storage,
-            block_storage_deltas,
-        };
-        write_recorded_sqlite_fixture(path, &dump)?;
-        Ok(stats)
-    }
-}
-
-/// Thread-safe modular 3-tier `StateDb` shared across R1, R2, R3a, and 8-core new-block pricing.
+/// Unified read modes:
+/// - `VerifiedSeedOnly`: in-memory complete block seed for unit tests.
+/// - `DirectMdbxTip`: zero-overhead live Reth MDBX read when `parent == persisted MDBX tip`.
+/// - `HistoricalRpc`: local Reth JSON-RPC/IPC read via [`HistoricalStateReader`] + per-block
+///   `BlockReadCache` for historical replay blocks.
 pub struct StateDb {
     db_instance_id: u64,
     mdbx: Option<MdbxReader>,
-    /// Native read-only offline SQLite backend (`C12.1`) serving point-in-time state through
-    /// `L0Overlay -> BlockReadCache -> ImmutableBytecodeCache -> OfflineSqliteStateFixture`
-    /// without `PreSizingStateSeeder` glue.
-    offline_sqlite: Option<OfflineSqliteBackend>,
-    /// Opt-in read-through tape state recorder (`None` by default = zero overhead in normal Live).
-    read_recorder: OnceLock<Arc<StateDbReadRecorder>>,
+    /// Optional local Reth historical state reader serving `StateAt(N-1)` on historical blocks
+    /// through `L0Overlay -> BlockReadCache -> ImmutableBytecodeCache -> HistoricalStateReader`.
+    historical_reader: Option<Arc<dyn HistoricalStateReader>>,
+    /// Bounded cache of resolved `block_hash -> block_number` for `HistoricalRpc` so repeated
+    /// `verify_tip_for_parent(parent_hash)` calls on the same block stay O(1) without RPCs.
+    historical_hash_to_block: RwLock<B256HashMap<u64>>,
     config: StateDbConfig,
-    /// Lightweight block header + block hashes + tip_delta (never acquired on hot L1 account/slot reads!).
+    /// Lightweight block header + block hashes (never acquired on hot L1 account/slot reads!).
     l1_header: RwLock<L1Header>,
     l1_seeded_complete: AtomicBool,
     l1_epoch: AtomicU64,
-    /// 16-shard lock-striped L1 account/storage cache (used by seeded snapshots & delta/unwind modes).
+    /// 16-shard lock-striped L1 account/storage cache (used by `VerifiedSeedOnly` snapshots).
     l1_shards: [PaddedL1Shard; L1_NUM_SHARDS],
-    /// Strictly block-scoped 64-shard read-through cache for immutable `DirectMdbxTip` reads.
-    /// Atomically swapped to a brand-new empty `Arc<BlockReadCache>` on every `tip_hash` change
-    /// (new block OR same-height reorg), immediately dropping the old block's cache.
+    /// Strictly block-scoped 64-shard read-through cache for immutable `DirectMdbxTip` and
+    /// `HistoricalRpc` reads. Atomically swapped to a brand-new empty `Arc<BlockReadCache>` on
+    /// every block hash change (new block OR same-height reorg), immediately dropping the old cache.
     block_read_cache: RwLock<Option<Arc<BlockReadCache>>>,
-    /// Bounded (max 64 blocks) hash-verified historical pre-state unwind chain.
-    unwind_chain: RwLock<HistoricalUnwindChain>,
     /// Bounded sliding window (max 512 blocks) of verified canonical `block_number -> block_hash`
     /// entries supporting EVM `BLOCKHASH(n)` on Reth 2.12.1+ V2 nodes where `CanonicalHeaders`
     /// lives in `static_files/` rather than MDBX.
@@ -4433,113 +3894,94 @@ impl StateDb {
         Ok(Self {
             db_instance_id: NEXT_DB_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             mdbx: Some(mdbx),
-            offline_sqlite: None,
-            read_recorder: OnceLock::new(),
+            historical_reader: None,
+            historical_hash_to_block: RwLock::new(B256HashMap::default()),
             config,
             l1_header: RwLock::new(L1Header::default()),
             l1_seeded_complete: AtomicBool::new(false),
             l1_epoch: AtomicU64::new(0),
             l1_shards: std::array::from_fn(|_| PaddedL1Shard::default()),
             block_read_cache: RwLock::new(None),
-            unwind_chain: RwLock::new(HistoricalUnwindChain::default()),
             canonical_block_hashes: RwLock::new(BTreeMap::new()),
             metrics,
         })
     }
 
-    /// Create an L1-only `StateDb` (no MDBX handle; used for unit tests or seeded replay).
+    /// Create an L1-only `StateDb` (no MDBX handle; used for unit tests or seeded views).
     pub fn new_memory_only(config: StateDbConfig) -> Self {
         Self {
             db_instance_id: NEXT_DB_INSTANCE_ID.fetch_add(1, Ordering::Relaxed),
             mdbx: None,
-            offline_sqlite: None,
-            read_recorder: OnceLock::new(),
+            historical_reader: None,
+            historical_hash_to_block: RwLock::new(B256HashMap::default()),
             config,
             l1_header: RwLock::new(L1Header::default()),
             l1_seeded_complete: AtomicBool::new(false),
             l1_epoch: AtomicU64::new(0),
             l1_shards: std::array::from_fn(|_| PaddedL1Shard::default()),
             block_read_cache: RwLock::new(None),
-            unwind_chain: RwLock::new(HistoricalUnwindChain::default()),
             canonical_block_hashes: RwLock::new(BTreeMap::new()),
             metrics: StateDbMetrics::default(),
         }
     }
 
-    /// Open a native read-only offline SQLite-backed `StateDb` (`C12.1`, 0 Alchemy CU).
+    /// Create a `StateDb` backed by a [`HistoricalStateReader`] (`StateAt(N-1)` via local Reth RPC).
+    pub fn open_historical_rpc(
+        reader: Arc<dyn HistoricalStateReader>,
+        config: StateDbConfig,
+    ) -> Self {
+        let mut db = Self::new_memory_only(config);
+        db.attach_historical_reader(reader);
+        db
+    }
+
+    /// Attach a [`HistoricalStateReader`] to this `StateDb` (builder style).
     ///
-    /// Pre-indexes all `block_hash -> block_number` headers once at open time so `verify_tip_for_parent`
-    /// resolves in O(1) without querying SQLite per `view()` call, and serves all accounts,
-    /// bytecodes, storage slots, and block hashes through `L0Overlay -> BlockReadCache ->
-    /// ImmutableBytecodeCache -> OfflineSqliteStateFixture` on the exact same pipeline as Live!
-    pub fn open_offline_sqlite(
-        fixture: Arc<OfflineSqliteStateFixture>,
-    ) -> Result<Self, StateDbError> {
-        let mut db = Self::new_memory_only(StateDbConfig::default());
-        db.attach_offline_sqlite(fixture)?;
-        Ok(db)
+    /// When both MDBX and a historical reader are attached, `verify_tip_for_parent` prefers
+    /// `DirectMdbxTip` when `parent == persisted MDBX tip` and falls back cleanly to
+    /// `HistoricalRpc` for older historical blocks.
+    pub fn with_historical_reader(mut self, reader: Arc<dyn HistoricalStateReader>) -> Self {
+        self.attach_historical_reader(reader);
+        self
     }
 
-    /// Attach a read-only [`OfflineSqliteStateFixture`] backend to this `StateDb`, pre-indexing
-    /// all block headers once for O(1) parent-hash verification.
-    pub fn attach_offline_sqlite(
-        &mut self,
-        fixture: Arc<OfflineSqliteStateFixture>,
-    ) -> Result<(), StateDbError> {
-        let backend = OfflineSqliteBackend::from_fixture(fixture)?;
-        self.offline_sqlite = Some(backend);
-        self.drop_block_read_cache_if_mismatch(B256::ZERO);
-        Ok(())
-    }
-
-    #[inline]
-    pub fn has_offline_sqlite(&self) -> bool {
-        self.offline_sqlite.is_some()
-    }
-
-    #[inline]
-    pub fn offline_sqlite_fixture(&self) -> Option<&Arc<OfflineSqliteStateFixture>> {
-        self.offline_sqlite.as_ref().map(|b| &b.fixture)
-    }
-
-    /// Returns `Some(block_number)` when this `StateDb` is serving `parent_hash` from its
-    /// native offline SQLite backend (`mdbx.is_none()` and `parent_hash` is indexed in SQLite).
-    #[inline]
-    pub fn is_offline_sqlite_mode(&self, parent_hash: B256) -> Option<u64> {
-        self.offline_sqlite_block_for(parent_hash)
-    }
-
-    #[inline]
-    fn offline_sqlite_block_for(&self, parent_hash: B256) -> Option<u64> {
-        if self.mdbx.is_some() || parent_hash == B256::ZERO {
-            return None;
-        }
-        self.offline_sqlite
-            .as_ref()
-            .and_then(|b| b.hash_to_block.get(&parent_hash).copied())
-    }
-
-    /// Attaches an opt-in [`StateDbReadRecorder`] on `&mut self` (clearing any warm
-    /// `BlockReadCache` so subsequent reads record cleanly).
-    pub fn attach_read_recorder(&mut self, recorder: Arc<StateDbReadRecorder>) {
-        self.read_recorder = OnceLock::from(recorder);
+    /// Attach or replace the [`HistoricalStateReader`] on this `StateDb`.
+    pub fn attach_historical_reader(&mut self, reader: Arc<dyn HistoricalStateReader>) {
+        self.historical_reader = Some(reader);
+        self.historical_hash_to_block
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         self.drop_block_read_cache_if_mismatch(B256::ZERO);
     }
 
-    /// Installs an opt-in [`StateDbReadRecorder`] on a shared `&self` (e.g., `Arc<StateDb>`),
-    /// returning `true` if installed or `false` if a recorder was already attached.
-    pub fn install_read_recorder(&self, recorder: Arc<StateDbReadRecorder>) -> bool {
-        if self.read_recorder.set(recorder).is_ok() {
-            self.drop_block_read_cache_if_mismatch(B256::ZERO);
-            true
-        } else {
-            false
-        }
+    #[inline]
+    pub fn has_historical_reader(&self) -> bool {
+        self.historical_reader.is_some()
     }
 
     #[inline]
-    pub fn read_recorder(&self) -> Option<&Arc<StateDbReadRecorder>> {
-        self.read_recorder.get()
+    pub fn historical_reader(&self) -> Option<&Arc<dyn HistoricalStateReader>> {
+        self.historical_reader.as_ref()
+    }
+
+    /// Register a known canonical `(block_number, block_hash)` mapping for O(1) `HistoricalRpc`
+    /// `verify_tip_for_parent` resolution and `BLOCKHASH(n)` lookups without an extra RPC.
+    pub fn register_historical_block(&self, block_number: u64, block_hash: B256) {
+        if block_hash == B256::ZERO {
+            return;
+        }
+        {
+            let mut map = self
+                .historical_hash_to_block
+                .write()
+                .unwrap_or_else(|e| e.into_inner());
+            if map.len() >= 4_096 && !map.contains_key(&block_hash) {
+                map.clear();
+            }
+            map.insert(block_hash, block_number);
+        }
+        self.register_canonical_block_hash(block_number, block_hash);
     }
 
     /// Returns this `StateDb` instance's unique monotonic identity (`>= 1`).
@@ -4558,32 +4000,51 @@ impl StateDb {
     }
 
     /// Resolves or atomically rotates the strictly block-scoped `Arc<BlockReadCache>` for an
-    /// immutable `DirectMdbxTip` `(tip_hash, meta_txnid)` snapshot.
+    /// immutable `DirectMdbxTip` `(tip_hash, meta_txnid)` or `HistoricalRpc`
+    /// `(block_hash, block_number)` snapshot.
     ///
-    /// - Returns `None` when `self.mdbx.is_none()` or `tip_hash == B256::ZERO`.
+    /// - Returns `None` when neither MDBX nor `historical_reader` is present, or `tip_hash == B256::ZERO`.
     /// - Fast read-lock path on same `(tip_hash, meta_txnid)`.
     /// - Atomically swaps in a brand-new empty `Arc<BlockReadCache>` whenever `tip_hash` changes
-    ///   (new block OR same-height reorg) or `meta_txnid` advances, immediately dropping the old
+    ///   (new block OR same-height reorg) or `meta_txnid` changes, immediately dropping the old
     ///   block's cache so ZERO stale slots are ever observable.
-    /// - Never rolls back to an older `meta_txnid` (returns `None` for lagging workers).
+    /// - For `DirectMdbxTip` (`prevent_rollback == true`), never rolls back to an older `meta_txnid`
+    ///   (returns `None` for lagging workers).
     fn get_or_rotate_block_read_cache(
         &self,
         tip_hash: B256,
         meta_txnid: u64,
+        prevent_rollback: bool,
+        is_historical_rpc: bool,
     ) -> Option<Arc<BlockReadCache>> {
-        if (self.mdbx.is_none() && self.offline_sqlite.is_none()) || tip_hash == B256::ZERO {
+        if (self.mdbx.is_none() && self.historical_reader.is_none()) || tip_hash == B256::ZERO {
             return None;
         }
+        let expected_max_accounts = if is_historical_rpc {
+            BLOCK_READ_CACHE_HISTORICAL_MAX_ACCOUNTS_PER_SHARD
+        } else {
+            BLOCK_READ_CACHE_MAX_ACCOUNTS_PER_SHARD
+        };
+        let expected_max_slots = if is_historical_rpc {
+            BLOCK_READ_CACHE_HISTORICAL_MAX_SLOTS_PER_SHARD
+        } else {
+            BLOCK_READ_CACHE_MAX_SLOTS_PER_SHARD
+        };
         {
             let guard = self
                 .block_read_cache
                 .read()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(ref cur) = *guard {
-                if cur.block_hash == tip_hash && cur.meta_txnid == meta_txnid {
+                if cur.block_hash == tip_hash
+                    && cur.meta_txnid == meta_txnid
+                    && cur.is_historical_rpc == is_historical_rpc
+                    && cur.max_accounts_per_shard == expected_max_accounts
+                    && cur.max_slots_per_shard == expected_max_slots
+                {
                     return Some(Arc::clone(cur));
                 }
-                if cur.meta_txnid > meta_txnid {
+                if prevent_rollback && !cur.is_historical_rpc && cur.meta_txnid > meta_txnid {
                     return None;
                 }
             }
@@ -4593,18 +4054,23 @@ impl StateDb {
             .write()
             .unwrap_or_else(|e| e.into_inner());
         if let Some(ref cur) = *guard {
-            if cur.block_hash == tip_hash && cur.meta_txnid == meta_txnid {
+            if cur.block_hash == tip_hash
+                && cur.meta_txnid == meta_txnid
+                && cur.is_historical_rpc == is_historical_rpc
+                && cur.max_accounts_per_shard == expected_max_accounts
+                && cur.max_slots_per_shard == expected_max_slots
+            {
                 return Some(Arc::clone(cur));
             }
-            if cur.meta_txnid > meta_txnid {
+            if prevent_rollback && !cur.is_historical_rpc && cur.meta_txnid > meta_txnid {
                 return None;
             }
         }
-        let fresh = Arc::new(BlockReadCache::new_for_instance(
-            self.db_instance_id,
-            tip_hash,
-            meta_txnid,
-        ));
+        let fresh = Arc::new(if is_historical_rpc {
+            BlockReadCache::new_historical_for_instance(self.db_instance_id, tip_hash, meta_txnid)
+        } else {
+            BlockReadCache::new_for_instance(self.db_instance_id, tip_hash, meta_txnid)
+        });
         *guard = Some(Arc::clone(&fresh));
         Some(fresh)
     }
@@ -4642,19 +4108,16 @@ impl StateDb {
     ) -> Option<Arc<BlockReadCache>> {
         match mode {
             VerifiedReadMode::DirectMdbxTip { meta_txnid, .. } => {
-                self.get_or_rotate_block_read_cache(parent_hash, *meta_txnid)
+                self.get_or_rotate_block_read_cache(parent_hash, *meta_txnid, true, false)
             }
-            VerifiedReadMode::OfflineSqlite {
+            VerifiedReadMode::HistoricalRpc {
                 block_number,
                 block_hash,
             } if *block_hash == parent_hash && parent_hash != B256::ZERO => {
-                self.get_or_rotate_block_read_cache(parent_hash, *block_number)
+                self.get_or_rotate_block_read_cache(parent_hash, *block_number, false, true)
             }
-            // Ironclad coherence: NEVER share BlockReadCache with TipDelta, Unwind, SeedOnly, or mismatched OfflineSqlite!
-            VerifiedReadMode::OfflineSqlite { .. }
-            | VerifiedReadMode::MdbxPlusTipDelta { .. }
-            | VerifiedReadMode::MdbxWithUnwind { .. }
-            | VerifiedReadMode::VerifiedSeedOnly => None,
+            // Ironclad coherence: NEVER share BlockReadCache with SeedOnly or mismatched HistoricalRpc!
+            VerifiedReadMode::HistoricalRpc { .. } | VerifiedReadMode::VerifiedSeedOnly => None,
         }
     }
 
@@ -4711,20 +4174,10 @@ impl StateDb {
         }
     }
 
-    pub fn unwind_chain_len(&self) -> usize {
-        self.unwind_chain
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .by_hash
-            .len()
-    }
-
     pub fn metrics_snapshot(&self) -> StateDbMetricsSnapshot {
         StateDbMetricsSnapshot {
             l0_hits: self.metrics.load_l0_hits(),
             l1_hits: self.metrics.load_l1_hits(),
-            tip_delta_hits: self.metrics.load_tip_delta_hits(),
-            unwind_hits: self.metrics.load_unwind_hits(),
             l2_mdbx_reads: self.metrics.load_l2_mdbx_reads(),
             l2_bytecode_reads: self.metrics.load_l2_bytecode_reads(),
             stale_tip_rejects: self.metrics.stale_tip_rejects.load(Ordering::Relaxed),
@@ -4734,38 +4187,9 @@ impl StateDb {
         }
     }
 
-    /// Push a per-block pre-state unwind diff into the bounded (max 64 blocks) `HistoricalUnwindChain`.
-    ///
-    /// Deduplicates by `block_hash`, evicts the oldest blocks (lowest `block_number`) beyond 64,
-    /// and invalidates cached composed unwind overlays.
-    pub fn push_block_prestate_unwind(&self, unwind: BlockPrestateUnwind) {
-        let mut chain = self.unwind_chain.write().unwrap_or_else(|e| e.into_inner());
-        let bh = unwind.block_hash;
-        if chain.by_hash.contains_key(&bh) {
-            return;
-        }
-        let bn = unwind.block_number;
-        chain.by_hash.insert(bh, unwind);
-        chain.entries.push((bn, bh));
-        while chain.by_hash.len() > MAX_HISTORICAL_UNWIND_BLOCKS {
-            if let Some((min_idx, _)) = chain
-                .entries
-                .iter()
-                .enumerate()
-                .min_by_key(|(_, (num, _))| *num)
-            {
-                let (_, evict_hash) = chain.entries.remove(min_idx);
-                chain.by_hash.remove(&evict_hash);
-            } else {
-                break;
-            }
-        }
-        chain.composed_cache.clear();
-    }
-
     /// Open a short-lived per-thread scoped MDBX batch transaction pinned to `mode`'s `meta_txnid`.
     ///
-    /// Returns `Ok(None)` for `VerifiedSeedOnly` or memory-only `StateDb`.
+    /// Returns `Ok(None)` for `VerifiedSeedOnly`, `HistoricalRpc`, or memory-only `StateDb`.
     pub fn open_batch_tx(
         &self,
         mode: &VerifiedReadMode,
@@ -4801,14 +4225,6 @@ impl StateDb {
             hdr.parent_number = parent_number;
             hdr.epoch = new_epoch;
             hdr.block_hashes.clear();
-            // Drop tip_delta if it does not match the new head
-            if hdr
-                .tip_delta
-                .as_ref()
-                .map_or(false, |td| td.head_block_hash != parent_hash)
-            {
-                hdr.tip_delta = None;
-            }
             for shard_slot in &self.l1_shards {
                 let mut shard = shard_slot.0.write().unwrap_or_else(|e| e.into_inner());
                 shard.accounts.clear();
@@ -4824,51 +4240,6 @@ impl StateDb {
         for &(bn, bh) in recent_block_hashes {
             hdr.block_hashes.insert(bn, bh);
         }
-    }
-
-    /// Install a verified hash-chained Tip-Delta overlay bridging `mdbx_tip -> parent_hash`.
-    pub fn apply_verified_tip_delta(&self, overlay: TipDeltaOverlay) -> Result<(), StateDbError> {
-        // Verify base_block_hash exists in MDBX if MDBX is present
-        if let Some(ref mdbx) = self.mdbx {
-            let status = mdbx.inspect_tip()?;
-            if status.state_masking_active {
-                self.metrics.masking_rejects.fetch_add(1, Ordering::Relaxed);
-                return Err(StateDbError::StateMaskingActive {
-                    finish_block: status.persisted_block,
-                    unmasked_block: status.unmasked_block,
-                });
-            }
-            if !mdbx.verify_hash_matches_tip(&status, overlay.base_block_hash)? {
-                self.metrics.stale_tip_rejects.fetch_add(1, Ordering::Relaxed);
-                return Err(StateDbError::StaleTip {
-                    requested_hash: overlay.base_block_hash,
-                    mdbx_persisted_block: status.persisted_block,
-                    tip_delta_head: Some(overlay.head_block_hash),
-                });
-            }
-        }
-        let mut hdr = self.l1_header.write().unwrap_or_else(|e| e.into_inner());
-        let new_epoch = self.l1_epoch.fetch_add(1, Ordering::SeqCst) + 1;
-        self.l1_seeded_complete.store(false, Ordering::SeqCst);
-        let head_hash = overlay.head_block_hash;
-        hdr.parent_hash = head_hash;
-        hdr.parent_number = overlay.head_block_number;
-        hdr.epoch = new_epoch;
-        for (&bn, &bh) in &overlay.block_hashes {
-            hdr.block_hashes.insert(bn, bh);
-        }
-        hdr.tip_delta = Some(Arc::new(overlay));
-        for shard_slot in &self.l1_shards {
-            let mut shard = shard_slot.0.write().unwrap_or_else(|e| e.into_inner());
-            shard.accounts.clear();
-            shard.storages.clear();
-            shard.parent_hash = head_hash;
-            shard.epoch = new_epoch;
-            shard.seeded_complete = false;
-        }
-        self.drop_block_read_cache_if_mismatch(B256::ZERO);
-        self.metrics.l1_invalidations.fetch_add(1, Ordering::Relaxed);
-        Ok(())
     }
 
     /// Seed verified exact L1 state for `parent_hash` (used by replay / parity benchmarks / tests).
@@ -4906,7 +4277,6 @@ impl StateDb {
             hdr.parent_number = parent_number;
             hdr.epoch = new_epoch;
             hdr.block_hashes.clear();
-            hdr.tip_delta = None;
             self.metrics.l1_invalidations.fetch_add(1, Ordering::Relaxed);
             new_epoch
         } else {
@@ -4956,7 +4326,6 @@ impl StateDb {
         hdr.parent_number = parent_number;
         hdr.epoch = new_epoch;
         hdr.block_hashes.clear();
-        hdr.tip_delta = None;
         hdr.block_hashes.insert(parent_number, parent_hash);
         for &(bn, bh) in block_hashes {
             hdr.block_hashes.insert(bn, bh);
@@ -5260,202 +4629,43 @@ impl StateDb {
         global_immutable_bytecode_cache().get_env_sensitive(code_hash)
     }
 
-    fn try_resolve_historical_unwind(
+    /// Resolve a `block_hash` to `block_number` via the attached [`HistoricalStateReader`]
+    /// (with O(1) cache lookup in `historical_hash_to_block`).
+    fn resolve_historical_block_number(
         &self,
-        mdbx: &MdbxReader,
-        status: &MdbxTipStatus,
-        requested_hash: B256,
-    ) -> Result<Option<Arc<UnwindOverlay>>, StateDbError> {
-        // 1. O(1) fast path: check composed overlay cache under read lock
-        {
-            let chain = self.unwind_chain.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(ov) = chain.composed_cache.get(&(requested_hash, status.meta_txnid)) {
-                return Ok(Some(Arc::clone(ov)));
-            }
-            if chain.by_hash.is_empty() {
-                return Ok(None);
-            }
-        }
-
-        // 2. Verify requested_hash is a canonical historical block < persisted_block (depth <= 64)
-        let mut requested_block_opt =
-            mdbx.block_number_by_hash_at_txnid(requested_hash, Some(status.meta_txnid))?;
-        if requested_block_opt.is_none() {
-            // V1 MDBX fallback: if HeaderNumbers is absent, check candidate parent from unwind chain
-            // and verify strictly against CanonicalHeaders[cand_bn] == requested_hash!
-            let cand_bns: Vec<u64> = {
-                let chain = self.unwind_chain.read().unwrap_or_else(|e| e.into_inner());
-                chain
-                    .by_hash
-                    .values()
-                    .filter(|u| u.parent_hash == requested_hash && u.block_number > 0)
-                    .map(|u| u.block_number - 1)
-                    .collect()
-            };
-            for cand_bn in cand_bns {
-                if mdbx.canonical_header_hash_at_txnid(cand_bn, Some(status.meta_txnid))?
-                    == Some(requested_hash)
-                {
-                    requested_block_opt = Some(cand_bn);
-                    break;
-                }
-            }
-        }
-        let Some(requested_block) = requested_block_opt else {
-            return Ok(None);
-        };
-        if requested_block >= status.persisted_block {
+        reader: &Arc<dyn HistoricalStateReader>,
+        parent_hash: B256,
+    ) -> Result<Option<u64>, StateDbError> {
+        if parent_hash == B256::ZERO {
             return Ok(None);
         }
-        let depth = status.persisted_block - requested_block;
-        if depth > MAX_HISTORICAL_UNWIND_BLOCKS as u64 {
-            return Ok(None);
-        }
-        // If CanonicalHeaders contains requested_block, verify canonical hash agreement too!
-        if let Some(canon_req) =
-            mdbx.canonical_header_hash_at_txnid(requested_block, Some(status.meta_txnid))?
         {
-            if canon_req != requested_hash {
-                return Ok(None);
+            let map = self
+                .historical_hash_to_block
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(&bn) = map.get(&parent_hash) {
+                return Ok(Some(bn));
             }
         }
-
-        // 3. Resolve canonical persisted tip hash at `status.persisted_block`
-        let tip_hash = if let Some(h) = status.tip_block_hash {
-            h
-        } else if let Some(h) =
-            mdbx.canonical_header_hash_at_txnid(status.persisted_block, Some(status.meta_txnid))?
-        {
-            h
-        } else {
-            // Reth 2.12.1 static-file headers (CanonicalHeaders empty, HeaderNumbers populated):
-            // find unwind entry at persisted_block and prove canonical via verify_hash_matches_tip!
-            let tip_candidates: Vec<B256> = {
-                let chain = self.unwind_chain.read().unwrap_or_else(|e| e.into_inner());
-                chain
-                    .by_hash
-                    .values()
-                    .filter(|u| u.block_number == status.persisted_block)
-                    .map(|u| u.block_hash)
-                    .collect()
-            };
-            let mut matched = None;
-            for cand in tip_candidates {
-                if mdbx.verify_hash_matches_tip(status, cand)? {
-                    matched = Some(cand);
-                    break;
-                }
-            }
-            let Some(h) = matched else {
-                return Ok(None);
-            };
-            h
-        };
-
-        // 4. Walk HistoricalUnwindChain backward from tip_hash -> requested_hash verifying strict
-        //    hash linkage & contiguous block numbers at EVERY single step, then compose oldest-wins!
-        let overlay = {
-            let chain = self.unwind_chain.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(ov) = chain.composed_cache.get(&(requested_hash, status.meta_txnid)) {
-                return Ok(Some(Arc::clone(ov)));
-            }
-            let mut blocks_desc: Vec<B256> = Vec::with_capacity(depth as usize);
-            let mut cur_hash = tip_hash;
-            let mut cur_bn = status.persisted_block;
-            while cur_bn > requested_block {
-                let Some(entry) = chain.by_hash.get(&cur_hash) else {
-                    return Ok(None);
-                };
-                if entry.block_number != cur_bn || entry.block_hash != cur_hash {
-                    return Ok(None);
-                }
-                blocks_desc.push(cur_hash);
-                cur_hash = entry.parent_hash;
-                cur_bn -= 1;
-            }
-            if cur_hash != requested_hash {
-                return Ok(None);
-            }
-
-            let mut accounts: HashMap<Address, PreAccountPatch> = HashMap::new();
-            let mut storages: HashMap<(Address, U256), U256> = HashMap::new();
-            let mut bytecodes: HashMap<B256, Bytecode> = HashMap::new();
-            let mut block_hashes: HashMap<u64, B256> = HashMap::new();
-            block_hashes.insert(requested_block, requested_hash);
-
-            // Iterate oldest-to-newest `(requested_block + 1)..=mdbx_persisted_block`: oldest wins!
-            for bh in blocks_desc.iter().rev() {
-                let blk = &chain.by_hash[bh];
-                for (&addr, patch) in &blk.pre_accounts {
-                    accounts
-                        .entry(addr)
-                        .and_modify(|existing| existing.merge_newer(patch))
-                        .or_insert_with(|| patch.clone());
-                }
-                for (&k, &v) in &blk.pre_storages {
-                    storages.entry(k).or_insert(v);
-                }
-                for (&ch, bc) in &blk.pre_bytecodes {
-                    bytecodes.entry(ch).or_insert_with(|| bc.clone());
-                }
-            }
-
-            Arc::new(UnwindOverlay {
-                target_block_number: requested_block,
-                target_block_hash: requested_hash,
-                mdbx_tip_block_number: status.persisted_block,
-                mdbx_tip_block_hash: tip_hash,
-                accounts,
-                storages,
-                bytecodes,
-                block_hashes,
-            })
-        };
-
-        // 5. Cache composed overlay under `(requested_hash, meta_txnid)` for O(1) reuse
-        {
-            let mut chain = self.unwind_chain.write().unwrap_or_else(|e| e.into_inner());
-            if chain.composed_cache.len() >= 16 {
-                chain.composed_cache.clear();
-            }
-            chain
-                .composed_cache
-                .insert((requested_hash, status.meta_txnid), Arc::clone(&overlay));
+        let resolved = reader
+            .resolve_block_number(parent_hash)
+            .map_err(|e| StateDbError::Io(format!("historical_rpc resolve_block_number: {e}")))?;
+        if let Some(bn) = resolved {
+            self.register_historical_block(bn, parent_hash);
         }
-        Ok(Some(overlay))
+        Ok(resolved)
     }
 
-    /// Verify tip coherence and return a `VerifiedReadMode` for `parent_hash`.
+    /// Verify tip coherence and return a `VerifiedReadMode` for `parent_hash` (`StateAt(N-1)`).
     ///
-    /// **FAIL-CLOSED GUARANTEE**:
-    /// - Rejects active Reth state masking (`StateMaskingActive`).
-    /// - Rejects any `parent_hash` that matches neither `mdbx_tip`, nor a verified `TipDeltaOverlay`,
-    ///   nor a hash-verified contiguous `HistoricalUnwindChain` (depth <= 64)
-    ///   (unless `parent_hash` has an explicitly seeded complete L1 snapshot).
+    /// Selection order:
+    /// 1. `VerifiedSeedOnly` — when L1 holds a verified complete block seed for `parent_hash`.
+    /// 2. `DirectMdbxTip` — when local MDBX is open, unmasked, and `persisted_tip == parent_hash`.
+    /// 3. `HistoricalRpc` — when a [`HistoricalStateReader`] is attached and resolves `parent_hash`.
+    /// 4. Fail-closed `StateDbError::StaleTip` (or `StateMaskingActive` when MDBX is masked and no
+    ///    historical reader is attached).
     pub fn verify_tip_for_parent(&self, parent_hash: B256) -> Result<VerifiedReadMode, StateDbError> {
-        // 0. Native offline SQLite backend (`C12.1`): when attached (and no MDBX is active),
-        //    resolve `parent_hash` in O(1) via pre-indexed `hash_to_block` and fail closed with
-        //    `StateDbError::StaleTip` if `parent_hash` is absent (ZERO silent fallback!).
-        if self.mdbx.is_none() {
-            if let Some(ref backend) = self.offline_sqlite {
-                if let Some(&block_number) = backend.hash_to_block.get(&parent_hash) {
-                    if parent_hash != B256::ZERO {
-                        let _ = self.get_or_rotate_block_read_cache(parent_hash, block_number);
-                        return Ok(VerifiedReadMode::OfflineSqlite {
-                            block_number,
-                            block_hash: parent_hash,
-                        });
-                    }
-                }
-                self.metrics.stale_tip_rejects.fetch_add(1, Ordering::Relaxed);
-                return Err(StateDbError::StaleTip {
-                    requested_hash: parent_hash,
-                    mdbx_persisted_block: backend.fixture.base_block(),
-                    tip_delta_head: None,
-                });
-            }
-        }
-
         // 1. Check if L1 holds a verified complete block seed for this exact parent_hash
         {
             let hdr = self.l1_header.read().unwrap_or_else(|e| e.into_inner());
@@ -5464,80 +4674,55 @@ impl StateDb {
             }
         }
 
-        // 2. Otherwise MDBX must be present, unmasked, and matched directly, via TipDelta, or via HistoricalUnwind
-        let Some(ref mdbx) = self.mdbx else {
-            self.metrics.stale_tip_rejects.fetch_add(1, Ordering::Relaxed);
-            return Err(StateDbError::StaleTip {
-                requested_hash: parent_hash,
-                mdbx_persisted_block: 0,
-                tip_delta_head: None,
-            });
-        };
-
-        let status = mdbx.inspect_tip()?;
-        if status.state_masking_active {
-            self.metrics.masking_rejects.fetch_add(1, Ordering::Relaxed);
-            return Err(StateDbError::StateMaskingActive {
-                finish_block: status.persisted_block,
-                unmasked_block: status.unmasked_block,
-            });
-        }
-
-        // 2a. Direct-at-tip match (e.g. Reth with --engine.persistence-threshold 0)
-        if mdbx.verify_hash_matches_tip(&status, parent_hash)? {
-            // Proactively rotate/drop any stale BlockReadCache on block change or same-height reorg!
-            let _ = self.get_or_rotate_block_read_cache(parent_hash, status.meta_txnid);
-            return Ok(VerifiedReadMode::DirectMdbxTip {
-                mdbx_persisted_block: status.persisted_block,
-                meta_txnid: status.meta_txnid,
-            });
-        }
-
-        // 2b. Verified Tip-Delta match (MDBX unmasked at N-k, verified Arc<TipDeltaOverlay> bridges N-k -> N)
-        let tip_delta_head = {
-            let hdr = self.l1_header.read().unwrap_or_else(|e| e.into_inner());
-            if let Some(ref td) = hdr.tip_delta {
-                if td.head_block_hash == parent_hash
-                    && mdbx.verify_hash_matches_tip(&status, td.base_block_hash)?
-                {
-                    return Ok(VerifiedReadMode::MdbxPlusTipDelta {
-                        mdbx_persisted_block: status.persisted_block,
-                        meta_txnid: status.meta_txnid,
-                        overlay: Arc::clone(td),
-                    });
-                }
-                Some(td.head_block_hash)
-            } else {
-                None
+        // 2. Direct-at-tip MDBX fast path (zero-overhead live path when parent == MDBX tip)
+        let mut mdbx_persisted_block = 0u64;
+        if let Some(ref mdbx) = self.mdbx {
+            let status = mdbx.inspect_tip()?;
+            mdbx_persisted_block = status.persisted_block;
+            if status.state_masking_active {
+                self.metrics.masking_rejects.fetch_add(1, Ordering::Relaxed);
+                return Err(StateDbError::StateMaskingActive {
+                    finish_block: status.persisted_block,
+                    unmasked_block: status.unmasked_block,
+                });
             }
-        };
-
-        // 2c. Hash-verified HistoricalUnwindChain (requested_block < mdbx_persisted_block, depth <= 64)
-        if status.persisted_block > 0 {
-            if let Some(overlay) =
-                self.try_resolve_historical_unwind(mdbx, &status, parent_hash)?
-            {
-                return Ok(VerifiedReadMode::MdbxWithUnwind {
+            if mdbx.verify_hash_matches_tip(&status, parent_hash)? {
+                let _ = self.get_or_rotate_block_read_cache(
+                    parent_hash,
+                    status.meta_txnid,
+                    true,
+                    false,
+                );
+                return Ok(VerifiedReadMode::DirectMdbxTip {
                     mdbx_persisted_block: status.persisted_block,
                     meta_txnid: status.meta_txnid,
-                    layout: mdbx.layout(),
-                    overlay,
                 });
             }
         }
 
-        // 3. Mismatch -> FAIL CLOSED!
+        // 3. HistoricalRpc fallback via local Reth JSON-RPC/IPC + per-block `BlockReadCache`
+        if let Some(ref reader) = self.historical_reader {
+            if let Some(block_number) = self.resolve_historical_block_number(reader, parent_hash)? {
+                let _ = self.get_or_rotate_block_read_cache(parent_hash, block_number, false, true);
+                return Ok(VerifiedReadMode::HistoricalRpc {
+                    block_number,
+                    block_hash: parent_hash,
+                });
+            }
+        }
+
+        // 4. Mismatch -> FAIL CLOSED!
         self.metrics.stale_tip_rejects.fetch_add(1, Ordering::Relaxed);
         Err(StateDbError::StaleTip {
             requested_hash: parent_hash,
-            mdbx_persisted_block: status.persisted_block,
-            tip_delta_head,
+            mdbx_persisted_block,
+            tip_delta_head: None,
         })
     }
 
     /// Release-mode identity check validating that `cache` is strictly bound to THIS `StateDb`
-    /// instance, non-zero `parent_hash`, and exact `meta_txnid` (or `block_number` for native
-    /// offline SQLite) (`C12.0` + `C12.1`).
+    /// instance, non-zero `parent_hash`, and exact `meta_txnid` (or `block_number` for
+    /// `HistoricalRpc`).
     #[inline]
     fn is_block_cache_bound(
         &self,
@@ -5550,22 +4735,22 @@ impl StateDb {
         }
         match mode {
             VerifiedReadMode::DirectMdbxTip { meta_txnid, .. } => {
-                cache.db_instance_id() == self.db_instance_id
+                !cache.is_historical_rpc
+                    && cache.db_instance_id() == self.db_instance_id
                     && cache.block_hash() == parent_hash
                     && cache.meta_txnid() == *meta_txnid
             }
-            VerifiedReadMode::OfflineSqlite {
+            VerifiedReadMode::HistoricalRpc {
                 block_number,
                 block_hash,
             } => {
-                *block_hash == parent_hash
+                cache.is_historical_rpc
+                    && *block_hash == parent_hash
                     && cache.db_instance_id() == self.db_instance_id
                     && cache.block_hash() == parent_hash
                     && cache.meta_txnid() == *block_number
             }
-            VerifiedReadMode::MdbxPlusTipDelta { .. }
-            | VerifiedReadMode::MdbxWithUnwind { .. }
-            | VerifiedReadMode::VerifiedSeedOnly => false,
+            VerifiedReadMode::VerifiedSeedOnly => false,
         }
     }
 
@@ -5830,81 +5015,69 @@ impl StateDb {
         mdbx.read_storage_at_txnid(address, slot, mode.pinned_txnid())
     }
 
-    #[inline]
-    fn block_number_for_recording(&self, parent_hash: B256, mode: &VerifiedReadMode) -> Option<u64> {
-        match mode {
-            VerifiedReadMode::DirectMdbxTip {
-                mdbx_persisted_block,
-                ..
-            } => Some(*mdbx_persisted_block),
-            VerifiedReadMode::OfflineSqlite { block_number, .. } => Some(*block_number),
-            VerifiedReadMode::MdbxPlusTipDelta { overlay, .. } => Some(overlay.head_block_number),
-            VerifiedReadMode::MdbxWithUnwind { overlay, .. } => Some(overlay.target_block_number),
-            VerifiedReadMode::VerifiedSeedOnly => {
-                let hdr = self.l1_header.read().unwrap_or_else(|e| e.into_inner());
-                (hdr.parent_hash == parent_hash && hdr.parent_number > 0)
-                    .then_some(hdr.parent_number)
-            }
-        }
-    }
-
-    fn read_offline_sqlite_account(
+    fn read_historical_rpc_account(
         &self,
         block_number: u64,
+        block_hash: B256,
         address: Address,
     ) -> Result<Option<AccountInfo>, StateDbError> {
-        let backend = self
-            .offline_sqlite
+        let reader = self
+            .historical_reader
             .as_ref()
-            .ok_or_else(|| StateDbError::MdbxUnavailable("no offline sqlite backend".into()))?;
+            .ok_or_else(|| StateDbError::MdbxUnavailable("no historical rpc reader attached".into()))?;
         self.metrics.inc_l2_mdbx_read();
-        let acct_opt = backend
-            .fixture
-            .read_account_at_block(address, block_number)
-            .map_err(|e| StateDbError::DecodeError(format!("offline sqlite account: {e}")))?;
-        let Some(sa) = acct_opt else {
+        let acct_opt = reader
+            .read_account(block_number, block_hash, address)
+            .map_err(|e| StateDbError::Io(format!("historical_rpc read_account: {e}")))?;
+        let Some(acct) = acct_opt else {
             return Ok(None);
         };
-        if let Some(raw_code) = sa.code {
-            if sa.code_hash != KECCAK_EMPTY && sa.code_hash != B256::ZERO {
-                if global_immutable_bytecode_cache().get(sa.code_hash).is_none() {
-                    let bc = if raw_code.is_empty() {
-                        Bytecode::default()
-                    } else {
-                        Bytecode::new_raw_checked(Bytes::from(raw_code)).map_err(|e| {
-                            StateDbError::DecodeError(format!(
-                                "invalid offline sqlite bytecode for {address:#x}: {e}"
-                            ))
-                        })?
-                    };
-                    global_immutable_bytecode_cache().insert(sa.code_hash, bc);
+        let mut code_hash = acct.code_hash;
+        if let Some(raw_code) = acct.code {
+            if raw_code.is_empty() {
+                if code_hash == B256::ZERO {
+                    code_hash = KECCAK_EMPTY;
+                }
+            } else {
+                if code_hash == B256::ZERO || code_hash == KECCAK_EMPTY {
+                    code_hash = keccak256(raw_code.as_ref());
+                }
+                if global_immutable_bytecode_cache().get(code_hash).is_none() {
+                    let bc = Bytecode::new_raw_checked(raw_code).map_err(|e| {
+                        StateDbError::DecodeError(format!(
+                            "invalid historical rpc bytecode for {address:#x}: {e}"
+                        ))
+                    })?;
+                    global_immutable_bytecode_cache().insert(code_hash, bc);
                 }
             }
+        } else if code_hash == B256::ZERO {
+            code_hash = KECCAK_EMPTY;
         }
         Ok(Some(AccountInfo {
-            balance: sa.balance,
-            nonce: sa.nonce,
-            code_hash: sa.code_hash,
+            balance: acct.balance,
+            nonce: acct.nonce,
+            code_hash,
             code: None,
             account_id: None,
         }))
     }
 
-    fn read_offline_sqlite_storage(
+    fn read_historical_rpc_storage(
         &self,
         block_number: u64,
+        block_hash: B256,
         address: Address,
         slot: U256,
     ) -> Result<U256, StateDbError> {
-        let backend = self
-            .offline_sqlite
+        let reader = self
+            .historical_reader
             .as_ref()
-            .ok_or_else(|| StateDbError::MdbxUnavailable("no offline sqlite backend".into()))?;
+            .ok_or_else(|| StateDbError::MdbxUnavailable("no historical rpc reader attached".into()))?;
         self.metrics.inc_l2_mdbx_read();
-        backend
-            .fixture
-            .read_storage_at_block(address, slot, block_number)
-            .map_err(|e| StateDbError::DecodeError(format!("offline sqlite storage: {e}")))
+        reader
+            .read_storage(block_number, block_hash, address, slot)
+            .map_err(|e| StateDbError::Io(format!("historical_rpc read_storage: {e}")))
     }
 
     fn read_base_account(
@@ -5915,38 +5088,33 @@ impl StateDb {
         batch_tx: Option<&MdbxBatchTx<'_>>,
         block_cache: Option<&BlockReadCache>,
     ) -> Result<Option<AccountInfo>, StateDbError> {
-        // 0a. Native offline SQLite backend (`C12.1`): `BlockReadCache -> OfflineSqliteStateFixture`
+        // 0a. HistoricalRpc backend: `BlockReadCache -> HistoricalStateReader`
         //     (strictly bound to `(db_instance_id, parent_hash, block_number)`, NEVER touches `l1_shards`!).
-        if let VerifiedReadMode::OfflineSqlite {
+        if let VerifiedReadMode::HistoricalRpc {
             block_number,
             block_hash,
         } = mode
         {
             if *block_hash != parent_hash || parent_hash == B256::ZERO {
                 return Err(StateDbError::ConcurrentMutation(
-                    "OfflineSqlite mode block_hash does not match view parent_hash".into(),
+                    "HistoricalRpc mode block_hash does not match view parent_hash".into(),
                 ));
             }
             let block_number = *block_number;
+            let block_hash = *block_hash;
             if let Some(cache) = block_cache {
                 if self.is_block_cache_bound(parent_hash, mode, cache) {
                     if let Some(acct) = cache.get_account(address) {
                         self.metrics.inc_l1_hit();
                         return Ok(acct);
                     }
-                    let acct = self.read_offline_sqlite_account(block_number, address)?;
-                    if let Some(rec) = self.read_recorder.get() {
-                        rec.record_account(block_number, address, acct.as_ref());
-                    }
+                    let acct =
+                        self.read_historical_rpc_account(block_number, block_hash, address)?;
                     cache.insert_account(address, acct.clone());
                     return Ok(acct);
                 }
             }
-            let acct = self.read_offline_sqlite_account(block_number, address)?;
-            if let Some(rec) = self.read_recorder.get() {
-                rec.record_account(block_number, address, acct.as_ref());
-            }
-            return Ok(acct);
+            return self.read_historical_rpc_account(block_number, block_hash, address);
         }
 
         // 0b. Fast path for immutable persisted `DirectMdbxTip`: 64-shard `BlockReadCache`
@@ -5958,100 +5126,17 @@ impl StateDb {
                     return Ok(acct);
                 }
                 let acct = self.read_mdbx_account_direct(mode, address, batch_tx)?;
-                if let Some(rec) = self.read_recorder.get() {
-                    if let Some(bn) = self.block_number_for_recording(parent_hash, mode) {
-                        rec.record_account(bn, address, acct.as_ref());
-                    }
-                }
                 cache.insert_account(address, acct.clone());
                 return Ok(acct);
             }
         }
 
-        // 1a. Snapshot-captured TipDelta overlay (immune to concurrent set_block_head)
-        if let VerifiedReadMode::MdbxPlusTipDelta { overlay, .. } = mode {
-            if let Some(acct) = overlay.accounts.get(&address) {
-                self.metrics.inc_tip_delta_hit();
-                if let Some(rec) = self.read_recorder.get() {
-                    rec.record_account(overlay.head_block_number, address, acct.as_ref());
-                }
-                return Ok(acct.clone());
-            }
-        }
-        // 1b. Hash-verified HistoricalUnwind overlay (checked BEFORE L1 and BEFORE L2 MDBX!)
-        if let VerifiedReadMode::MdbxWithUnwind { overlay, .. } = mode {
-            if let Some(patch) = overlay.accounts.get(&address) {
-                self.metrics.inc_unwind_hit();
-                if patch.deleted {
-                    if let Some(rec) = self.read_recorder.get() {
-                        rec.record_account(overlay.target_block_number, address, None);
-                    }
-                    return Ok(None);
-                }
-                if patch.is_complete() {
-                    let (code_hash, code) = if let Some(ref c) = patch.code {
-                        let h = patch.code_hash.unwrap_or_else(|| {
-                            if c.is_empty() {
-                                KECCAK_EMPTY
-                            } else {
-                                c.hash_slow()
-                            }
-                        });
-                        (h, if h == KECCAK_EMPTY { None } else { Some(c.clone()) })
-                    } else {
-                        (patch.code_hash.unwrap_or(KECCAK_EMPTY), None)
-                    };
-                    let info = AccountInfo {
-                        balance: patch.balance.unwrap_or(U256::ZERO),
-                        nonce: patch.nonce.unwrap_or(0),
-                        code_hash,
-                        code,
-                        account_id: None,
-                    };
-                    if let Some(rec) = self.read_recorder.get() {
-                        rec.record_account(overlay.target_block_number, address, Some(&info));
-                    }
-                    return Ok(Some(info));
-                }
-                // Partial patch (e.g. balance/nonce changed, code_hash unchanged on MDBX):
-                // Read base account directly from MDBX (never L1!) and merge non-None fields over it!
-                let base = self
-                    .read_mdbx_account_direct(mode, address, batch_tx)?
-                    .unwrap_or_default();
-                let (code_hash, code) = if let Some(ref c) = patch.code {
-                    let h = patch.code_hash.unwrap_or_else(|| {
-                        if c.is_empty() {
-                            KECCAK_EMPTY
-                        } else {
-                            c.hash_slow()
-                        }
-                    });
-                    (h, if h == KECCAK_EMPTY { None } else { Some(c.clone()) })
-                } else if let Some(h) = patch.code_hash {
-                    (h, if h == base.code_hash { base.code } else { None })
-                } else {
-                    (base.code_hash, base.code)
-                };
-                let info = AccountInfo {
-                    balance: patch.balance.unwrap_or(base.balance),
-                    nonce: patch.nonce.unwrap_or(base.nonce),
-                    code_hash,
-                    code,
-                    account_id: None,
-                };
-                if let Some(rec) = self.read_recorder.get() {
-                    rec.record_account(overlay.target_block_number, address, Some(&info));
-                }
-                return Ok(Some(info));
-            }
-        }
-
-        // 2. Check 16-shard lock-striped L1 cache ONLY for non-zero `parent_hash` AND non-`DirectMdbxTip`
-        //    (`C12.0`: `B256::ZERO` and `DirectMdbxTip` NEVER read or write legacy `l1_shards`).
+        // 1. Check 16-shard lock-striped L1 cache ONLY for non-zero `parent_hash` AND `VerifiedSeedOnly`
+        //    (`DirectMdbxTip` and `HistoricalRpc` NEVER read or write legacy `l1_shards`).
         let allow_l1_shards = parent_hash != B256::ZERO
             && !matches!(
                 mode,
-                VerifiedReadMode::DirectMdbxTip { .. } | VerifiedReadMode::OfflineSqlite { .. }
+                VerifiedReadMode::DirectMdbxTip { .. } | VerifiedReadMode::HistoricalRpc { .. }
             );
         let shard_idx = account_shard_idx(address);
         let observed_epoch = if allow_l1_shards {
@@ -6091,15 +5176,10 @@ impl StateDb {
             None
         };
 
-        // 3. L2 MDBX read pinned to verified `meta_txnid` (via scoped MdbxBatchTx if available!)
+        // 2. L2 MDBX read pinned to verified `meta_txnid` (via scoped MdbxBatchTx if available!)
         let acct = self.read_mdbx_account_direct(mode, address, batch_tx)?;
-        if let Some(rec) = self.read_recorder.get() {
-            if let Some(bn) = self.block_number_for_recording(parent_hash, mode) {
-                rec.record_account(bn, address, acct.as_ref());
-            }
-        }
 
-        // 4. Populate bounded L1 shard ONLY if allowed, parent_hash & epoch still match (and not seeded!)
+        // 3. Populate bounded L1 shard ONLY if allowed, parent_hash & epoch still match (and not seeded!)
         if let Some(expected_epoch) = observed_epoch {
             if self.l1_epoch.load(Ordering::Acquire) == expected_epoch {
                 let mut shard = self.l1_shards[shard_idx]
@@ -6130,38 +5210,33 @@ impl StateDb {
         batch_tx: Option<&MdbxBatchTx<'_>>,
         block_cache: Option<&BlockReadCache>,
     ) -> Result<U256, StateDbError> {
-        // 0a. Native offline SQLite backend (`C12.1`): `BlockReadCache -> OfflineSqliteStateFixture`
+        // 0a. HistoricalRpc backend: `BlockReadCache -> HistoricalStateReader`
         //     (strictly bound to `(db_instance_id, parent_hash, block_number)`, NEVER touches `l1_shards`!).
-        if let VerifiedReadMode::OfflineSqlite {
+        if let VerifiedReadMode::HistoricalRpc {
             block_number,
             block_hash,
         } = mode
         {
             if *block_hash != parent_hash || parent_hash == B256::ZERO {
                 return Err(StateDbError::ConcurrentMutation(
-                    "OfflineSqlite mode block_hash does not match view parent_hash".into(),
+                    "HistoricalRpc mode block_hash does not match view parent_hash".into(),
                 ));
             }
             let block_number = *block_number;
+            let block_hash = *block_hash;
             if let Some(cache) = block_cache {
                 if self.is_block_cache_bound(parent_hash, mode, cache) {
                     if let Some(val) = cache.get_storage(address, slot) {
                         self.metrics.inc_l1_hit();
                         return Ok(val);
                     }
-                    let val = self.read_offline_sqlite_storage(block_number, address, slot)?;
-                    if let Some(rec) = self.read_recorder.get() {
-                        rec.record_storage(block_number, address, slot, val);
-                    }
+                    let val =
+                        self.read_historical_rpc_storage(block_number, block_hash, address, slot)?;
                     cache.insert_storage(address, slot, val);
                     return Ok(val);
                 }
             }
-            let val = self.read_offline_sqlite_storage(block_number, address, slot)?;
-            if let Some(rec) = self.read_recorder.get() {
-                rec.record_storage(block_number, address, slot, val);
-            }
-            return Ok(val);
+            return self.read_historical_rpc_storage(block_number, block_hash, address, slot);
         }
 
         // 0b. Fast path for immutable persisted `DirectMdbxTip`: 64-shard `BlockReadCache`
@@ -6173,50 +5248,17 @@ impl StateDb {
                     return Ok(val);
                 }
                 let val = self.read_mdbx_storage_direct(mode, address, slot, batch_tx)?;
-                if let Some(rec) = self.read_recorder.get() {
-                    if let Some(bn) = self.block_number_for_recording(parent_hash, mode) {
-                        rec.record_storage(bn, address, slot, val);
-                    }
-                }
                 cache.insert_storage(address, slot, val);
                 return Ok(val);
             }
         }
 
-        // 1a. Snapshot-captured TipDelta overlay (immune to concurrent set_block_head)
-        if let VerifiedReadMode::MdbxPlusTipDelta { overlay, .. } = mode {
-            if let Some(&val) = overlay.storages.get(&(address, slot)) {
-                self.metrics.inc_tip_delta_hit();
-                if let Some(rec) = self.read_recorder.get() {
-                    rec.record_storage(overlay.head_block_number, address, slot, val);
-                }
-                return Ok(val);
-            }
-        }
-        // 1b. Hash-verified HistoricalUnwind overlay (checked BEFORE L1 and BEFORE L2 MDBX!)
-        if let VerifiedReadMode::MdbxWithUnwind { overlay, .. } = mode {
-            if overlay.accounts.get(&address).is_some_and(|p| p.deleted) {
-                self.metrics.inc_unwind_hit();
-                if let Some(rec) = self.read_recorder.get() {
-                    rec.record_storage(overlay.target_block_number, address, slot, U256::ZERO);
-                }
-                return Ok(U256::ZERO);
-            }
-            if let Some(&val) = overlay.storages.get(&(address, slot)) {
-                self.metrics.inc_unwind_hit();
-                if let Some(rec) = self.read_recorder.get() {
-                    rec.record_storage(overlay.target_block_number, address, slot, val);
-                }
-                return Ok(val);
-            }
-        }
-
-        // 2. Check 16-shard lock-striped L1 cache ONLY for non-zero `parent_hash` AND non-`DirectMdbxTip`
-        //    (`C12.0`: `B256::ZERO` and `DirectMdbxTip` NEVER read or write legacy `l1_shards`).
+        // 1. Check 16-shard lock-striped L1 cache ONLY for non-zero `parent_hash` AND `VerifiedSeedOnly`
+        //    (`DirectMdbxTip` and `HistoricalRpc` NEVER read or write legacy `l1_shards`).
         let allow_l1_shards = parent_hash != B256::ZERO
             && !matches!(
                 mode,
-                VerifiedReadMode::DirectMdbxTip { .. } | VerifiedReadMode::OfflineSqlite { .. }
+                VerifiedReadMode::DirectMdbxTip { .. } | VerifiedReadMode::HistoricalRpc { .. }
             );
         let shard_idx = storage_shard_idx(address, slot);
         let observed_epoch = if allow_l1_shards {
@@ -6254,15 +5296,10 @@ impl StateDb {
             None
         };
 
-        // 3. L2 MDBX read pinned to verified `meta_txnid` (via scoped MdbxBatchTx if available!)
+        // 2. L2 MDBX read pinned to verified `meta_txnid` (via scoped MdbxBatchTx if available!)
         let val = self.read_mdbx_storage_direct(mode, address, slot, batch_tx)?;
-        if let Some(rec) = self.read_recorder.get() {
-            if let Some(bn) = self.block_number_for_recording(parent_hash, mode) {
-                rec.record_storage(bn, address, slot, val);
-            }
-        }
 
-        // 4. Populate bounded L1 shard ONLY if allowed, parent_hash & epoch still match (and not seeded!)
+        // 3. Populate bounded L1 shard ONLY if allowed, parent_hash & epoch still match (and not seeded!)
         if let Some(expected_epoch) = observed_epoch {
             if self.l1_epoch.load(Ordering::Acquire) == expected_epoch {
                 let mut shard = self.l1_shards[shard_idx]
@@ -6294,36 +5331,14 @@ impl StateDb {
         if code_hash == KECCAK_EMPTY || code_hash == B256::ZERO {
             return Ok(Bytecode::default());
         }
-        // Check snapshot-captured TipDelta newly deployed bytecodes
-        if let VerifiedReadMode::MdbxPlusTipDelta { overlay, .. } = mode {
-            if let Some(code) = overlay.bytecodes.get(&code_hash) {
-                self.metrics.inc_tip_delta_hit();
-                if let Some(rec) = self.read_recorder.get() {
-                    rec.record_bytecode(code_hash, code);
-                }
-                return Ok(code.clone());
-            }
-        }
-        // Check HistoricalUnwind pre-block bytecodes
-        if let VerifiedReadMode::MdbxWithUnwind { overlay, .. } = mode {
-            if let Some(code) = overlay.bytecodes.get(&code_hash) {
-                self.metrics.inc_unwind_hit();
-                if let Some(rec) = self.read_recorder.get() {
-                    rec.record_bytecode(code_hash, code);
-                }
-                return Ok(code.clone());
-            }
-        }
         // Unified process-wide 64-shard immutable content-addressed bytecode cache (`Dedup #6`):
-        // serves Live MDBX, OfflineSqlite, and memory-only / seeded views with zero single-lock contention.
+        // serves Live MDBX, HistoricalRpc (pre-populated during `read_account`), and memory-only
+        // seeded views with zero extra RPCs and zero single-lock contention.
         if let Some(code) = global_immutable_bytecode_cache().get(code_hash) {
             self.metrics.inc_l1_hit();
-            if let Some(rec) = self.read_recorder.get() {
-                rec.record_bytecode(code_hash, &code);
-            }
             return Ok(code);
         }
-        // Immutable content-addressed Bytecodes read from MDBX or native OfflineSqliteStateFixture
+        // Immutable content-addressed Bytecodes read from MDBX or optional HistoricalStateReader fallback
         let fetched = if let Some(tx) = batch_tx {
             if let Err(mismatch) = self.check_batch_tx_binding(mode, tx) {
                 return Err(mismatch.into_error());
@@ -6333,17 +5348,16 @@ impl StateDb {
         } else if let Some(ref mdbx) = self.mdbx {
             self.metrics.inc_l2_bytecode_read();
             mdbx.read_bytecode_by_hash(code_hash)?
-        } else if let Some(ref backend) = self.offline_sqlite {
+        } else if let Some(ref reader) = self.historical_reader {
             self.metrics.inc_l2_bytecode_read();
-            let raw_opt = backend
-                .fixture
-                .read_bytecode(code_hash)
-                .map_err(|e| StateDbError::DecodeError(format!("offline sqlite bytecode: {e}")))?;
+            let raw_opt = reader
+                .read_code_by_hash(code_hash)
+                .map_err(|e| StateDbError::Io(format!("historical_rpc read_code_by_hash: {e}")))?;
             match raw_opt {
                 Some(raw) if raw.is_empty() => Some(Bytecode::default()),
-                Some(raw) => Some(Bytecode::new_raw_checked(Bytes::from(raw)).map_err(|e| {
+                Some(raw) => Some(Bytecode::new_raw_checked(raw).map_err(|e| {
                     StateDbError::DecodeError(format!(
-                        "invalid offline sqlite bytecode {code_hash:#x}: {e}"
+                        "invalid historical rpc bytecode {code_hash:#x}: {e}"
                     ))
                 })?),
                 None => None,
@@ -6353,9 +5367,6 @@ impl StateDb {
         };
         if let Some(code) = fetched {
             global_immutable_bytecode_cache().insert(code_hash, code.clone());
-            if let Some(rec) = self.read_recorder.get() {
-                rec.record_bytecode(code_hash, &code);
-            }
             return Ok(code);
         }
         Err(StateDbError::DecodeError(format!(
@@ -6370,76 +5381,56 @@ impl StateDb {
         number: u64,
         batch_tx: Option<&MdbxBatchTx<'_>>,
     ) -> Result<B256, StateDbError> {
-        // Native offline SQLite backend (`C12.1`): serve verified block hashes `<= block_number`
-        // directly from pre-indexed `number_to_hash` (O(1), NEVER touches `l1_shards`).
-        if let VerifiedReadMode::OfflineSqlite {
+        // HistoricalRpc backend: strictly bound to `<= block_number` (future block hashes are
+        // never exposed!), serving from `canonical_block_hashes` cache first and falling back to
+        // `HistoricalStateReader::read_block_hash(number)`.
+        if let VerifiedReadMode::HistoricalRpc {
             block_number,
             block_hash,
         } = mode
         {
             if *block_hash != parent_hash || parent_hash == B256::ZERO {
                 return Err(StateDbError::ConcurrentMutation(
-                    "OfflineSqlite mode block_hash does not match view parent_hash".into(),
+                    "HistoricalRpc mode block_hash does not match view parent_hash".into(),
                 ));
             }
             let block_number = *block_number;
             if number > block_number {
                 return Err(StateDbError::MissingBlockHash(number));
             }
-            if let Some(ref backend) = self.offline_sqlite {
-                if let Some(&h) = backend.number_to_hash.get(&number) {
-                    if h != B256::ZERO {
-                        self.metrics.inc_l1_hit();
-                        if let Some(rec) = self.read_recorder.get() {
-                            rec.record_block_hash(number, h);
-                        }
-                        return Ok(h);
-                    }
-                }
-            }
-            let map = self
-                .canonical_block_hashes
-                .read()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(&h) = map.get(&number) {
+            if number == block_number {
                 self.metrics.inc_l1_hit();
-                if let Some(rec) = self.read_recorder.get() {
-                    rec.record_block_hash(number, h);
-                }
-                return Ok(h);
+                return Ok(*block_hash);
             }
-            return Err(StateDbError::MissingBlockHash(number));
-        }
-
-        if let VerifiedReadMode::MdbxPlusTipDelta { overlay, .. } = mode {
-            if let Some(&h) = overlay.block_hashes.get(&number) {
-                self.metrics.inc_tip_delta_hit();
-                if let Some(rec) = self.read_recorder.get() {
-                    rec.record_block_hash(number, h);
+            {
+                let map = self
+                    .canonical_block_hashes
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(&h) = map.get(&number) {
+                    self.metrics.inc_l1_hit();
+                    return Ok(h);
                 }
-                return Ok(h);
             }
-        }
-        if let VerifiedReadMode::MdbxWithUnwind { overlay, .. } = mode {
-            if let Some(&h) = overlay.block_hashes.get(&number) {
-                self.metrics.inc_unwind_hit();
-                if let Some(rec) = self.read_recorder.get() {
-                    rec.record_block_hash(number, h);
-                }
-                return Ok(h);
-            }
-            if number > overlay.target_block_number {
+            let reader = self.historical_reader.as_ref().ok_or_else(|| {
+                StateDbError::MdbxUnavailable("no historical rpc reader attached".into())
+            })?;
+            self.metrics.inc_l2_mdbx_read();
+            let h = reader
+                .read_block_hash(number)
+                .map_err(|e| StateDbError::Io(format!("historical_rpc read_block_hash: {e}")))?;
+            if h == B256::ZERO {
                 return Err(StateDbError::MissingBlockHash(number));
             }
+            self.register_canonical_block_hash(number, h);
+            return Ok(h);
         }
+
         if parent_hash != B256::ZERO {
             let hdr = self.l1_header.read().unwrap_or_else(|e| e.into_inner());
             if hdr.parent_hash == parent_hash {
                 if let Some(&h) = hdr.block_hashes.get(&number) {
                     self.metrics.inc_l1_hit();
-                    if let Some(rec) = self.read_recorder.get() {
-                        rec.record_block_hash(number, h);
-                    }
                     return Ok(h);
                 }
             } else if matches!(mode, VerifiedReadMode::VerifiedSeedOnly) {
@@ -6461,17 +5452,11 @@ impl StateDb {
             }
             if let Some(h) = tx.canonical_header_hash(number)? {
                 self.metrics.inc_l2_mdbx_read();
-                if let Some(rec) = self.read_recorder.get() {
-                    rec.record_block_hash(number, h);
-                }
                 return Ok(h);
             }
         } else if let Some(ref mdbx) = self.mdbx {
             if let Some(h) = mdbx.canonical_header_hash_at_txnid(number, mode.pinned_txnid())? {
                 self.metrics.inc_l2_mdbx_read();
-                if let Some(rec) = self.read_recorder.get() {
-                    rec.record_block_hash(number, h);
-                }
                 return Ok(h);
             }
         }
@@ -6483,9 +5468,7 @@ impl StateDb {
                 mdbx_persisted_block,
                 ..
             } => Some(*mdbx_persisted_block),
-            VerifiedReadMode::MdbxPlusTipDelta { overlay, .. } => Some(overlay.head_block_number),
-            VerifiedReadMode::MdbxWithUnwind { overlay, .. } => Some(overlay.target_block_number),
-            VerifiedReadMode::VerifiedSeedOnly | VerifiedReadMode::OfflineSqlite { .. } => None,
+            VerifiedReadMode::HistoricalRpc { .. } | VerifiedReadMode::VerifiedSeedOnly => None,
         };
         if let Some(max_blk) = max_allowed_block {
             if number <= max_blk {
@@ -6495,9 +5478,6 @@ impl StateDb {
                     .unwrap_or_else(|e| e.into_inner());
                 if let Some(&h) = map.get(&number) {
                     self.metrics.inc_l1_hit();
-                    if let Some(rec) = self.read_recorder.get() {
-                        rec.record_block_hash(number, h);
-                    }
                     return Ok(h);
                 }
             }
@@ -6883,11 +5863,10 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn cross_backend_parity_stale_tip_and_tip_delta_guards() {
+    fn cross_backend_parity_and_stale_tip_guards() {
         let dir = temp_dir("v2_parity");
         let tip_block = 26_690_500u64;
         let tip_hash = B256::repeat_byte(0xAA);
-        let next_hash = B256::repeat_byte(0xBB);
         let stale_hash = B256::repeat_byte(0xCC);
 
         let contract = Address::repeat_byte(0x11);
@@ -6951,39 +5930,9 @@ pub(crate) mod tests {
                 );
             }
             assert_eq!(view.storage_ref(contract, U256::from(999)).unwrap(), U256::ZERO);
-
-            // 3. Verified Tip-Delta bridging tip_block -> tip_block + 1!
-            let mut delta_storages = HashMap::new();
-            delta_storages.insert((contract, U256::from(5)), U256::from(999_999u64));
-            let delta = VerifiedBlockDelta {
-                block_number: tip_block + 1,
-                block_hash: next_hash,
-                parent_hash: tip_hash,
-                accounts: HashMap::new(),
-                storages: delta_storages,
-                bytecodes: HashMap::new(),
-            };
-            let overlay = TipDeltaOverlay::from_verified_chain(tip_block, tip_hash, &[delta]).unwrap();
-            db.apply_verified_tip_delta(overlay).unwrap();
-
-            let view2 = db.view(next_hash, &l0).unwrap();
-            assert!(matches!(
-                view2.mode(),
-                VerifiedReadMode::MdbxPlusTipDelta {
-                    mdbx_persisted_block,
-                    meta_txnid,
-                    ..
-                } if *mdbx_persisted_block == tip_block && *meta_txnid > 0
-            ));
-            assert_eq!(view2.storage_ref(contract, U256::from(5)).unwrap(), U256::from(999_999u64));
-            assert_eq!(view2.storage_ref(contract, U256::from(6)).unwrap(), U256::from(6007u64));
-            // Astra P0-2: concurrent set_block_head(tip_block + 2) MUST NOT corrupt in-flight view2's TipDelta!
-            db.set_block_head(tip_block + 2, B256::repeat_byte(0xcc), &[]);
-            assert_eq!(view2.storage_ref(contract, U256::from(5)).unwrap(), U256::from(999_999u64));
-            assert_eq!(view2.storage_ref(contract, U256::from(6)).unwrap(), U256::from(6007u64));
         }
 
-        // 4. Active state masking MUST fail closed!
+        // 3. Active state masking MUST fail closed!
         let masked_dir = temp_dir("v2_masked");
         build_synthetic_reth_v2_mdbx(
             &masked_dir,
@@ -7535,327 +6484,6 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn historical_unwind_multi_block_oldest_wins_and_fail_closed() {
-        let dir = temp_dir("historical_unwind");
-        let b_anchor = 26_692_500u64;
-        let b_mid = 26_692_501u64;
-        let b_tip = 26_692_502u64;
-
-        let h_anchor = B256::repeat_byte(0xa0);
-        let h_mid = B256::repeat_byte(0xa1);
-        let h_tip = B256::repeat_byte(0xa2);
-
-        let pool = Address::repeat_byte(0x55);
-        let created_in_mid = Address::repeat_byte(0x66);
-        let eoa_7702 = Address::repeat_byte(0x77);
-        let untouched = Address::repeat_byte(0x88);
-
-        let pool_code = vec![0x60, 0x00, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
-        let pool_ch = keccak256(&pool_code);
-        let created_code = vec![0x60, 0x01, 0x00];
-        let created_ch = keccak256(&created_code);
-        let del_7702_code = [
-            0xef, 0x01, 0x00, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19,
-            20,
-        ]
-        .to_vec();
-        let del_7702_ch = keccak256(&del_7702_code);
-
-        // MDBX persisted state is at `b_tip` (post-b_mid and post-b_tip mutations!):
-        // - `pool`: balance=300 (was 100 at anchor, 200 after mid), nonce=3 (was 2 at anchor & mid, changed in tip!), code_hash=pool_ch (unchanged!)
-        //   - slot 0 = 999 (was 111 at anchor, 555 after mid)
-        //   - slot 1 = 42 (newly written in mid -> was 0 at anchor!)
-        //   - slot 2 = 888 (untouched in both blocks -> stays 888!)
-        // - `created_in_mid`: created in b_mid, modified in b_tip (slot 0 = 77) -> MUST return None & slot 0 = 0 at anchor!
-        // - `eoa_7702`: gained EIP-7702 code in b_tip (was EOA with KECCAK_EMPTY at anchor!)
-        // - `untouched`: balance=50, nonce=1, slot 0=12 (untouched across both blocks!)
-        build_synthetic_reth_v2_mdbx(
-            &dir,
-            b_tip,
-            h_tip,
-            false,
-            &[
-                (
-                    pool,
-                    RethAccount {
-                        nonce: 3,
-                        balance: U256::from(300u64),
-                        code_hash: pool_ch,
-                    },
-                ),
-                (
-                    created_in_mid,
-                    RethAccount {
-                        nonce: 2,
-                        balance: U256::from(500u64),
-                        code_hash: created_ch,
-                    },
-                ),
-                (
-                    eoa_7702,
-                    RethAccount {
-                        nonce: 5,
-                        balance: U256::from(1000u64),
-                        code_hash: del_7702_ch,
-                    },
-                ),
-                (
-                    untouched,
-                    RethAccount {
-                        nonce: 1,
-                        balance: U256::from(50u64),
-                        code_hash: KECCAK_EMPTY,
-                    },
-                ),
-            ],
-            &[
-                (pool, U256::ZERO, U256::from(999u64)),
-                (pool, U256::from(1u64), U256::from(42u64)),
-                (pool, U256::from(2u64), U256::from(888u64)),
-                (created_in_mid, U256::ZERO, U256::from(77u64)),
-                (untouched, U256::ZERO, U256::from(12u64)),
-            ],
-            &[
-                (pool_ch, pool_code.clone()),
-                (created_ch, created_code),
-                (del_7702_ch, del_7702_code),
-            ],
-        );
-
-        // Register canonical HeaderNumbers for b_anchor and b_mid (simulating Reth 2.12.1 V2 where CanonicalHeaders is empty!)
-        {
-            let env = Environment::builder().set_max_dbs(16).open(&dir).unwrap();
-            let tx = env.begin_rw_sync().unwrap();
-            let db_hn = tx.open_db(Some("HeaderNumbers")).unwrap();
-            tx.put(db_hn, h_anchor.as_slice(), &b_anchor.to_le_bytes(), WriteFlags::empty())
-                .unwrap();
-            tx.put(db_hn, h_mid.as_slice(), &b_mid.to_le_bytes(), WriteFlags::empty())
-                .unwrap();
-            tx.commit().unwrap();
-        }
-
-        // Unwind for b_mid (anchor -> mid):
-        let mut mid_accounts = HashMap::new();
-        // pool: balance changed 100 -> 200 in mid; nonce & code unchanged (omitted!)
-        mid_accounts.insert(
-            pool,
-            PreAccountPatch {
-                deleted: false,
-                balance: Some(U256::from(100u64)),
-                nonce: None,
-                code: None,
-                code_hash: None,
-            },
-        );
-        // created_in_mid: did NOT exist before mid!
-        mid_accounts.insert(
-            created_in_mid,
-            PreAccountPatch {
-                deleted: true,
-                ..Default::default()
-            },
-        );
-        let mut mid_storages = HashMap::new();
-        mid_storages.insert((pool, U256::ZERO), U256::from(111u64));
-        mid_storages.insert((pool, U256::from(1u64)), U256::ZERO); // newly written in mid
-        let unwind_mid = BlockPrestateUnwind {
-            block_number: b_mid,
-            block_hash: h_mid,
-            parent_hash: h_anchor,
-            pre_accounts: mid_accounts,
-            pre_storages: mid_storages,
-            pre_bytecodes: HashMap::new(),
-        };
-
-        // Unwind for b_tip (mid -> tip):
-        let mut tip_accounts = HashMap::new();
-        // pool: balance changed 200 -> 300 AND nonce changed 2 -> 3 in tip; code unchanged!
-        tip_accounts.insert(
-            pool,
-            PreAccountPatch {
-                deleted: false,
-                balance: Some(U256::from(200u64)),
-                nonce: Some(2),
-                code: None,
-                code_hash: None,
-            },
-        );
-        // created_in_mid: modified in tip after creation in mid (must stay deleted at anchor!)
-        tip_accounts.insert(
-            created_in_mid,
-            PreAccountPatch {
-                deleted: false,
-                balance: Some(U256::from(250u64)),
-                nonce: Some(1),
-                code: None,
-                code_hash: None,
-            },
-        );
-        // eoa_7702: gained EIP-7702 delegation in tip -> pre-state clears code back to KECCAK_EMPTY!
-        tip_accounts.insert(
-            eoa_7702,
-            PreAccountPatch {
-                deleted: false,
-                balance: None,
-                nonce: Some(4),
-                code: Some(Bytecode::default()),
-                code_hash: Some(KECCAK_EMPTY),
-            },
-        );
-        let mut tip_storages = HashMap::new();
-        tip_storages.insert((pool, U256::ZERO), U256::from(555u64)); // older 111 must win at anchor!
-        tip_storages.insert((created_in_mid, U256::ZERO), U256::from(33u64));
-        let unwind_tip = BlockPrestateUnwind {
-            block_number: b_tip,
-            block_hash: h_tip,
-            parent_hash: h_mid,
-            pre_accounts: tip_accounts,
-            pre_storages: tip_storages,
-            pre_bytecodes: HashMap::new(),
-        };
-
-        for open_mode in [MdbxOpenMode::CooperativeLibMdbx, MdbxOpenMode::ReadOnlyMmap] {
-            let db = StateDb::open_mdbx(&dir, open_mode, StateDbConfig::default()).unwrap();
-            // Set L1 head to b_tip so we also prove unwound reads at b_anchor never read/pollute b_tip L1!
-            db.set_block_head(b_tip, h_tip, &[]);
-            // Warm L1 at b_tip with tip values (`pool` balance=300, slot0=999)!
-            {
-                let l0 = L0Overlay::new();
-                let tip_view = db.view(h_tip, &l0).unwrap();
-                assert_eq!(tip_view.basic_ref(pool).unwrap().unwrap().balance, U256::from(300u64));
-                assert_eq!(tip_view.storage_ref(pool, U256::ZERO).unwrap(), U256::from(999u64));
-            }
-
-            // 1. Before pushing unwinds: b_anchor MUST fail closed with StaleTip!
-            assert!(matches!(
-                db.verify_tip_for_parent(h_anchor),
-                Err(StateDbError::StaleTip { .. })
-            ));
-
-            // 2. Push ONLY b_tip (gap at b_mid!): b_anchor MUST fail closed with StaleTip!
-            db.push_block_prestate_unwind(unwind_tip.clone());
-            assert!(matches!(
-                db.verify_tip_for_parent(h_anchor),
-                Err(StateDbError::StaleTip { .. })
-            ));
-            // But b_mid (1 block back) ALREADY works!
-            let mode_mid = db.verify_tip_for_parent(h_mid).unwrap();
-            assert!(matches!(mode_mid, VerifiedReadMode::MdbxWithUnwind { .. }));
-            {
-                let l0 = L0Overlay::new();
-                let v_mid = db.view_with_verified_mode(h_mid, mode_mid, &l0);
-                let p_mid = v_mid.basic_ref(pool).unwrap().unwrap();
-                assert_eq!(p_mid.balance, U256::from(200u64));
-                assert_eq!(p_mid.nonce, 2);
-                assert_eq!(p_mid.code_hash, pool_ch);
-                assert_eq!(v_mid.storage_ref(pool, U256::ZERO).unwrap(), U256::from(555u64));
-            }
-
-            // 3. Push b_mid with broken parent_hash -> MUST fail closed for h_anchor!
-            let mut bad_mid = unwind_mid.clone();
-            bad_mid.block_hash = B256::repeat_byte(0xee);
-            bad_mid.parent_hash = B256::repeat_byte(0xff);
-            db.push_block_prestate_unwind(bad_mid);
-            assert!(matches!(
-                db.verify_tip_for_parent(h_anchor),
-                Err(StateDbError::StaleTip { .. })
-            ));
-
-            // 4. Push exact hash-linked b_mid -> b_anchor MUST succeed with oldest-wins composition!
-            db.push_block_prestate_unwind(unwind_mid.clone());
-            // Dedup check: pushing same block_hash again is a no-op
-            let len_before = db.unwind_chain_len();
-            db.push_block_prestate_unwind(unwind_mid.clone());
-            assert_eq!(db.unwind_chain_len(), len_before);
-
-            let mode_a1 = db.verify_tip_for_parent(h_anchor).unwrap();
-            let mode_a2 = db.verify_tip_for_parent(h_anchor).unwrap();
-            // O(1) overlay cache reuse: exact same Arc pointer!
-            match (&mode_a1, &mode_a2) {
-                (
-                    VerifiedReadMode::MdbxWithUnwind { overlay: o1, .. },
-                    VerifiedReadMode::MdbxWithUnwind { overlay: o2, .. },
-                ) => {
-                    assert!(Arc::ptr_eq(o1, o2), "repeated verify_tip_for_parent must reuse cached Arc<UnwindOverlay>");
-                }
-                _ => panic!("expected MdbxWithUnwind"),
-            }
-
-            let l0 = L0Overlay::new();
-            let batch_tx = db.open_batch_tx(&mode_a1).unwrap();
-            let v_anchor =
-                db.view_with_verified_mode_and_tx(h_anchor, mode_a1, &l0, batch_tx.as_ref());
-
-            // `pool`: oldest balance=100 (from mid), nonce=2 (filled from tip!), unchanged code_hash=pool_ch (from MDBX!)
-            let p_a = v_anchor.basic_ref(pool).unwrap().unwrap();
-            assert_eq!(p_a.balance, U256::from(100u64));
-            assert_eq!(p_a.nonce, 2);
-            assert_eq!(p_a.code_hash, pool_ch);
-            assert_eq!(
-                v_anchor.code_by_hash_ref(pool_ch).unwrap().original_bytes().as_ref(),
-                pool_code.as_slice()
-            );
-            // `pool` storages: slot 0 = 111 (oldest wins over 555!), slot 1 = 0 (newly written in mid), slot 2 = 888 (untouched MDBX!)
-            assert_eq!(v_anchor.storage_ref(pool, U256::ZERO).unwrap(), U256::from(111u64));
-            assert_eq!(v_anchor.storage_ref(pool, U256::from(1u64)).unwrap(), U256::ZERO);
-            assert_eq!(v_anchor.storage_ref(pool, U256::from(2u64)).unwrap(), U256::from(888u64));
-
-            // `created_in_mid`: deleted=true in mid wins over tip patch -> None & storage 0!
-            assert_eq!(v_anchor.basic_ref(created_in_mid).unwrap(), None);
-            assert_eq!(v_anchor.storage_ref(created_in_mid, U256::ZERO).unwrap(), U256::ZERO);
-
-            // `eoa_7702`: code cleared back to KECCAK_EMPTY, nonce=4, balance=1000 preserved from MDBX!
-            let e_a = v_anchor.basic_ref(eoa_7702).unwrap().unwrap();
-            assert_eq!(e_a.balance, U256::from(1000u64));
-            assert_eq!(e_a.nonce, 4);
-            assert_eq!(e_a.code_hash, KECCAK_EMPTY);
-
-            // `untouched`: exact MDBX values!
-            let u_a = v_anchor.basic_ref(untouched).unwrap().unwrap();
-            assert_eq!(u_a.balance, U256::from(50u64));
-            assert_eq!(u_a.nonce, 1);
-            assert_eq!(v_anchor.storage_ref(untouched, U256::ZERO).unwrap(), U256::from(12u64));
-
-            // `block_hash_ref`: anchor block hash available, future block hash (> anchor) refused!
-            assert_eq!(v_anchor.block_hash_ref(b_anchor).unwrap(), h_anchor);
-            assert!(matches!(
-                v_anchor.block_hash_ref(b_tip),
-                Err(StateDbError::MissingBlockHash(_))
-            ));
-
-            // Verify tip L1 cache was NEVER corrupted by unwound reads at h_anchor!
-            let tip_view_after = db.view(h_tip, &l0).unwrap();
-            assert_eq!(tip_view_after.basic_ref(pool).unwrap().unwrap().balance, U256::from(300u64));
-            assert_eq!(tip_view_after.storage_ref(pool, U256::ZERO).unwrap(), U256::from(999u64));
-        }
-
-        // 5. Verify bounded 64-block eviction (evicts oldest block_number even when pushed out of order!)
-        let mem_db = StateDb::new_memory_only(StateDbConfig::default());
-        for i in (1u64..=70).rev() {
-            let mut bh = [0u8; 32];
-            bh[24..32].copy_from_slice(&i.to_be_bytes());
-            let mut ph = [0u8; 32];
-            ph[24..32].copy_from_slice(&(i - 1).to_be_bytes());
-            mem_db.push_block_prestate_unwind(BlockPrestateUnwind {
-                block_number: i,
-                block_hash: B256::from(bh),
-                parent_hash: B256::from(ph),
-                pre_accounts: HashMap::new(),
-                pre_storages: HashMap::new(),
-                pre_bytecodes: HashMap::new(),
-            });
-        }
-        assert_eq!(mem_db.unwind_chain_len(), MAX_HISTORICAL_UNWIND_BLOCKS);
-        let chain = mem_db.unwind_chain.read().unwrap();
-        let min_kept = chain.by_hash.values().map(|u| u.block_number).min().unwrap();
-        let max_kept = chain.by_hash.values().map(|u| u.block_number).max().unwrap();
-        assert_eq!(min_kept, 7);
-        assert_eq!(max_kept, 70);
-
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
     fn p0_03_missing_required_mdbx_tables_fail_closed_never_zero_or_none() {
         let tip_block = 26_693_000u64;
         let tip_hash = B256::repeat_byte(0x73);
@@ -8402,7 +7030,6 @@ pub(crate) mod tests {
         // 2. End-to-end coherence on real MDBX:
         //    - same `block_hash` serves identical values from `BlockReadCache` with 0 extra MDBX reads
         //    - `L0Overlay` sits strictly above `BlockReadCache` and NEVER leaks mutations into base cache
-        //    - `MdbxPlusTipDelta` never pollutes `BlockReadCache`
         //    - **same-height reorg** (`hash_a -> hash_b` at SAME height `N`) atomically evicts ALL stale slots!
         let dir = temp_dir("u3_item4_block_read_cache_reorg");
         let height = 26_701_004u64;
@@ -8534,33 +7161,6 @@ pub(crate) mod tests {
             assert_eq!(
                 live_db.active_block_read_cache().map(|c| c.block_hash()),
                 Some(hash_a)
-            );
-        }
-
-        // Apply TipDelta at height+1: must NOT touch/pollute `BlockReadCache`!
-        let hash_next = B256::repeat_byte(0xcc);
-        let td = TipDeltaOverlay::from_verified_chain(
-            height,
-            hash_a,
-            &[VerifiedBlockDelta {
-                block_number: height + 1,
-                block_hash: hash_next,
-                parent_hash: hash_a,
-                accounts: HashMap::new(),
-                storages: [((pool, U256::ZERO), U256::from(555u64))].into_iter().collect(),
-                bytecodes: HashMap::new(),
-            }],
-        )
-        .unwrap();
-        live_db.apply_verified_tip_delta(td).unwrap();
-        assert!(live_db.active_block_read_cache().is_none());
-        {
-            let view_td = live_db.view(hash_next, &empty_l0).unwrap();
-            assert!(matches!(view_td.mode(), VerifiedReadMode::MdbxPlusTipDelta { .. }));
-            assert_eq!(view_td.storage_ref(pool, U256::ZERO).unwrap(), U256::from(555u64));
-            assert!(
-                live_db.active_block_read_cache().is_none(),
-                "MdbxPlusTipDelta MUST NOT populate BlockReadCache"
             );
         }
 
@@ -9174,45 +7774,34 @@ pub(crate) mod tests {
                 U256::from(222u64)
             );
 
-            let hash_next = B256::repeat_byte(0xa2);
-            let td = Arc::new(
-                TipDeltaOverlay::from_verified_chain(
-                    height,
-                    hash_a,
-                    &[VerifiedBlockDelta {
-                        block_number: height + 1,
-                        block_hash: hash_next,
-                        parent_hash: hash_a,
-                        accounts: HashMap::new(),
-                        storages: [((pool, U256::ZERO), U256::from(333u64))]
-                            .into_iter()
-                            .collect(),
-                        bytecodes: HashMap::new(),
-                    }],
-                )
-                .unwrap(),
+            // Passing `cache_t1` under `VerifiedSeedOnly` MUST ignore mismatched `BlockReadCache`!
+            let hash_seeded = B256::repeat_byte(0xa2);
+            db1.seed_verified_block_state(
+                height + 1,
+                hash_seeded,
+                [],
+                [((pool, U256::ZERO), U256::from(333u64))],
+                [],
+                &[],
             );
-            let mode_td = VerifiedReadMode::MdbxPlusTipDelta {
-                mdbx_persisted_block: height,
-                meta_txnid: txnid_2,
-                overlay: td,
-            };
-            let v_td = db1.view_with_verified_mode_tx_and_cache(
-                hash_next,
-                mode_td,
+            let v_seed = db1.view_with_verified_mode_tx_and_cache(
+                hash_seeded,
+                VerifiedReadMode::VerifiedSeedOnly,
                 &empty_l0,
-                Some(&tx_t2),
+                None,
                 Some(Arc::clone(&cache_t1)),
             );
             assert_eq!(
-                v_td.storage_ref(pool, U256::ZERO).unwrap(),
+                v_seed.storage_ref(pool, U256::ZERO).unwrap(),
                 U256::from(333u64)
             );
             assert_eq!(
-                v_td.storage_ref(pool, U256::from(1u64)).unwrap(),
+                v_seed.storage_ref(pool, U256::from(1u64)).unwrap(),
                 U256::ZERO,
-                "MdbxPlusTipDelta MUST ignore mismatched BlockReadCache (never serve poisoned slot 1)"
+                "VerifiedSeedOnly MUST ignore mismatched BlockReadCache (never serve poisoned slot 1)"
             );
+            // Reset seeded state so subsequent step 5 runs cleanly against DirectMdbxTip.
+            db1.set_block_head(height + 2, B256::repeat_byte(0xa3), &[]);
         }
 
         // 5. Mismatched `MdbxBatchTx` (older `meta_txnid = txnid_1`) passed into SAME `db1` with
@@ -9377,14 +7966,129 @@ pub(crate) mod tests {
         let _ = std::fs::remove_dir_all(&v2_dir);
     }
 
-    #[test]
-    fn c12_1_statedb_offline_sqlite_backend_serves_r2_and_r3a_without_seeder() {
-        let dir = temp_dir("c12_1_statedb_offline_sqlite");
-        let sqlite_path = dir.join("recorded-tape.sqlite");
+    struct MockHistoricalStateReader {
+        hash_to_block: HashMap<B256, u64>,
+        block_to_hash: HashMap<u64, B256>,
+        accounts: HashMap<(u64, Address), Option<HistoricalAccountState>>,
+        storages: HashMap<(u64, Address, U256), U256>,
+        resolve_calls: AtomicUsize,
+        account_calls: AtomicUsize,
+        storage_calls: AtomicUsize,
+        code_by_hash_calls: AtomicUsize,
+        block_hash_calls: AtomicUsize,
+    }
 
+    impl MockHistoricalStateReader {
+        fn new() -> Self {
+            Self {
+                hash_to_block: HashMap::new(),
+                block_to_hash: HashMap::new(),
+                accounts: HashMap::new(),
+                storages: HashMap::new(),
+                resolve_calls: AtomicUsize::new(0),
+                account_calls: AtomicUsize::new(0),
+                storage_calls: AtomicUsize::new(0),
+                code_by_hash_calls: AtomicUsize::new(0),
+                block_hash_calls: AtomicUsize::new(0),
+            }
+        }
+
+        fn insert_block(&mut self, number: u64, hash: B256) {
+            self.hash_to_block.insert(hash, number);
+            self.block_to_hash.insert(number, hash);
+        }
+
+        fn insert_account(
+            &mut self,
+            block_number: u64,
+            address: Address,
+            account: Option<HistoricalAccountState>,
+        ) {
+            self.accounts.insert((block_number, address), account);
+        }
+
+        fn insert_storage(&mut self, block_number: u64, address: Address, slot: U256, val: U256) {
+            self.storages.insert((block_number, address, slot), val);
+        }
+    }
+
+    impl HistoricalStateReader for MockHistoricalStateReader {
+        fn resolve_block_number(&self, block_hash: B256) -> Result<Option<u64>, String> {
+            self.resolve_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(self.hash_to_block.get(&block_hash).copied())
+        }
+
+        fn read_account(
+            &self,
+            block_number: u64,
+            block_hash: B256,
+            address: Address,
+        ) -> Result<Option<HistoricalAccountState>, String> {
+            self.account_calls.fetch_add(1, Ordering::Relaxed);
+            if self.block_to_hash.get(&block_number) != Some(&block_hash) {
+                return Err(format!("block hash mismatch for block {block_number}"));
+            }
+            Ok(self.accounts.get(&(block_number, address)).cloned().flatten())
+        }
+
+        fn read_storage(
+            &self,
+            block_number: u64,
+            block_hash: B256,
+            address: Address,
+            slot: U256,
+        ) -> Result<U256, String> {
+            self.storage_calls.fetch_add(1, Ordering::Relaxed);
+            if self.block_to_hash.get(&block_number) != Some(&block_hash) {
+                return Err(format!("block hash mismatch for block {block_number}"));
+            }
+            Ok(self
+                .storages
+                .get(&(block_number, address, slot))
+                .copied()
+                .unwrap_or(U256::ZERO))
+        }
+
+        fn read_code_at_address(
+            &self,
+            block_number: u64,
+            block_hash: B256,
+            address: Address,
+        ) -> Result<Bytes, String> {
+            if self.block_to_hash.get(&block_number) != Some(&block_hash) {
+                return Err(format!("block hash mismatch for block {block_number}"));
+            }
+            Ok(self
+                .accounts
+                .get(&(block_number, address))
+                .and_then(|opt| opt.as_ref())
+                .and_then(|a| a.code.clone())
+                .unwrap_or_default())
+        }
+
+        fn read_code_by_hash(&self, _code_hash: B256) -> Result<Option<Bytes>, String> {
+            self.code_by_hash_calls.fetch_add(1, Ordering::Relaxed);
+            Ok(None)
+        }
+
+        fn read_block_hash(&self, block_number: u64) -> Result<B256, String> {
+            self.block_hash_calls.fetch_add(1, Ordering::Relaxed);
+            self.block_to_hash
+                .get(&block_number)
+                .copied()
+                .ok_or_else(|| format!("missing block hash for {block_number}"))
+        }
+    }
+
+    #[test]
+    fn cut1_historical_rpc_cache_isolation_selection_order_and_zero_extra_code_rpcs() {
+        let dir = temp_dir("cut1_historical_rpc_hybrid");
+        let bh99 = B256::repeat_byte(0x99);
         let bh100 = B256::repeat_byte(0xa0);
         let bh101 = B256::repeat_byte(0xa1);
         let bh102 = B256::repeat_byte(0xa2);
+        let bh_tip = B256::repeat_byte(0xa3);
+        let bh_seeded = B256::repeat_byte(0xa4);
         let unknown_bh = B256::repeat_byte(0xff);
 
         let contract = Address::repeat_byte(0x42);
@@ -9394,133 +8098,106 @@ pub(crate) mod tests {
         let slot1 = U256::from(1u64);
         let slot2 = U256::from(2u64);
 
-        let raw_code = vec![0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3];
+        // Use a unique bytecode payload so global_immutable_bytecode_cache starts cold for this test.
+        let mut raw_code = vec![0x7f];
+        raw_code.extend_from_slice(b"cut1_historical_rpc_unique_code!");
+        raw_code.extend_from_slice(&[0x50, 0x60, 0x2a, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
         let code_hash = keccak256(&raw_code);
-        let analyzed = Bytecode::new_raw_checked(Bytes::from(raw_code.clone())).unwrap();
+        assert!(global_immutable_bytecode_cache().get(code_hash).is_none());
 
-        let recorder = StateDbReadRecorder::new();
-        recorder.set_metadata("schema", "c12.tape.sqlite.v1");
-        let coinbase = Address::repeat_byte(0xcc);
-        let prevrandao = B256::repeat_byte(0xdd);
-        recorder.record_block_header(
-            &BlockHeaderSummary {
-                number: 100,
-                hash: bh100,
-                parent_hash: B256::repeat_byte(0x9f),
-                timestamp_sec: 1_798_500_000,
-                base_fee_per_gas_wei: 1_000_000_000,
-                gas_limit: 36_000_000,
-                gas_used: 12_000_000,
-                slot: None,
-            },
-            coinbase,
-            prevrandao,
-        );
-        recorder.record_block_header(
-            &BlockHeaderSummary {
-                number: 101,
-                hash: bh101,
-                parent_hash: bh100,
-                timestamp_sec: 1_798_500_012,
-                base_fee_per_gas_wei: 1_200_000_000,
-                gas_limit: 36_000_000,
-                gas_used: 15_000_000,
-                slot: None,
-            },
-            coinbase,
-            prevrandao,
-        );
-        recorder.record_block_header(
-            &BlockHeaderSummary {
-                number: 102,
-                hash: bh102,
-                parent_hash: bh101,
-                timestamp_sec: 1_798_500_024,
-                base_fee_per_gas_wei: 1_500_000_000,
-                gas_limit: 36_000_000,
-                gas_used: 18_000_000,
-                slot: None,
-            },
-            coinbase,
-            prevrandao,
-        );
+        let mut mock = MockHistoricalStateReader::new();
+        mock.insert_block(99, bh99);
+        mock.insert_block(100, bh100);
+        mock.insert_block(101, bh101);
+        mock.insert_block(102, bh102);
 
-        // Record multi-block accounts, bytecodes, and storage slots (including cleared-to-zero
-        // slot delta and deleted/created account delta).
-        recorder.record_bytecode(code_hash, &analyzed);
-        let acct_c_100 = AccountInfo {
-            balance: U256::from(1_000u64),
-            nonce: 1,
-            code_hash,
-            code: None,
-            account_id: None,
-        };
-        let acct_c_101 = AccountInfo {
-            balance: U256::from(2_500u64),
-            nonce: 2,
-            code_hash,
-            code: None,
-            account_id: None,
-        };
-        let acct_eoa_100 = AccountInfo {
-            balance: U256::from(9_000u64),
-            nonce: 7,
-            code_hash: KECCAK_EMPTY,
-            code: None,
-            account_id: None,
-        };
-        recorder.record_account(100, contract, Some(&acct_c_100));
-        recorder.record_account(101, contract, Some(&acct_c_101));
-        recorder.record_account(102, contract, Some(&acct_c_101)); // unchanged at 102
-        recorder.record_account(100, eoa, Some(&acct_eoa_100));
-        recorder.record_account(100, ephemeral, None);
-        recorder.record_account(
+        // Block 100 state
+        mock.insert_account(
+            100,
+            contract,
+            Some(HistoricalAccountState::from_parts(
+                1,
+                U256::from(1_000u64),
+                Bytes::from(raw_code.clone()),
+            )),
+        );
+        mock.insert_account(
+            100,
+            eoa,
+            Some(HistoricalAccountState::from_parts(
+                7,
+                U256::from(9_000u64),
+                Bytes::new(),
+            )),
+        );
+        mock.insert_account(100, ephemeral, None);
+        mock.insert_storage(100, contract, slot0, U256::from(111u64));
+        mock.insert_storage(100, contract, slot1, U256::from(555u64));
+
+        // Block 101 state (mutated balance, nonce, slot0, added slot2)
+        mock.insert_account(
+            101,
+            contract,
+            Some(HistoricalAccountState::from_parts(
+                2,
+                U256::from(2_500u64),
+                Bytes::from(raw_code.clone()),
+            )),
+        );
+        mock.insert_account(
+            101,
+            eoa,
+            Some(HistoricalAccountState::from_parts(
+                7,
+                U256::from(9_000u64),
+                Bytes::new(),
+            )),
+        );
+        mock.insert_storage(101, contract, slot0, U256::from(222u64));
+        mock.insert_storage(101, contract, slot1, U256::from(555u64));
+        mock.insert_storage(101, contract, slot2, U256::from(888u64));
+
+        // Block 102 state (slot0 cleared to 0, ephemeral account created)
+        mock.insert_account(
+            102,
+            contract,
+            Some(HistoricalAccountState::from_parts(
+                2,
+                U256::from(2_500u64),
+                Bytes::from(raw_code.clone()),
+            )),
+        );
+        mock.insert_account(
+            102,
+            eoa,
+            Some(HistoricalAccountState::from_parts(
+                7,
+                U256::from(9_000u64),
+                Bytes::new(),
+            )),
+        );
+        mock.insert_account(
             102,
             ephemeral,
-            Some(&AccountInfo {
-                balance: U256::from(77u64),
-                nonce: 1,
-                code_hash: KECCAK_EMPTY,
-                code: None,
-                account_id: None,
-            }),
+            Some(HistoricalAccountState::from_parts(
+                1,
+                U256::from(77u64),
+                Bytes::new(),
+            )),
         );
+        mock.insert_storage(102, contract, slot0, U256::ZERO);
+        mock.insert_storage(102, contract, slot1, U256::from(555u64));
+        mock.insert_storage(102, contract, slot2, U256::from(888u64));
 
-        recorder.record_storage(100, contract, slot0, U256::from(111u64));
-        recorder.record_storage(101, contract, slot0, U256::from(222u64));
-        recorder.record_storage(102, contract, slot0, U256::ZERO); // cleared to zero at 102!
-        recorder.record_storage(100, contract, slot1, U256::from(555u64));
-        recorder.record_storage(101, contract, slot2, U256::from(888u64)); // first observed at 101
+        let mock_arc = Arc::new(mock);
+        let reader_dyn: Arc<dyn HistoricalStateReader> = mock_arc.clone();
 
-        let stats = recorder
-            .flush_to_sqlite(&sqlite_path)
-            .expect("flush recorded sqlite fixture");
-        assert_eq!(stats.base_block, 100);
-        assert_eq!(stats.headers_written, 4); // 99 (parent_hash of 100) + 100 + 101 + 102
-        assert_eq!(stats.bytecodes_written, 1);
-        assert!(stats.account_deltas_written >= 2);
-        assert!(stats.storage_deltas_written >= 2);
-
-        // Open native offline SQLite `StateDb` (ZERO PreSizingStateSeeder, ZERO MDBX!).
-        let fixture =
-            Arc::new(OfflineSqliteStateFixture::open_readonly(&sqlite_path).expect("open fixture"));
-        assert!(fixture.all_block_headers().expect("all headers").len() >= 3);
-        let db = StateDb::open_offline_sqlite(Arc::clone(&fixture)).expect("open_offline_sqlite");
-        assert!(db.has_offline_sqlite());
+        // 1. Standalone HistoricalRpc StateDb
+        let db = StateDb::open_historical_rpc(Arc::clone(&reader_dyn), StateDbConfig::default());
+        assert!(db.has_historical_reader());
         assert!(!db.has_mdbx());
-        assert_eq!(db.is_offline_sqlite_mode(bh100), Some(100));
-        assert_eq!(db.is_offline_sqlite_mode(bh101), Some(101));
-        assert_eq!(db.is_offline_sqlite_mode(bh102), Some(102));
-        assert_eq!(db.is_offline_sqlite_mode(unknown_bh), None);
-        assert!(matches!(
-            db.verify_tip_for_parent(bh100),
-            Ok(VerifiedReadMode::OfflineSqlite {
-                block_number: 100,
-                block_hash
-            }) if block_hash == bh100
-        ));
 
-        // Fail closed with `StaleTip` on unknown block hash or B256::ZERO!
+        // Unknown hash & zero hash MUST fail closed with StaleTip!
         assert!(matches!(
             db.verify_tip_for_parent(unknown_bh),
             Err(StateDbError::StaleTip { .. })
@@ -9530,7 +8207,28 @@ pub(crate) mod tests {
             Err(StateDbError::StaleTip { .. })
         ));
 
-        // Verify exact point-in-time reads across heights 100 -> 101 -> 102 with L0 overlay!
+        // Repeated verify_tip_for_parent on bh100 caches hash->number (only 1 resolve_block_number RPC!)
+        let resolves_before = mock_arc.resolve_calls.load(Ordering::Relaxed);
+        assert!(matches!(
+            db.verify_tip_for_parent(bh100),
+            Ok(VerifiedReadMode::HistoricalRpc {
+                block_number: 100,
+                block_hash,
+            }) if block_hash == bh100
+        ));
+        assert!(matches!(
+            db.verify_tip_for_parent(bh100),
+            Ok(VerifiedReadMode::HistoricalRpc {
+                block_number: 100,
+                block_hash,
+            }) if block_hash == bh100
+        ));
+        assert_eq!(
+            mock_arc.resolve_calls.load(Ordering::Relaxed),
+            resolves_before + 1,
+            "repeated verify_tip_for_parent on same block_hash must hit historical_hash_to_block cache"
+        );
+
         let mut l0 = L0Overlay::default();
         let ov_slot = U256::from(99u64);
         let mut ov_diff = FastHashMap::default();
@@ -9543,37 +8241,69 @@ pub(crate) mod tests {
             },
         );
 
+        // Cold reads at block 100 populate BlockReadCache AND global_immutable_bytecode_cache!
         let v100 = db.view(bh100, &l0).expect("view@100");
-        assert_eq!(v100.basic_ref(contract).unwrap().unwrap().balance, U256::from(1_000u64));
-        assert_eq!(v100.basic_ref(contract).unwrap().unwrap().nonce, 1);
+        let c100 = v100.basic_ref(contract).unwrap().unwrap();
+        assert_eq!(c100.balance, U256::from(1_000u64));
+        assert_eq!(c100.nonce, 1);
+        assert_eq!(c100.code_hash, code_hash);
         assert!(v100.basic_ref(ephemeral).unwrap().is_none());
         assert_eq!(v100.storage_ref(contract, slot0).unwrap(), U256::from(111u64));
         assert_eq!(v100.storage_ref(contract, slot1).unwrap(), U256::from(555u64));
         assert_eq!(v100.storage_ref(contract, ov_slot).unwrap(), U256::from(7777u64));
+        // code_by_hash_ref MUST hit global_immutable_bytecode_cache with ZERO extra RPCs!
         assert_eq!(
             v100.code_by_hash_ref(code_hash).unwrap().original_bytes().as_ref(),
             raw_code.as_slice()
         );
+        assert_eq!(
+            mock_arc.code_by_hash_calls.load(Ordering::Relaxed),
+            0,
+            "code_by_hash_ref must hit bytecode cached during read_account with 0 extra RPCs"
+        );
+        // block_hash_ref: <= 100 resolves (current block O(1), earlier block via reader+cache), > 100 fails closed!
         assert_eq!(v100.block_hash_ref(100).unwrap(), bh100);
-        // Future block hash must NOT be exposed at height 100!
+        assert_eq!(v100.block_hash_ref(99).unwrap(), bh99);
         assert!(matches!(
             v100.block_hash_ref(101),
             Err(StateDbError::MissingBlockHash(101))
         ));
-        // BlockReadCache MUST bind to `(db_instance_id, bh100, 100)` and NEVER touch `l1_shards`!
+
+        // Second reads on SAME block 100 MUST hit per-block cache with ZERO additional RPC calls!
+        let acct_calls_after_cold = mock_arc.account_calls.load(Ordering::Relaxed);
+        let sto_calls_after_cold = mock_arc.storage_calls.load(Ordering::Relaxed);
+        let bh_calls_after_cold = mock_arc.block_hash_calls.load(Ordering::Relaxed);
+        let v100_warm = db.view(bh100, &l0).expect("warm view@100");
+        assert_eq!(v100_warm.basic_ref(contract).unwrap().unwrap().balance, U256::from(1_000u64));
+        assert!(v100_warm.basic_ref(ephemeral).unwrap().is_none());
+        assert_eq!(v100_warm.storage_ref(contract, slot0).unwrap(), U256::from(111u64));
+        assert_eq!(v100_warm.storage_ref(contract, slot1).unwrap(), U256::from(555u64));
+        assert_eq!(v100_warm.block_hash_ref(99).unwrap(), bh99);
+        assert_eq!(mock_arc.account_calls.load(Ordering::Relaxed), acct_calls_after_cold);
+        assert_eq!(mock_arc.storage_calls.load(Ordering::Relaxed), sto_calls_after_cold);
+        assert_eq!(mock_arc.block_hash_calls.load(Ordering::Relaxed), bh_calls_after_cold);
+
+        // BlockReadCache MUST bind to `(db_instance_id, bh100, 100)` with historical high-water
+        // bounds (524,288 accounts / 4,194,304 slots) and NEVER touch `l1_shards`!
         let cache100 = db.active_block_read_cache().expect("bound BlockReadCache@100");
         assert_eq!(cache100.db_instance_id(), db.db_instance_id());
         assert_eq!(cache100.block_hash(), bh100);
         assert_eq!(cache100.meta_txnid(), 100);
-        assert!(cache100.account_len() >= 1);
-        assert!(cache100.storage_len() >= 2);
+        assert_eq!(
+            cache100.max_accounts_per_shard(),
+            BLOCK_READ_CACHE_HISTORICAL_MAX_ACCOUNTS_PER_SHARD
+        );
+        assert_eq!(
+            cache100.max_slots_per_shard(),
+            BLOCK_READ_CACHE_HISTORICAL_MAX_SLOTS_PER_SHARD
+        );
         for shard in &db.l1_shards {
             let g = shard.0.read().unwrap();
-            assert!(g.accounts.is_empty(), "OfflineSqlite MUST NOT touch l1_shards.accounts");
-            assert!(g.storages.is_empty(), "OfflineSqlite MUST NOT touch l1_shards.storages");
+            assert!(g.accounts.is_empty(), "HistoricalRpc MUST NOT touch l1_shards.accounts");
+            assert!(g.storages.is_empty(), "HistoricalRpc MUST NOT touch l1_shards.storages");
         }
 
-        // Advance to block 101: BlockReadCache atomically rotates and delta values apply!
+        // Advance to block 101: BlockReadCache atomically rotates (zero stale reads from block 100!)
         let v101 = db.view(bh101, &l0).expect("view@101");
         assert_eq!(v101.basic_ref(contract).unwrap().unwrap().balance, U256::from(2_500u64));
         assert_eq!(v101.basic_ref(contract).unwrap().unwrap().nonce, 2);
@@ -9584,17 +8314,102 @@ pub(crate) mod tests {
         let cache101 = db.active_block_read_cache().expect("bound BlockReadCache@101");
         assert_eq!(cache101.block_hash(), bh101);
         assert_eq!(cache101.meta_txnid(), 101);
+        assert!(!Arc::ptr_eq(&cache100, &cache101));
 
-        // Advance to block 102: zeroed storage delta + created account delta both reflect cleanly!
+        // Passing block 100's cache to a block 101 view MUST be ignored (cache isolation)!
+        let v101_stale_cache = db.view_with_verified_mode_tx_and_cache(
+            bh101,
+            VerifiedReadMode::HistoricalRpc {
+                block_number: 101,
+                block_hash: bh101,
+            },
+            &l0,
+            None,
+            Some(Arc::clone(&cache100)),
+        );
+        assert_eq!(v101_stale_cache.storage_ref(contract, slot0).unwrap(), U256::from(222u64));
+        assert_eq!(v101_stale_cache.basic_ref(contract).unwrap().unwrap().balance, U256::from(2_500u64));
+
+        // Advance to block 102: zeroed storage + newly created ephemeral account reflect cleanly!
         let v102 = db.view(bh102, &l0).expect("view@102");
         assert_eq!(v102.storage_ref(contract, slot0).unwrap(), U256::ZERO);
         assert_eq!(v102.basic_ref(ephemeral).unwrap().unwrap().balance, U256::from(77u64));
         assert_eq!(v102.basic_ref(eoa).unwrap().unwrap().balance, U256::from(9_000u64));
-        for shard in &db.l1_shards {
-            let g = shard.0.read().unwrap();
-            assert!(g.accounts.is_empty(), "OfflineSqlite MUST NOT touch l1_shards.accounts");
-            assert!(g.storages.is_empty(), "OfflineSqlite MUST NOT touch l1_shards.storages");
-        }
+
+        // Switching BACK to an older block (100 after 102) MUST rotate BlockReadCache cleanly (no rollback trap!)
+        let v100_again = db.view(bh100, &l0).expect("re-view@100");
+        assert_eq!(v100_again.storage_ref(contract, slot0).unwrap(), U256::from(111u64));
+        assert_eq!(v100_again.basic_ref(contract).unwrap().unwrap().balance, U256::from(1_000u64));
+        assert_eq!(db.active_block_read_cache().map(|c| c.block_hash()), Some(bh100));
+
+        // 2. Hybrid StateDb (MDBX + HistoricalRpc + VerifiedSeedOnly) verifies exact selection order:
+        //    VerifiedSeedOnly -> DirectMdbxTip -> HistoricalRpc -> StaleTip!
+        build_synthetic_reth_v2_mdbx(
+            &dir,
+            103,
+            bh_tip,
+            false,
+            &[(
+                contract,
+                RethAccount {
+                    nonce: 9,
+                    balance: U256::from(9_999u64),
+                    code_hash,
+                },
+            )],
+            &[(contract, slot0, U256::from(999u64))],
+            &[(code_hash, raw_code.clone())],
+        );
+        let hybrid = StateDb::open_mdbx(&dir, MdbxOpenMode::CooperativeLibMdbx, StateDbConfig::default())
+            .expect("open mdbx")
+            .with_historical_reader(Arc::clone(&reader_dyn));
+        hybrid.seed_verified_block_state(104, bh_seeded, [], [], [], &[]);
+
+        assert!(matches!(
+            hybrid.verify_tip_for_parent(bh_seeded),
+            Ok(VerifiedReadMode::VerifiedSeedOnly)
+        ));
+        assert!(matches!(
+            hybrid.verify_tip_for_parent(bh_tip),
+            Ok(VerifiedReadMode::DirectMdbxTip { mdbx_persisted_block: 103, .. })
+        ));
+        assert!(matches!(
+            hybrid.verify_tip_for_parent(bh101),
+            Ok(VerifiedReadMode::HistoricalRpc { block_number: 101, block_hash }) if block_hash == bh101
+        ));
+        assert!(matches!(
+            hybrid.verify_tip_for_parent(unknown_bh),
+            Err(StateDbError::StaleTip { mdbx_persisted_block: 103, .. })
+        ));
+
+        let empty_l0 = L0Overlay::new();
+        let v_tip = hybrid.view(bh_tip, &empty_l0).unwrap();
+        assert_eq!(v_tip.storage_ref(contract, slot0).unwrap(), U256::from(999u64));
+        let tip_cache = hybrid
+            .active_block_read_cache()
+            .expect("DirectMdbxTip BlockReadCache");
+        assert_eq!(
+            tip_cache.max_accounts_per_shard(),
+            BLOCK_READ_CACHE_MAX_ACCOUNTS_PER_SHARD
+        );
+        assert_eq!(
+            tip_cache.max_slots_per_shard(),
+            BLOCK_READ_CACHE_MAX_SLOTS_PER_SHARD
+        );
+
+        let v_hist = hybrid.view(bh101, &empty_l0).unwrap();
+        assert_eq!(v_hist.storage_ref(contract, slot0).unwrap(), U256::from(222u64));
+        let hist_cache = hybrid
+            .active_block_read_cache()
+            .expect("HistoricalRpc BlockReadCache");
+        assert_eq!(
+            hist_cache.max_accounts_per_shard(),
+            BLOCK_READ_CACHE_HISTORICAL_MAX_ACCOUNTS_PER_SHARD
+        );
+        assert_eq!(
+            hist_cache.max_slots_per_shard(),
+            BLOCK_READ_CACHE_HISTORICAL_MAX_SLOTS_PER_SHARD
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

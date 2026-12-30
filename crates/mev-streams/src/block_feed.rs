@@ -5,12 +5,12 @@
 //!   immediate same-height & parent-hash-discontinuity reorg detection, RFC 6455 `Ping -> Pong`
 //!   isolation from business head watchdog (R-16 / R-26), exponential backoff reconnect, and clean
 //!   cancellation via shutdown token.
-//! - [`ReplayBlockFeed`]: Offline Stage 0 fixture feeder supporting `headers.jsonl` and read-only
-//!   SQLite `headers` tables, fail-closed parent-hash chain validation, synthetic reorg injection,
-//!   and `ReplayTimingMode::{Sequential, EventOverlap, Wall1x}` pacing via injected `RuntimeClock`.
+//! - [`ReplayBlockFeed`]: Offline `input-journal.zst` feeder resolving canonical header bodies
+//!   from local Reth (or injected fetcher), with fail-closed parent-hash chain validation,
+//!   synthetic reorg injection, and `ReplayTimingMode::{Sequential, EventOverlap, Wall1x}` pacing.
 //! - [`AcceptBlockFeed`]: Single-anchor feeder for `mev-searcher accept`, loaded from Stage 0
-//!   `package-a-sealed-acceptance/` metadata, standalone header JSON, read-only SQLite fixture,
-//!   or local loopback Reth RPC (`http://127.0.0.1:8545`, 0 Alchemy CU).
+//!   `package-a-sealed-acceptance/` metadata, standalone header JSON, or local loopback Reth RPC
+//!   (`http://127.0.0.1:8545`, 0 Alchemy CU).
 
 #![forbid(unsafe_code)]
 
@@ -28,9 +28,11 @@ pub use header_parse::{
     scrub_endpoint_url, BeaconHeadSseEvent, BlockFeedError, ObservedHeaderDetails, RawSseEvent,
     SseFrameParser,
 };
-pub use live::{LiveBlockFeed, LiveBlockFeedConfig, LiveBlockFeedMetrics, LiveBlockFeedShutdown};
+pub use live::{
+    parse_new_heads_notification, LiveBlockFeed, LiveBlockFeedConfig, LiveBlockFeedMetrics,
+    LiveBlockFeedShutdown,
+};
 pub use replay::{
-    is_recoverable_snapshot_incompatibility_error, load_headers_from_jsonl,
-    load_headers_from_sqlite, validate_parent_chain, ReplayBlockFeed, ReplayBlockFeedOptions,
-    ReplayRecoverySource, ReplayRecoverySummary,
+    read_journal_head_arrivals, validate_parent_chain, JournalHeadArrival, ReplayBlockFeed,
+    ReplayBlockFeedOptions, ReplayCommittedHeadGate, Wall1xFirstBlockReadyGate,
 };

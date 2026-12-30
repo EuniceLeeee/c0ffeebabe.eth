@@ -17,17 +17,16 @@ use std::sync::Arc;
 
 use alloy_primitives::{Address, U256};
 use mev_contracts::{
-    EntryMode, LiveSafetyConfig, OpportunitySource, OrderflowStreamKind, RebasedWall1xClock,
-    ReplayTimingMode, RuntimeClock, SourceExecutionProfileTable, SystemClock, VirtualClock,
-    WaveChannelKind,
+    EntryMode, InputJournalMetadataPeek, InputJournalReader, LiveSafetyConfig, OpportunitySource,
+    OrderflowStreamKind, RebasedWall1xClock, ReplayTimingMode, RuntimeClock,
+    SourceExecutionProfileTable, SystemClock, VirtualClock, WaveChannelKind, INPUT_JOURNAL_FILENAME,
 };
 use mev_core::evaluator::ReplayDiscipline;
-use mev_streams::orderflow::replay::{load_tape_manifest, DEFAULT_PERSISTENT_TAPE_DIR};
 use mev_submitter::safety::{assert_pending_bounded_live_session, BoundedLiveSessionMarker};
 use mev_submitter::{clamp_ofa_target_block_span, DEFAULT_OFA_TARGET_BLOCK_SPAN};
 use serde::Deserialize;
 
-use crate::cli::{AcceptArgs, CliReplayDiscipline, CommonBootstrapArgs, LiveArgs, ReplayArgs};
+use crate::cli::{AcceptArgs, CliReplayMode, CommonBootstrapArgs, LiveArgs, ReplayArgs};
 
 /// Default mainnet BotVM executor address (`profile.json` / `PRODUCTION_BOTVM_ADDRESS`).
 pub const CANONICAL_DRY_RUN_EXECUTOR: &str = "0xC02FC3e648d963F146f60bcEb3C5A5488EB333e9";
@@ -40,12 +39,6 @@ pub const CANONICAL_DRY_RUN_TIPPER: &str = "0x7777777777777777777777777777777777
 pub trait EnvSource {
     fn get(&self, key: &str) -> Option<String>;
     fn keys_with_prefix(&self, prefix: &str) -> Vec<(String, String)>;
-    /// Whether host default filesystem paths (e.g. `/opt/mev-cloud/golden-stage0/tapes/latest`)
-    /// may be auto-discovered when neither CLI nor env specifies `--tape-dir` / `MEV_TEST_TAPE_DIR`.
-    /// `ProcessEnv` returns `true`; isolated test `MapEnv` returns `false` for host hermeticity.
-    fn allow_host_default_tape_probe(&self) -> bool {
-        true
-    }
 }
 
 /// Real OS process environment.
@@ -89,50 +82,17 @@ impl EnvSource for MapEnv {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     }
-
-    fn allow_host_default_tape_probe(&self) -> bool {
-        false
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplayExecutionMode {
     Production,
-    Adapter,
-    Diagnostic,
-    Benchmark,
-}
-
-impl ReplayExecutionMode {
-    pub fn parse_strict(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "production" => Ok(Self::Production),
-            "adapter" => Ok(Self::Adapter),
-            "diagnostic" => Ok(Self::Diagnostic),
-            "benchmark" => Ok(Self::Benchmark),
-            other => Err(format!(
-                "Invalid --replay-mode '{other}' (expected production | adapter | diagnostic | benchmark)"
-            )),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RuntimeCodeSourceMode {
     Workspace,
     Release,
-}
-
-impl RuntimeCodeSourceMode {
-    pub fn parse_strict(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "workspace" => Ok(Self::Workspace),
-            "release" => Ok(Self::Release),
-            other => Err(format!(
-                "Invalid --runtime-source '{other}' (expected workspace | release)"
-            )),
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +151,14 @@ pub struct ResolvedRuntimeConfig {
     pub broadcast_enabled: bool,
     pub safety_config: LiveSafetyConfig,
     pub clock: Arc<dyn RuntimeClock>,
+    /// Typed `VirtualClock` handle for deterministic replay so `ReplayBlockFeed` /
+    /// `ReplayOrderflowFeed` advance the exact same clock instance seen by `SearcherCore` / telemetry.
+    pub replay_virtual_clock: Option<Arc<VirtualClock>>,
+    /// Typed `RebasedWall1xClock` handle for Wall1x replay so `ReplayOrderflowFeed` paces against
+    /// the exact same rebased clock instance seen by `SearcherCore` / telemetry.
+    pub replay_rebased_clock: Option<Arc<RebasedWall1xClock>>,
+    /// Peeked metadata from `--input-journal` (header, first record `wall_ms`, first block).
+    pub input_journal_meta: Option<InputJournalMetadataPeek>,
     pub replay_timing: ReplayTimingMode,
     pub replay_execution_mode: ReplayExecutionMode,
     pub runtime_source: RuntimeCodeSourceMode,
@@ -205,33 +173,29 @@ pub struct ResolvedRuntimeConfig {
     pub allow_unpinned_release: bool,
     pub acceptance_root: Option<PathBuf>,
     pub venues_root: Option<PathBuf>,
-    pub corpus_dir: Option<PathBuf>,
-    /// Standardized persistent tape directory (`--tape-dir` / `MEV_TEST_TAPE_DIR`, `C12.1`).
-    pub tape_dir: Option<PathBuf>,
-    /// Replay execution discipline (`DeterministicParity` vs `LiveEquivalent`, `C12.1`).
+    /// Recorded `input-journal.zst` file path for `replay` mode (Cut 1 single-pipeline input).
+    pub input_journal_path: Option<PathBuf>,
+    /// Optional pure first-block L0 cold-start cache directory (deletable anytime).
+    pub l0_cache_dir: Option<PathBuf>,
+    /// Replay execution discipline (`DeterministicParity` vs `LiveEquivalent`).
     pub replay_discipline: ReplayDiscipline,
-    /// Optional persistent tape recording directory for `live --dry-run --record-tape-dir <PATH>`.
-    pub record_tape_dir: Option<PathBuf>,
-    /// Optional deterministic committed-block stop cap (`--max-blocks <N>`, `C12.1`).
+    /// Optional deterministic committed-block stop cap (`--max-blocks <N>`).
     pub max_blocks: Option<u64>,
-    pub replay_frames_dir: Option<PathBuf>,
-    pub orderflow_journal_dir: Option<PathBuf>,
+    /// Accept-only continuation directory (used strictly by `accept` mode, never by `live`/`replay`).
     pub seed_continuation_dir: Option<PathBuf>,
-    pub package_b_state_fixture: Option<PathBuf>,
-    pub recent_100b_logs_fixture: Option<PathBuf>,
     pub mdbx_path: Option<PathBuf>,
     pub enabled_streams: Vec<OrderflowStreamKind>,
     pub enabled_channels: Vec<WaveChannelKind>,
     pub bounded_live_session_path: Option<PathBuf>,
     pub bounded_live_session: Option<BoundedLiveSessionMarker>,
-    pub emit_gap_report: bool,
-    pub emit_wide_cap_recall: bool,
     pub replay_from_block: Option<u64>,
     pub replay_to_block: Option<u64>,
     pub enforce_active: bool,
     pub accept_selectors: Vec<String>,
     /// Explicit prior-active selector set from `MEV_ACCEPTANCE_ORIG_ACTIVE` (matching TS `!== undefined`).
     pub accept_orig_active: Option<BTreeSet<String>>,
+    /// Optional 100-block logs fixture directory for `accept` Rule 4 (`None` in live/replay).
+    pub accept_recent_100b_logs_fixture: Option<PathBuf>,
     pub sql_live_input_path: Option<PathBuf>,
     pub sql_live_input_sha256: Option<String>,
     pub touch_bindings_path: Option<PathBuf>,
@@ -281,22 +245,15 @@ impl ResolvedRuntimeConfig {
             "hasVenuesRoot": self.venues_root.is_some(),
             "hasExpectedReleaseSha256": self.expected_release_sha256.is_some(),
             "allowUnpinnedRelease": self.allow_unpinned_release,
-            "hasCorpusDir": self.corpus_dir.is_some(),
-            "hasTapeDir": self.tape_dir.is_some(),
+            "hasInputJournal": self.input_journal_path.is_some(),
+            "hasL0CacheDir": self.l0_cache_dir.is_some(),
             "replayDiscipline": self.replay_discipline.as_str(),
-            "hasRecordTapeDir": self.record_tape_dir.is_some(),
             "maxBlocks": self.max_blocks,
-            "hasReplayFramesDir": self.replay_frames_dir.is_some(),
-            "hasOrderflowJournalDir": self.orderflow_journal_dir.is_some(),
-            "hasPackageBStateFixture": self.package_b_state_fixture.is_some(),
-            "hasSeedContinuationDir": self.seed_continuation_dir.is_some(),
             "hasMdbxPath": self.mdbx_path.is_some(),
             "enabledStreams": self.enabled_streams.iter().map(|s| format!("{s:?}")).collect::<Vec<_>>(),
             "enabledChannels": self.enabled_channels.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>(),
             "hasBoundedLiveSession": self.bounded_live_session.is_some(),
             "hasBoundedLiveSessionPath": self.bounded_live_session_path.is_some(),
-            "emitGapReport": self.emit_gap_report,
-            "emitWideCapRecall": self.emit_wide_cap_recall,
             "hasTouchBindings": self.touch_bindings_path.is_some() || self.touch_bindings_sha256.is_some(),
             "hasClaimBindings": self.claim_bindings_path.is_some() || self.claim_bindings_sha256.is_some(),
             "hasClaimTouchBindings": self.claim_touch_bindings_path.is_some() || self.claim_touch_bindings_sha256.is_some(),
@@ -450,17 +407,6 @@ fn parse_address_strict(name: &str, raw: &str) -> Result<Address, String> {
         return Err(format!("zero address forbidden for {name}"));
     }
     Ok(addr)
-}
-
-fn parse_replay_timing_strict(raw: &str) -> Result<ReplayTimingMode, String> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "sequential" => Ok(ReplayTimingMode::Sequential),
-        "wall-1x" => Ok(ReplayTimingMode::Wall1x),
-        "event-overlap" => Ok(ReplayTimingMode::EventOverlap),
-        other => Err(format!(
-            "Invalid --state-stream-timing '{other}' (expected sequential | wall-1x | event-overlap)"
-        )),
-    }
 }
 
 fn parse_family_selector_overrides(env: &dyn EnvSource) -> Result<BTreeMap<String, bool>, String> {
@@ -1191,14 +1137,6 @@ pub fn resolve_live_config(args: &LiveArgs, env: &dyn EnvSource) -> Result<Resol
         .clone()
         .or_else(|| non_empty(env.get("SEARCHER_RETH_MDBX_PATH")).map(PathBuf::from))
         .or_else(|| non_empty(env.get("RETH_MDBX_PATH")).map(PathBuf::from));
-    let orderflow_journal_dir = args
-        .orderflow_journal_dir
-        .clone()
-        .or_else(|| non_empty(env.get("SEARCHER_ORDERFLOW_JOURNAL_DIR")).map(PathBuf::from));
-    let record_tape_dir = args
-        .record_tape_dir
-        .clone()
-        .or_else(|| non_empty(env.get("MEV_RECORD_TAPE_DIR")).map(PathBuf::from));
     if args.max_blocks == Some(0) {
         return Err("invalid --max-blocks 0 (must be >= 1)".to_string());
     }
@@ -1219,6 +1157,9 @@ pub fn resolve_live_config(args: &LiveArgs, env: &dyn EnvSource) -> Result<Resol
         safety_config: shared.safety_config,
         // Mandatory Live clock: `SystemClock`
         clock,
+        replay_virtual_clock: None,
+        replay_rebased_clock: None,
+        input_journal_meta: None,
         replay_timing: ReplayTimingMode::Sequential,
         replay_execution_mode: ReplayExecutionMode::Production,
         runtime_source: RuntimeCodeSourceMode::Workspace,
@@ -1229,28 +1170,22 @@ pub fn resolve_live_config(args: &LiveArgs, env: &dyn EnvSource) -> Result<Resol
         allow_unpinned_release: shared.allow_unpinned_release,
         acceptance_root,
         venues_root: args.common.venues_root.clone(),
-        corpus_dir: None,
-        tape_dir: None,
+        input_journal_path: None,
+        l0_cache_dir: None,
         replay_discipline: ReplayDiscipline::LiveEquivalent,
-        record_tape_dir,
         max_blocks: args.max_blocks,
-        replay_frames_dir: None,
-        orderflow_journal_dir,
         seed_continuation_dir: None,
-        package_b_state_fixture: None,
-        recent_100b_logs_fixture: None,
         mdbx_path,
         enabled_streams,
         enabled_channels,
         bounded_live_session_path,
         bounded_live_session,
-        emit_gap_report: false,
-        emit_wide_cap_recall: false,
         replay_from_block: None,
         replay_to_block: None,
         enforce_active: false,
         accept_selectors: Vec::new(),
         accept_orig_active: None,
+        accept_recent_100b_logs_fixture: None,
         sql_live_input_path: non_empty(env.get("SEARCHER_SQL_LIVE_INPUT_PATH")).map(PathBuf::from),
         sql_live_input_sha256: non_empty(env.get("SEARCHER_SQL_LIVE_INPUT_SHA256")),
         touch_bindings_path: non_empty(env.get("SEARCHER_TOUCH_BINDINGS_PATH")).map(PathBuf::from),
@@ -1289,6 +1224,14 @@ pub fn resolve_live_config(args: &LiveArgs, env: &dyn EnvSource) -> Result<Resol
 }
 
 /// Resolves & fail-closed validates `mev-searcher replay` arguments + `SEARCHER_*` env vars.
+///
+/// Cut 1 single-pipeline replay contract:
+/// - Strictly reads `--input-journal <FILE|RUN_DIR>` (`input-journal.zst`), `--release <DIR>`,
+///   and `--mode deterministic|wall-1x` (zero legacy `--tape-dir`, `--corpus-dir`,
+///   `--replay-frames-dir`, `--orderflow-journal-dir`, `--package-b-state-fixture`,
+///   `--seed-continuation-dir`, or silent fallback to `/opt/mev-cloud/golden-stage0/tapes/latest`).
+/// - Replay clock start timestamp is ALWAYS derived from the `InputJournal`'s first record
+///   `wall_ms` (wired in Phase 2 via `InputJournalReader` peek; never hardcoded).
 pub fn resolve_replay_config(
     args: &ReplayArgs,
     env: &dyn EnvSource,
@@ -1305,95 +1248,12 @@ pub fn resolve_replay_config(
         }
     }
 
-    let replay_discipline = match args.replay_discipline {
-        Some(CliReplayDiscipline::DeterministicParity) => ReplayDiscipline::DeterministicParity,
-        Some(CliReplayDiscipline::LiveEquivalent) => ReplayDiscipline::LiveEquivalent,
-        None => ReplayDiscipline::DeterministicParity,
+    let cli_mode = args.mode.unwrap_or(CliReplayMode::Deterministic);
+    let replay_timing: ReplayTimingMode = cli_mode.into();
+    let replay_discipline = match cli_mode {
+        CliReplayMode::Deterministic => ReplayDiscipline::DeterministicParity,
+        CliReplayMode::Wall1x => ReplayDiscipline::LiveEquivalent,
     };
-
-    let replay_timing = match (&args.mode, args.state_stream_timing.as_deref()) {
-        (Some(cli_mode), Some(raw_timing)) => {
-            let m1: ReplayTimingMode = (*cli_mode).into();
-            let m2 = parse_replay_timing_strict(raw_timing)?;
-            if m1 != m2 {
-                return Err(format!(
-                    "contradictory replay timing flags: --mode={m1:?} vs --state-stream-timing={m2:?}"
-                ));
-            }
-            m1
-        }
-        (Some(cli_mode), None) => (*cli_mode).into(),
-        (None, Some(raw_timing)) => parse_replay_timing_strict(raw_timing)?,
-        (None, None) => match replay_discipline {
-            ReplayDiscipline::LiveEquivalent => ReplayTimingMode::Wall1x,
-            ReplayDiscipline::DeterministicParity => ReplayTimingMode::Sequential,
-        },
-    };
-
-    let replay_execution_mode = match args.replay_mode.as_deref() {
-        Some(raw) => ReplayExecutionMode::parse_strict(raw)?,
-        None => ReplayExecutionMode::Diagnostic,
-    };
-
-    let runtime_source = match args.runtime_source.as_deref() {
-        Some(raw) => RuntimeCodeSourceMode::parse_strict(raw)?,
-        None => RuntimeCodeSourceMode::Workspace,
-    };
-    let release_dir = args
-        .common
-        .release_dir
-        .clone()
-        .or_else(|| non_empty(env.get("SEARCHER_DELEGATED_RELEASE_DIR")).map(PathBuf::from));
-    if runtime_source == RuntimeCodeSourceMode::Release && release_dir.is_none() {
-        return Err("--runtime-source=release requires --release-dir <DIR>".to_string());
-    }
-
-    // Collect & validate diagnostic overrides (matches `runtime-environment.ts::collectAndValidateReplayOverrides`)
-    let mut diagnostic_overrides = Vec::new();
-    if let Some(ref pm) = args.common.profit_mode {
-        if ProfitModeKind::parse_strict(pm)? != ProfitModeKind::PositiveEv {
-            diagnostic_overrides.push(format!("profitMode={pm}"));
-        }
-    }
-    if let Some(budget_ms) = args.backrun_eval_budget_ms {
-        diagnostic_overrides.push(format!("backrunEvalBudgetMs={budget_ms}"));
-    }
-    if args.backrun_ignore_block_prefix {
-        diagnostic_overrides.push("backrunIgnoreBlockPrefix=true".to_string());
-    }
-    if let Some(h) = args.common.max_hops {
-        diagnostic_overrides.push(format!("maxHops={h}"));
-    }
-    if let Some(ref d) = args.disable_selectors {
-        if !d.trim().is_empty() {
-            diagnostic_overrides.push(format!("disabledSelectors={}", d.trim()));
-        }
-    }
-    if let Some(ref r) = args.refresh_selectors {
-        if !r.trim().is_empty() {
-            diagnostic_overrides.push(format!("refreshSelectors={}", r.trim()));
-        }
-    }
-    if let Some(ref code_ov) = args.common.botvm_code_override {
-        match code_ov.trim() {
-            "0" => {}
-            "1" => diagnostic_overrides.push("botvmCodeOverride=1".to_string()),
-            other => {
-                return Err(format!(
-                    "Invalid --botvm-code-override '{other}' (expected 0 or 1)"
-                ));
-            }
-        }
-    }
-    if args.common.allow_unpinned_release {
-        diagnostic_overrides.push("allowUnpinnedRelease=true".to_string());
-    }
-    if replay_execution_mode == ReplayExecutionMode::Production && !diagnostic_overrides.is_empty() {
-        return Err(format!(
-            "--replay-mode=production forbids diagnostic overrides ({}); use --replay-mode=diagnostic",
-            diagnostic_overrides.join(", ")
-        ));
-    }
 
     if let (Some(from_b), Some(to_b)) = (args.from_block, args.to_block) {
         if to_b < from_b {
@@ -1402,10 +1262,37 @@ pub fn resolve_replay_config(
             ));
         }
     }
+    if args.max_blocks == Some(0) {
+        return Err("invalid --max-blocks 0 (must be >= 1)".to_string());
+    }
+
+    let common = CommonBootstrapArgs {
+        run_dir: args.out_dir.clone(),
+        chain_id: args.chain_id,
+        rpc_url: args.reth_rpc_url.clone(),
+        rpc_file: None,
+        ready_dir: None,
+        release_dir: args.release.clone(),
+        expected_release_sha256: args.expected_release_sha256.clone(),
+        allow_unpinned_release: args.allow_unpinned_release,
+        acceptance_root: None,
+        venues_root: args.venues_root.clone(),
+        botvm_address: args.botvm_address.clone(),
+        botvm_owner: args.botvm_owner.clone(),
+        botvm_code_override: None,
+        executor: None,
+        wallet: None,
+        profit_mode: None,
+        max_hops: args.max_hops,
+        weth_input: None,
+        json: args.json,
+        verify_ready_only: args.verify_ready_only,
+        hold_for_signal_ms: args.hold_for_signal_ms,
+    };
 
     let shared = resolve_shared_fields(
         EntryMode::Replay,
-        &args.common,
+        &common,
         args.out_dir.clone(),
         true,
         false,
@@ -1413,132 +1300,48 @@ pub fn resolve_replay_config(
         env,
     )?;
 
-    if args.max_blocks == Some(0) {
-        return Err("invalid --max-blocks 0 (must be >= 1)".to_string());
-    }
-
-    let mut ready_dir = args
-        .common
-        .ready_dir
+    let release_dir = args
+        .release
         .clone()
+        .or_else(|| non_empty(env.get("SEARCHER_DELEGATED_RELEASE_DIR")).map(PathBuf::from))
         .or_else(|| non_empty(env.get("SEARCHER_READY_ROOT")).map(PathBuf::from));
-    let mut release_dir = release_dir;
-    let acceptance_root = args.common.acceptance_root.clone().or_else(|| {
-        non_empty(env.get("SEARCHER_PROTOCOL_ACCEPTANCE_ROOT")).map(PathBuf::from)
-    });
 
-    let mut corpus_dir = args.corpus_dir.clone();
-    let mut replay_frames_dir = args
-        .replay_frames_dir
-        .clone()
-        .or_else(|| non_empty(env.get("SEARCHER_REPLAY_FRAMES_DIR")).map(PathBuf::from));
-    let mut orderflow_journal_dir = args
-        .orderflow_journal_dir
-        .clone()
-        .or_else(|| non_empty(env.get("SEARCHER_ORDERFLOW_JOURNAL_DIR")).map(PathBuf::from));
-    let seed_continuation_dir = args
-        .seed_continuation_dir
-        .clone()
-        .or_else(|| non_empty(env.get("SEARCHER_BLOCKSCAN_LIVE_CONTINUATION_DIR")).map(PathBuf::from));
-    let mut package_b_state_fixture = args
-        .package_b_state_fixture
-        .clone()
-        .or_else(|| non_empty(env.get("SEARCHER_LIVE_FIXTURE_DIR")).map(PathBuf::from));
-    let mut recent_100b_logs_fixture: Option<PathBuf> = None;
-
-    // Standardized Persistent Tape resolution (`C12.1`): honors `--tape-dir`, then
-    // `MEV_TEST_TAPE_DIR`, then `/opt/mev-cloud/golden-stage0/tapes/latest` ONLY when no explicit
-    // legacy sub-paths were provided (never hijacks existing `--corpus-dir` / `--verify-ready-only`).
-    let has_explicit_replay_source = corpus_dir.is_some()
-        || replay_frames_dir.is_some()
-        || orderflow_journal_dir.is_some()
-        || package_b_state_fixture.is_some()
-        || args.stage7a_smoke
-        || args.common.verify_ready_only;
-    let tape_dir = if let Some(ref td) = args.tape_dir {
-        Some(td.clone())
-    } else if !has_explicit_replay_source {
-        if let Some(env_td) = non_empty(env.get("MEV_TEST_TAPE_DIR")) {
-            Some(PathBuf::from(env_td))
-        } else if env.allow_host_default_tape_probe() {
-            let default_td = PathBuf::from(DEFAULT_PERSISTENT_TAPE_DIR);
-            default_td.exists().then_some(default_td)
-        } else {
-            None
+    // Resolve `--input-journal`: accepts either a direct `.zst` file or a run directory containing
+    // `input-journal.zst`. Required for real replay runs (optional only for `--stage7a-smoke` or
+    // `--verify-ready-only`).
+    let (input_journal_path, input_journal_meta) = match args.input_journal.as_ref() {
+        Some(p) => {
+            let resolved = if p.is_dir() {
+                p.join(INPUT_JOURNAL_FILENAME)
+            } else {
+                p.clone()
+            };
+            if !resolved.is_file() {
+                return Err(format!(
+                    "--input-journal file does not exist: {}",
+                    resolved.display()
+                ));
+            }
+            let meta = InputJournalReader::peek_metadata(&resolved).map_err(|e| {
+                format!(
+                    "peek --input-journal metadata '{}': {e}",
+                    resolved.display()
+                )
+            })?;
+            (Some(resolved), Some(meta))
         }
-    } else {
-        None
+        None => {
+            if !args.stage7a_smoke && !args.verify_ready_only {
+                return Err(
+                    "replay requires --input-journal <PATH_TO_INPUT_JOURNAL_ZST> (zero legacy tape/fallback discovery)"
+                        .to_string(),
+                );
+            }
+            (None, None)
+        }
     };
 
-    if let Some(ref td) = tape_dir {
-        if !td.exists() {
-            return Err(format!("--tape-dir path does not exist: {}", td.display()));
-        }
-        let manifest_opt = if td.join("manifest.json").is_file() || td.is_file() {
-            Some(load_tape_manifest(td)?)
-        } else {
-            None
-        };
-        let base_dir = if td.is_file() {
-            td.parent().unwrap_or(td)
-        } else {
-            td.as_path()
-        };
-        if corpus_dir.is_none() {
-            corpus_dir = Some(base_dir.to_path_buf());
-        }
-        if let Some(ref m) = manifest_opt {
-            if package_b_state_fixture.is_none() {
-                package_b_state_fixture = m.resolve_sqlite_path(base_dir);
-            }
-            if replay_frames_dir.is_none() {
-                replay_frames_dir = m.resolve_frames_path(base_dir);
-            }
-            if orderflow_journal_dir.is_none() {
-                orderflow_journal_dir = m.resolve_orderflow_dir(base_dir);
-            }
-            if ready_dir.is_none() {
-                ready_dir = m.resolve_ready_dir(base_dir);
-            }
-            if release_dir.is_none() {
-                release_dir = m.resolve_release_dir(base_dir);
-            }
-            if recent_100b_logs_fixture.is_none() {
-                recent_100b_logs_fixture = m.resolve_logs_path(base_dir);
-            }
-        } else {
-            let sqlite_cand = base_dir.join("state-snapshot.sqlite");
-            if package_b_state_fixture.is_none() && sqlite_cand.is_file() {
-                package_b_state_fixture = Some(sqlite_cand);
-            }
-            let frames_cand = base_dir.join("state-stream-frames.jsonl");
-            if replay_frames_dir.is_none() && frames_cand.is_file() {
-                replay_frames_dir = Some(frames_cand);
-            }
-            let of_cand = base_dir.join("orderflow-journal");
-            if orderflow_journal_dir.is_none() && of_cand.is_dir() {
-                orderflow_journal_dir = Some(of_cand);
-            }
-            let ready_cand = base_dir.join("ready");
-            if ready_dir.is_none() && ready_cand.is_dir() {
-                ready_dir = Some(ready_cand);
-            }
-            let rel_cand = base_dir.join("release");
-            if release_dir.is_none() && rel_cand.is_dir() {
-                release_dir = Some(rel_cand);
-            }
-            let logs_cand = base_dir.join("logs.jsonl");
-            if recent_100b_logs_fixture.is_none() && logs_cand.is_file() {
-                recent_100b_logs_fixture = Some(logs_cand);
-            }
-        }
-    }
-
-    let has_sealed_replay_pkg = ready_dir.is_some()
-        || release_dir.is_some()
-        || acceptance_root.is_some()
-        || runtime_source == RuntimeCodeSourceMode::Release;
-    if has_sealed_replay_pkg
+    if release_dir.is_some()
         && shared.expected_release_sha256.is_none()
         && !shared.allow_unpinned_release
     {
@@ -1548,34 +1351,49 @@ pub fn resolve_replay_config(
         );
     }
 
-    // Mandatory Replay clock selection:
-    // - `Wall1x` => `RebasedWall1xClock`
-    // - `Sequential` / `EventOverlap` => `VirtualClock`
-    let initial_hist_ms: u64 = 1_798_000_000_000;
-    let clock: Arc<dyn RuntimeClock> = match replay_timing {
-        ReplayTimingMode::Wall1x => Arc::new(RebasedWall1xClock::with_default_clamp(initial_hist_ms)),
+    // Derive initial replay clock anchor strictly from InputJournal's first record `wall_ms`
+    // (or header anchor `wall_ms` when no records exist; NEVER hardcode `1_798_000_000_000`!).
+    let initial_hist_ms: u64 = input_journal_meta
+        .as_ref()
+        .map(|m| m.first_record_wall_ms.unwrap_or(m.start_wall_ms))
+        .unwrap_or(0);
+    let (clock, replay_virtual_clock, replay_rebased_clock) = match replay_timing {
+        ReplayTimingMode::Wall1x => {
+            let rc = Arc::new(RebasedWall1xClock::with_default_clamp(initial_hist_ms));
+            (Arc::clone(&rc) as Arc<dyn RuntimeClock>, None, Some(rc))
+        }
         ReplayTimingMode::Sequential | ReplayTimingMode::EventOverlap => {
-            Arc::new(VirtualClock::new(initial_hist_ms))
+            let vc = Arc::new(VirtualClock::new(initial_hist_ms));
+            (Arc::clone(&vc) as Arc<dyn RuntimeClock>, Some(vc), None)
         }
     };
 
-    let run_id = args
-        .expected_run_id
-        .clone()
-        .or_else(|| non_empty(env.get("SEARCHER_LIVE_SESSION_ID")))
-        .unwrap_or_else(|| format!("replay-{}", mev_core::telemetry::new_run_uuid()));
+    let run_id = non_empty(env.get("SEARCHER_LIVE_SESSION_ID")).unwrap_or_else(|| {
+        if let Some(ref meta) = input_journal_meta {
+            if cli_mode == CliReplayMode::Deterministic {
+                format!("replay-{}", meta.header.run_id)
+            } else {
+                format!("replay-wall1x-{}", meta.header.run_id)
+            }
+        } else {
+            format!("replay-{}", mev_core::telemetry::new_run_uuid())
+        }
+    });
 
-    let replay_mdbx_path = if package_b_state_fixture.is_some() {
-        None
-    } else {
-        args.mdbx_path
-            .clone()
-            .or_else(|| {
-                non_empty(env.get("SEARCHER_RETH_MDBX_PATH"))
-                    .or_else(|| non_empty(env.get("RETH_MDBX_PATH")))
-                    .map(PathBuf::from)
-            })
-    };
+    let rpc_url = args
+        .reth_rpc_url
+        .clone()
+        .or_else(|| non_empty(env.get("SEARCHER_LIVE_RPC_URL")))
+        .or_else(|| Some("http://127.0.0.1:8545".to_string()));
+
+    let anchor_block = args
+        .from_block
+        .or_else(|| {
+            input_journal_meta
+                .as_ref()
+                .and_then(|m| m.first_block.as_ref().map(|b| b.block_number))
+        })
+        .unwrap_or(0);
 
     Ok(ResolvedRuntimeConfig {
         entry_mode: EntryMode::Replay,
@@ -1586,38 +1404,39 @@ pub fn resolve_replay_config(
         broadcast_enabled: false,
         safety_config: shared.safety_config,
         clock,
+        replay_virtual_clock,
+        replay_rebased_clock,
+        input_journal_meta,
         replay_timing,
-        replay_execution_mode,
-        runtime_source,
-        diagnostic_overrides,
-        ready_dir,
+        replay_execution_mode: ReplayExecutionMode::Production,
+        runtime_source: if release_dir.is_some() {
+            RuntimeCodeSourceMode::Release
+        } else {
+            RuntimeCodeSourceMode::Workspace
+        },
+        diagnostic_overrides: Vec::new(),
+        ready_dir: None,
         release_dir,
         expected_release_sha256: shared.expected_release_sha256,
         allow_unpinned_release: shared.allow_unpinned_release,
-        acceptance_root,
-        venues_root: args.common.venues_root.clone(),
-        corpus_dir,
-        tape_dir,
+        acceptance_root: None,
+        venues_root: args.venues_root.clone(),
+        input_journal_path,
+        l0_cache_dir: args.l0_cache_dir.clone(),
         replay_discipline,
-        record_tape_dir: None,
         max_blocks: args.max_blocks,
-        replay_frames_dir,
-        orderflow_journal_dir,
-        seed_continuation_dir,
-        package_b_state_fixture,
-        recent_100b_logs_fixture,
-        mdbx_path: replay_mdbx_path,
+        seed_continuation_dir: None,
+        mdbx_path: None,
         enabled_streams: ALL_ORDERFLOW_STREAMS.to_vec(),
         enabled_channels: vec![WaveChannelKind::DryRun],
         bounded_live_session_path: None,
         bounded_live_session: None,
-        emit_gap_report: args.emit_gap_report || args.gap_report,
-        emit_wide_cap_recall: args.emit_wide_cap_recall,
-        replay_from_block: args.from_block.or(args.target_block),
-        replay_to_block: args.to_block.or(args.through_block).or(args.target_block),
+        replay_from_block: args.from_block,
+        replay_to_block: args.to_block,
         enforce_active: false,
         accept_selectors: Vec::new(),
         accept_orig_active: None,
+        accept_recent_100b_logs_fixture: None,
         sql_live_input_path: non_empty(env.get("SEARCHER_SQL_LIVE_INPUT_PATH")).map(PathBuf::from),
         sql_live_input_sha256: non_empty(env.get("SEARCHER_SQL_LIVE_INPUT_SHA256")),
         touch_bindings_path: non_empty(env.get("SEARCHER_TOUCH_BINDINGS_PATH")).map(PathBuf::from),
@@ -1629,13 +1448,9 @@ pub fn resolve_replay_config(
         claim_touch_bindings_sha256: non_empty(env.get("SEARCHER_CLAIM_TOUCH_BINDINGS_SHA256")),
         beacon_sse_url: String::new(),
         reth_ws_url: String::new(),
-        rpc_url: args
-            .common
-            .rpc_url
-            .clone()
-            .or_else(|| non_empty(env.get("SEARCHER_LIVE_RPC_URL"))),
+        rpc_url,
         fresh_prices: false,
-        anchor_block: args.target_block.or(args.from_block).unwrap_or(0),
+        anchor_block,
         max_hops: shared.max_hops,
         source_profiles: shared.source_profiles,
         bribe_bps: shared.bribe_bps,
@@ -1651,9 +1466,9 @@ pub fn resolve_replay_config(
         state_stream_min_bid_step_wei: shared.min_bid_step_wei,
         backrun_gas_used: shared.backrun_gas_used,
         runtime_commit: non_empty(env.get("SEARCHER_RUNTIME_COMMIT")),
-        verify_ready_only: args.common.verify_ready_only,
-        json_output: args.common.json,
-        hold_for_signal_ms: args.common.hold_for_signal_ms,
+        verify_ready_only: args.verify_ready_only,
+        json_output: args.json,
+        hold_for_signal_ms: args.hold_for_signal_ms,
         stage7a_smoke: args.stage7a_smoke,
         family_selector_overrides: parse_family_selector_overrides(env)?,
     })
@@ -1812,7 +1627,10 @@ pub fn resolve_accept_config(
         broadcast_enabled: false,
         safety_config: shared.safety_config,
         // Mandatory Accept clock: `VirtualClock`
-        clock: Arc::new(VirtualClock::new(1_798_000_000_000)),
+        clock: Arc::new(VirtualClock::new(0)),
+        replay_virtual_clock: None,
+        replay_rebased_clock: None,
+        input_journal_meta: None,
         replay_timing: ReplayTimingMode::Sequential,
         replay_execution_mode: ReplayExecutionMode::Production,
         runtime_source: RuntimeCodeSourceMode::Workspace,
@@ -1823,28 +1641,22 @@ pub fn resolve_accept_config(
         allow_unpinned_release: shared.allow_unpinned_release,
         acceptance_root,
         venues_root: args.common.venues_root.clone(),
-        corpus_dir: None,
-        tape_dir: None,
+        input_journal_path: None,
+        l0_cache_dir: None,
         replay_discipline: ReplayDiscipline::DeterministicParity,
-        record_tape_dir: None,
         max_blocks: None,
-        replay_frames_dir: None,
-        orderflow_journal_dir: None,
         seed_continuation_dir: args.seed_continuation_dir.clone(),
-        package_b_state_fixture: args.package_b_state_fixture.clone(),
-        recent_100b_logs_fixture: args.recent_100b_logs_fixture.clone(),
         mdbx_path: None,
         enabled_streams: ALL_ORDERFLOW_STREAMS.to_vec(),
         enabled_channels: vec![WaveChannelKind::DryRun],
         bounded_live_session_path: None,
         bounded_live_session: None,
-        emit_gap_report: false,
-        emit_wide_cap_recall: false,
         replay_from_block: None,
         replay_to_block: None,
         enforce_active: args.enforce_active,
         accept_selectors,
         accept_orig_active,
+        accept_recent_100b_logs_fixture: args.recent_100b_logs_fixture.clone(),
         sql_live_input_path: non_empty(env.get("SEARCHER_SQL_LIVE_INPUT_PATH")).map(PathBuf::from),
         sql_live_input_sha256: non_empty(env.get("SEARCHER_SQL_LIVE_INPUT_SHA256")),
         touch_bindings_path: non_empty(env.get("SEARCHER_TOUCH_BINDINGS_PATH")).map(PathBuf::from),
@@ -2070,42 +1882,64 @@ mod c61_defaults_tests {
             .expect("invalid max_hops must fail closed");
         assert!(bad_err.contains("SEARCHER_STATE_STREAM_MAX_HOPS"), "{bad_err}");
 
-        // 5. Replay `RETH_MDBX_PATH` resolution: honored when provided without offline SQLite fixture,
-        //    and `None` when omitted or when `--package-b-state-fixture` is set.
-        let replay_cli = Cli::try_parse_from([
+        // 5. Cut 1 replay strictly rejects unknown/legacy flags (`--tape-dir`, `--package-b-state-fixture`,
+        //    `--mdbx-path`, `--replay-frames-dir`) via clap AND requires `--input-journal` unless
+        //    `--verify-ready-only` or `--stage7a-smoke` is set.
+        for forbidden_flag in [
+            "--tape-dir",
+            "--package-b-state-fixture",
+            "--mdbx-path",
+            "--replay-frames-dir",
+            "--seed-continuation-dir",
+            "--orderflow-journal-dir",
+            "--corpus-dir",
+            "--strict-cutoff",
+        ] {
+            assert!(
+                Cli::try_parse_from([
+                    "mev-searcher",
+                    "replay",
+                    "--out-dir",
+                    "/tmp/c13-replay-reject",
+                    forbidden_flag,
+                    "/tmp/x",
+                ])
+                .is_err(),
+                "legacy/unwired replay flag {forbidden_flag} MUST be rejected fail-fast by clap"
+            );
+        }
+
+        let replay_missing_journal = Cli::try_parse_from([
             "mev-searcher",
             "replay",
-            "--run-dir",
-            "/tmp/c13-replay-mdbx",
+            "--out-dir",
+            "/tmp/c13-replay-missing",
         ])
         .expect("parse replay args");
-        let Command::Replay(replay_args) = replay_cli.command else {
+        let Command::Replay(replay_args) = replay_missing_journal.command else {
             panic!("expected replay command");
         };
-        let r_none =
-            resolve_replay_config(&replay_args, &MapEnv::default()).expect("replay no mdbx");
-        assert!(r_none.mdbx_path.is_none());
+        let err = resolve_replay_config(&replay_args, &MapEnv::default())
+            .err()
+            .expect("replay without --input-journal must fail closed");
+        assert!(err.contains("--input-journal"), "unexpected err: {err}");
 
-        let mdbx_env = MapEnv::default().with("RETH_MDBX_PATH", "/var/lib/reth/db");
-        let r_mdbx =
-            resolve_replay_config(&replay_args, &mdbx_env).expect("replay with RETH_MDBX_PATH");
-        assert_eq!(r_mdbx.mdbx_path, Some(PathBuf::from("/var/lib/reth/db")));
-
-        let replay_sqlite_cli = Cli::try_parse_from([
+        // `--verify-ready-only` does not require `--input-journal`, and ignores RETH_MDBX_PATH.
+        let replay_vro = Cli::try_parse_from([
             "mev-searcher",
             "replay",
-            "--run-dir",
-            "/tmp/c13-replay-sqlite",
-            "--package-b-state-fixture",
-            "/tmp/offline-fixture",
+            "--out-dir",
+            "/tmp/c13-replay-vro",
+            "--verify-ready-only",
         ])
-        .expect("parse replay with sqlite fixture");
-        let Command::Replay(replay_sqlite_args) = replay_sqlite_cli.command else {
+        .expect("parse replay --verify-ready-only");
+        let Command::Replay(replay_vro_args) = replay_vro.command else {
             panic!("expected replay command");
         };
-        let r_sqlite = resolve_replay_config(&replay_sqlite_args, &mdbx_env)
-            .expect("replay with sqlite fixture ignores RETH_MDBX_PATH");
-        assert!(r_sqlite.mdbx_path.is_none());
+        let mdbx_env = MapEnv::default().with("RETH_MDBX_PATH", "/var/lib/reth/db");
+        let r_vro = resolve_replay_config(&replay_vro_args, &mdbx_env)
+            .expect("replay --verify-ready-only resolves");
+        assert!(r_vro.mdbx_path.is_none());
     }
 
     #[test]

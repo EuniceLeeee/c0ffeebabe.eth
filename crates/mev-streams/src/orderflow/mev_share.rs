@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use alloy_primitives::B256;
 use futures_util::StreamExt;
 use mev_contracts::{
-    BoxFuture, HotPoolTier, OrderflowEvent, OrderflowFeed, OrderflowPayload, OrderflowStreamKind,
-    RuntimeClock,
+    AsyncInputJournalWriter, BoxFuture, HotPoolTier, InputJournalRecordKind, InputJournalSource,
+    OrderflowEvent, OrderflowFeed, OrderflowPayload, OrderflowStreamKind, RuntimeClock,
 };
 use serde_json::Value;
 use tokio::sync::{watch, Notify};
@@ -68,7 +68,7 @@ pub fn assert_mev_share_endpoint_allowed(
 }
 
 /// Configuration for [`MevShareOrderflowFeed`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MevShareFeedConfig {
     pub sse_url: String,
     pub allow_localhost_for_tests: bool,
@@ -78,6 +78,24 @@ pub struct MevShareFeedConfig {
     pub reconnect_max_ms: u64,
     pub handshake_timeout_ms: u64,
     pub custom_tls_ca_pem: Option<String>,
+    /// Optional non-blocking raw-wire `InputJournal` writer tapped BEFORE decoding.
+    pub input_journal: Option<Arc<AsyncInputJournalWriter>>,
+}
+
+impl std::fmt::Debug for MevShareFeedConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MevShareFeedConfig")
+            .field("sse_url", &self.sse_url)
+            .field("allow_localhost_for_tests", &self.allow_localhost_for_tests)
+            .field("high_watermark", &self.high_watermark)
+            .field("max_seen_hashes", &self.max_seen_hashes)
+            .field("reconnect_base_ms", &self.reconnect_base_ms)
+            .field("reconnect_max_ms", &self.reconnect_max_ms)
+            .field("handshake_timeout_ms", &self.handshake_timeout_ms)
+            .field("has_custom_tls_ca_pem", &self.custom_tls_ca_pem.is_some())
+            .field("has_input_journal", &self.input_journal.is_some())
+            .finish()
+    }
 }
 
 impl Default for MevShareFeedConfig {
@@ -91,7 +109,15 @@ impl Default for MevShareFeedConfig {
             reconnect_max_ms: DEFAULT_RECONNECT_MAX_MS,
             handshake_timeout_ms: DEFAULT_HANDSHAKE_TIMEOUT_MS,
             custom_tls_ca_pem: None,
+            input_journal: None,
         }
+    }
+}
+
+impl MevShareFeedConfig {
+    pub fn with_input_journal(mut self, writer: Arc<AsyncInputJournalWriter>) -> Self {
+        self.input_journal = Some(writer);
+        self
     }
 }
 
@@ -109,6 +135,7 @@ pub struct MevShareFeedMetrics {
 
 struct MevShareShared {
     clock: Arc<dyn RuntimeClock>,
+    input_journal: Option<Arc<AsyncInputJournalWriter>>,
     high_watermark: usize,
     max_seen_hashes: usize,
     queue: Mutex<VecDeque<OrderflowEvent>>,
@@ -126,29 +153,29 @@ struct MevShareShared {
 }
 
 impl MevShareShared {
-    fn admit_sse_payload(&self, data: &str) {
+    fn admit_sse_payload(&self, data: &str, received_at_ms: u64) -> bool {
         if self.stopped.load(Ordering::Acquire) {
-            return;
+            return false;
         }
         let Ok(val) = serde_json::from_str::<Value>(data) else {
-            return;
+            return false;
         };
         let Some(obj) = val.as_object() else {
-            return;
+            return false;
         };
         let Some(hint_hash) = obj
             .get("hash")
             .and_then(Value::as_str)
             .and_then(|s| parse_b256(s).ok())
         else {
-            return;
+            return false;
         };
 
         {
             let mut seen = lock_ok(&self.seen);
             if !seen.1.insert(hint_hash) {
                 self.duplicates_dropped.fetch_add(1, Ordering::Relaxed);
-                return;
+                return false;
             }
             seen.0.push_back(hint_hash);
             while seen.0.len() > self.max_seen_hashes {
@@ -189,7 +216,6 @@ impl MevShareShared {
                 Value::String(s) => parse_u64_quantity(s).ok().filter(|&b| b > 0),
                 _ => None,
             });
-        let received_at_ms = self.clock.now_unix_ms();
         let seq = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
         let epoch = self.connection_epoch.load(Ordering::Acquire).max(1);
 
@@ -222,6 +248,7 @@ impl MevShareShared {
         }
         self.hints_received.fetch_add(1, Ordering::Relaxed);
         self.event_notify.notify_one();
+        true
     }
 
     fn try_pop(&self) -> Option<OrderflowEvent> {
@@ -270,6 +297,7 @@ impl MevShareOrderflowFeed {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let shared = Arc::new(MevShareShared {
             clock,
+            input_journal: config.input_journal.clone(),
             high_watermark,
             max_seen_hashes: max_seen,
             queue: Mutex::new(VecDeque::with_capacity(high_watermark.min(256))),
@@ -297,6 +325,47 @@ impl MevShareOrderflowFeed {
 
     pub fn metrics(&self) -> MevShareFeedMetrics {
         self.shared.metrics()
+    }
+
+    /// Records a connection/reconnection lifecycle transition (shared by live SSE & replay).
+    pub fn on_connect(&self) -> u64 {
+        let epoch = self.shared.connection_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.shared.connected.store(true, Ordering::Release);
+        epoch
+    }
+
+    /// Records a disconnection lifecycle transition (shared by live SSE & replay).
+    pub fn on_disconnect(&self) {
+        self.shared.connected.store(false, Ordering::Release);
+    }
+
+    /// Directly ingests one decoded MEV-Share SSE `data:` JSON string through the exact live decoder
+    /// with an explicit `received_at_ms` timestamp (no wall-clock reads).
+    pub fn ingest_raw_sse_data(&self, data: &str, received_at_ms: u64) -> bool {
+        self.shared.admit_sse_payload(data, received_at_ms)
+    }
+
+    /// Feeds raw SSE wire bytes through the provided incremental [`SseFrameParser`] and admits
+    /// every completed MEV-Share frame with an explicit `received_at_ms` timestamp.
+    pub fn ingest_raw_sse_chunk(
+        &self,
+        parser: &mut SseFrameParser,
+        chunk: &[u8],
+        received_at_ms: u64,
+    ) -> Result<usize, String> {
+        let raw_events = parser.push_bytes(chunk).map_err(|e| e.to_string())?;
+        let mut admitted = 0usize;
+        for raw_ev in raw_events {
+            if self.shared.admit_sse_payload(&raw_ev.data, received_at_ms) {
+                admitted += 1;
+            }
+        }
+        Ok(admitted)
+    }
+
+    /// Non-blockingly pops the next admitted `OrderflowEvent` without starting background SSE tasks.
+    pub fn try_pop_event(&self) -> Option<OrderflowEvent> {
+        self.shared.try_pop()
     }
 
     pub fn start(&mut self) -> Result<(), String> {
@@ -424,6 +493,14 @@ async fn run_mev_share_sse_loop(
         backoff_ms = base_backoff_ms;
         shared.connection_epoch.fetch_add(1, Ordering::AcqRel);
         shared.connected.store(true, Ordering::Release);
+        if let Some(ref j) = shared.input_journal {
+            let _ = j.record_now(
+                shared.clock.now_unix_ms(),
+                InputJournalSource::MevShare,
+                InputJournalRecordKind::Connect,
+                Vec::new(),
+            );
+        }
         let mut parser = SseFrameParser::new();
         let mut byte_stream = resp.bytes_stream();
 
@@ -433,6 +510,14 @@ async fn run_mev_share_sse_loop(
                 res = shutdown_rx.changed() => {
                     if res.is_err() || *shutdown_rx.borrow() {
                         shared.connected.store(false, Ordering::Release);
+                        if let Some(ref j) = shared.input_journal {
+                            let _ = j.record_now(
+                                shared.clock.now_unix_ms(),
+                                InputJournalSource::MevShare,
+                                InputJournalRecordKind::Disconnect,
+                                Vec::new(),
+                            );
+                        }
                         return;
                     }
                     continue;
@@ -442,15 +527,32 @@ async fn run_mev_share_sse_loop(
             let Some(Ok(bytes)) = chunk_opt else {
                 break;
             };
+            let received_at_ms = shared.clock.now_unix_ms();
+            if let Some(ref j) = shared.input_journal {
+                let _ = j.record_now(
+                    received_at_ms,
+                    InputJournalSource::MevShare,
+                    InputJournalRecordKind::SseChunk,
+                    bytes.as_ref().to_vec(),
+                );
+            }
             let Ok(raw_events) = parser.push_bytes(&bytes) else {
                 break;
             };
             for raw_ev in raw_events {
-                shared.admit_sse_payload(&raw_ev.data);
+                shared.admit_sse_payload(&raw_ev.data, received_at_ms);
             }
         }
 
         shared.connected.store(false, Ordering::Release);
+        if let Some(ref j) = shared.input_journal {
+            let _ = j.record_now(
+                shared.clock.now_unix_ms(),
+                InputJournalSource::MevShare,
+                InputJournalRecordKind::Disconnect,
+                Vec::new(),
+            );
+        }
         if *shutdown_rx.borrow() || shared.stopped.load(Ordering::Acquire) {
             return;
         }

@@ -175,6 +175,12 @@ forbidden = [
     ("enabled_channels.first()", "P0-14 channel truncation"),
     ("struct MultiChannelWaveSinkRouter", "P0-14 duplicate temporary router"),
     ("fn admit_l0_edge_probe_result", "P0-01 duplicate probe admission"),
+    ("OfflineSqliteStateFixture", "Cut-1 deleted offline SQLite state fixture"),
+    ("StateDbReadRecorder", "Cut-1 deleted StateDb read recorder"),
+    ("MdbxWithUnwind", "Cut-1 deleted MDBX unwind reader"),
+    ("MdbxPlusTipDelta", "Cut-1 deleted MDBX tip-delta reader"),
+    ("fn finalize_recorded_tape", "Cut-1 deleted legacy tape finalizer"),
+    ("delta_rows_by_block", "Cut-1 deleted continuation delta playback"),
 ]
 for pat, desc in forbidden:
     if pat in prod_text:
@@ -187,6 +193,9 @@ required = [
     "LiveMultiChannelWaveSink::new_multi_channel(",
     "ProbeCommitPolicy::ReplaceAll",
     "sync_onchain_nonce(",
+    "AsyncInputJournalWriter::open_default(",
+    "LoopbackRethHistoricalStateReader::new(",
+    "ReplayOrderflowFeed::from_input_journal(",
 ]
 for pat in required:
     if pat not in prod_text:
@@ -251,7 +260,11 @@ echo "PASS: mev-searcher --help, live --help, replay --help, accept --help all c
 echo "=== [5/5] Offline 5-Frame Real-Tool Contract Harness (Real latency.py + Real C08 + Node 26 node:sqlite) ==="
 SMOKE_DIR="$TMP_ROOT/smoke-run"
 mkdir -p "$SMOKE_DIR"
-"$BIN" replay --stage7a-smoke --run-dir "$SMOKE_DIR"
+"$BIN" replay --stage7a-smoke --out-dir "$SMOKE_DIR"
+if [[ ! -s "$SMOKE_DIR/input-journal.zst" ]]; then
+  echo "FAIL: stage7a-smoke did not emit non-empty input-journal.zst" >&2
+  exit 1
+fi
 
 # 5a. Feed live.log directly into host's REAL latency.py
 LATENCY_JSON="$TMP_ROOT/latency.json"

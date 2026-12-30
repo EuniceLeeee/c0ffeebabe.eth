@@ -18,6 +18,7 @@ pub mod entry;
 pub mod exec_types;
 pub mod feeds;
 pub mod hot_pool;
+pub mod input_journal;
 pub mod recording_facts;
 pub mod snapshot;
 pub mod state_stream;
@@ -45,6 +46,15 @@ pub use feeds::{
     SourceExecutionProfileTable, ALL_OPPORTUNITY_SOURCES,
 };
 pub use hot_pool::{HotPoolAdmissionConfig, HotPoolRejected, HotPoolTier};
+pub use input_journal::{
+    scrub_state_stream_ws_url, AsyncInputJournalWriter, InputJournalFirstBlock,
+    InputJournalHeader, InputJournalMetadataPeek, InputJournalReader, InputJournalRecord,
+    InputJournalRecordKind, InputJournalSource, InputJournalWriterConfig,
+    InputJournalWriterStats, ScrubbedStateStreamEndpointConfig, DEFAULT_INPUT_JOURNAL_CHANNEL_CAP,
+    DEFAULT_INPUT_JOURNAL_FLUSH_INTERVAL, DEFAULT_INPUT_JOURNAL_FRAME_RECORDS,
+    DEFAULT_INPUT_JOURNAL_ZSTD_LEVEL, INPUT_JOURNAL_FORMAT_VERSION, INPUT_JOURNAL_MAGIC,
+    MAX_INPUT_JOURNAL_HEADER_BYTES, MAX_INPUT_JOURNAL_RECORD_BYTES,
+};
 pub use recording_facts::{
     RecordedAmountExecutionStatus, RecordedAmountPhase, RecordedCompilationMetrics,
     RecordedCycleAmountFact, RecordedCycleExecutionFact, RecordedCycleMode,
@@ -81,7 +91,7 @@ pub use telemetry::{
     BlockTimingRecord, CanonicalOrderflowPayloadRecord, CausalStageTelemetry,
     CutoverSegmentTelemetry, ProfitabilityFourDimCounts, ProfitabilityFourDimSummary,
     RunDirContract, ShutdownPhase, SqlTraceEventRow, TelemetryAndJournal,
-    CANONICAL_ORDERFLOW_PAYLOAD_SCHEMA_VERSION, HARNESS_OWNED_ARTIFACTS,
+    CANONICAL_ORDERFLOW_PAYLOAD_SCHEMA_VERSION, HARNESS_OWNED_ARTIFACTS, INPUT_JOURNAL_FILENAME,
     SEARCHER_COMPANION_ARTIFACTS, SEARCHER_OWNED_ARTIFACTS,
 };
 pub use wave_sink::{
@@ -228,12 +238,18 @@ mod tests {
     }
 
     #[test]
-    fn stage654_run_dir_contract_lists_eight_owned_families_and_ordered_shutdown() {
+    fn stage654_run_dir_contract_lists_nine_owned_families_and_ordered_shutdown() {
         let contract = RunDirContract::from_run_dir("/tmp/test-run");
-        assert_eq!(contract.owned_artifact_paths().len(), 8);
+        assert_eq!(contract.owned_artifact_paths().len(), 9);
+        assert_eq!(
+            contract.input_journal,
+            std::path::PathBuf::from("/tmp/test-run").join(INPUT_JOURNAL_FILENAME)
+        );
+        assert!(SEARCHER_OWNED_ARTIFACTS.contains(&INPUT_JOURNAL_FILENAME));
         assert!(RunDirContract::is_harness_owned("health.json"));
         assert!(RunDirContract::is_harness_owned("dryrun-summary.json"));
         assert!(!RunDirContract::is_harness_owned("live.log"));
+        assert!(!RunDirContract::is_harness_owned(INPUT_JOURNAL_FILENAME));
         assert_eq!(
             ShutdownPhase::ORDERED_SEQUENCE,
             [
@@ -244,6 +260,28 @@ mod tests {
                 ShutdownPhase::CleanExit,
             ]
         );
+    }
+
+    #[test]
+    fn cut1_virtual_clock_set_unix_ms_advance_to_ms_and_rebased_clock() {
+        let vclock = VirtualClock::new(1_767_000_000_000);
+        assert_eq!(vclock.now_unix_ms(), 1_767_000_000_000);
+        vclock.set_unix_ms(1_767_000_100_000);
+        assert_eq!(vclock.now_unix_ms(), 1_767_000_100_000);
+        // advance_to_ms is monotonic: smaller target does not move backward.
+        assert_eq!(vclock.advance_to_ms(1_767_000_050_000), 1_767_000_100_000);
+        assert_eq!(vclock.now_unix_ms(), 1_767_000_100_000);
+        // larger target advances cleanly.
+        assert_eq!(vclock.advance_to_ms(1_767_000_250_000), 1_767_000_250_000);
+        assert_eq!(vclock.now_unix_ms(), 1_767_000_250_000);
+        assert_eq!(vclock.advance_ms(500), 1_767_000_250_500);
+
+        // RebasedWall1xClock accepts any arbitrary journal-derived start wall_ms.
+        let rclock = RebasedWall1xClock::with_default_clamp(1_767_123_456_789);
+        assert!(rclock.now_unix_ms() >= 1_767_123_456_789);
+        rclock.rebase_now(1_700_000_000_000);
+        let after = rclock.now_unix_ms();
+        assert!((1_700_000_000_000..1_700_000_010_000).contains(&after));
     }
 
     #[test]

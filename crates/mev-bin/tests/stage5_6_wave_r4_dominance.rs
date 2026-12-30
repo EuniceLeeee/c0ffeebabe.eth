@@ -47,9 +47,8 @@ use mev_core::evaluator::{
     build_backrun_route_compiler_from_ready, FrameR2QuoteBundle, FrameR2QuoteProvider,
     UnifiedEvaluatorConfig, UnifiedOpportunityEvaluator,
 };
-use mev_core::r2_overlay::{
-    CommitSnapshotMeta, CommittedBlockBundle, OfflineSqliteStateFixture, R2OverlayCoordinator,
-};
+use mev_core::pricing::LoopbackRethHistoricalStateReader;
+use mev_core::r2_overlay::{CommitSnapshotMeta, CommittedBlockBundle, R2OverlayCoordinator};
 use mev_core::ready::{load_ready_runtime, LoadedReadyRuntime, SealedPackageLoadOptions, WETH_ADDRESS};
 use mev_core::searcher_core::{
     BlockHeadPricer, HeadPricingRequest, HeadPricingResult, OpportunityEvalContext, SearcherCore,
@@ -65,8 +64,7 @@ use mev_graph_enum::{
     DEFAULT_UNIFIED_MAX_SEATS, DEFAULT_UNIFIED_RAW_SEARCH_CAP, DEFAULT_UNIFIED_SCAN_CAP,
 };
 use mev_revm::revm_core::{hot_pool_threads, RevmCoreInner};
-use mev_revm::sqlite_fixture::OfflineSqliteStateFixture as SharedSqliteFixture;
-use mev_revm::state_db::StateDb;
+use mev_revm::state_db::{HistoricalStateReader, StateDb, StateDbConfig};
 use mev_selector_vm::definition::SelectorNativeCatalog;
 use mev_streams::block_feed::{ReplayBlockFeed, ReplayBlockFeedOptions};
 use mev_streams::orderflow::{ReplayOrderflowFeed, ReplayOrderflowOptions, UnifiedOrderflowFeed};
@@ -79,8 +77,7 @@ const PACKAGE_B_DIR: &str =
     "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-b-dryrun";
 const PRICE_CONT_DIR: &str =
     "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-b-dryrun/price-continuation";
-const STAGE0_SQLITE_FIXTURE: &str =
-    "/mnt/reth/golden-stage0-state/r20261225-729c7db1/package-b-state-fixture/state-snapshot-26708683-26708787.sqlite";
+const DEFAULT_LOOPBACK_RETH_RPC_URL: &str = "http://127.0.0.1:8545";
 const EXPECTED_RELEASE_SHA256: &str =
     "f455f6fd8ae18fac99ca4966c14bc75ece73e6ac0275ad1bda9408ad5e0af291";
 const WAVE_ABC_TESTS_DIR: &str = "/home/eunice/Documents/Codex/2026-12-23/edited-unified-replay-and-selector-json/outputs/wave-abc-v25.1-tests/tests";
@@ -1163,7 +1160,7 @@ fn load_all_215_stage0_winning_frames() -> Result<Vec<Stage0WinningFrame>, Strin
             let target_block = obj["targetBlock"]
                 .as_u64()
                 .unwrap_or(parent_block.saturating_add(1));
-            let received_at_ms = obj["receivedAtMs"].as_u64().unwrap_or(1_798_000_000_000);
+            let received_at_ms = obj["receivedAtMs"].as_u64().unwrap_or(0);
             let ts_edge_ids: Vec<String> = ww["edgeIds"]
                 .as_array()
                 .map(|a| a.iter().filter_map(Value::as_str).map(ToString::to_string).collect())
@@ -1346,15 +1343,94 @@ impl FrameR2QuoteProvider for RecordedFrameR2Provider {
     }
 }
 
-fn open_stage0_offline_sqlite_revm_core() -> Result<Arc<RevmCoreInner>, String> {
-    let shared_fixture = Arc::new(
-        SharedSqliteFixture::open_readonly_with_base_block(STAGE0_SQLITE_FIXTURE, SQLITE_MIN_BLOCK)
-            .map_err(|e| format!("open Stage 0 SQLite fixture: {e}"))?,
+fn dominance_reth_rpc_url() -> String {
+    std::env::var("MEV_RETH_RPC_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| DEFAULT_LOOPBACK_RETH_RPC_URL.to_string())
+}
+
+fn fetch_loopback_reth_header_by_number(
+    rpc_url: &str,
+    block_number: u64,
+) -> Result<BlockHeaderSummary, String> {
+    use std::io::Write as _;
+    use std::net::TcpStream;
+
+    let stripped = rpc_url
+        .strip_prefix("http://")
+        .ok_or_else(|| format!("dominance gate requires loopback http:// Reth RPC URL, got '{rpc_url}'"))?;
+    let (host_port, path) = match stripped.split_once('/') {
+        Some((hp, rest)) => (hp, format!("/{rest}")),
+        None => (stripped, "/".to_string()),
+    };
+    let body = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "eth_getBlockByNumber",
+        "params": [format!("0x{block_number:x}"), false]
+    })
+    .to_string();
+    let mut stream = TcpStream::connect(host_port)
+        .map_err(|e| format!("connect loopback Reth RPC '{host_port}': {e}"))?;
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
     );
-    let state_db = Arc::new(
-        StateDb::open_offline_sqlite(shared_fixture)
-            .map_err(|e| format!("open StateDb offline SQLite backend: {e}"))?,
-    );
+    stream
+        .write_all(req.as_bytes())
+        .map_err(|e| format!("write Reth RPC request: {e}"))?;
+    let mut raw = Vec::new();
+    stream
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("read Reth RPC response: {e}"))?;
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or_else(|| "malformed HTTP response from Reth RPC".to_string())?;
+    let json_val: Value = serde_json::from_slice(&raw[split + 4..])
+        .map_err(|e| format!("parse Reth eth_getBlockByNumber JSON: {e}"))?;
+    let res = json_val
+        .get("result")
+        .filter(|v| !v.is_null())
+        .ok_or_else(|| format!("eth_getBlockByNumber(0x{block_number:x}) returned null"))?;
+    let parse_u64 = |field: &str| -> Result<u64, String> {
+        let s = res
+            .get(field)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("missing header field '{field}'"))?;
+        u64::from_str_radix(s.trim_start_matches("0x"), 16)
+            .map_err(|e| format!("parse header '{field}' '{s}': {e}"))
+    };
+    let parse_b256 = |field: &str| -> Result<B256, String> {
+        let s = res
+            .get(field)
+            .and_then(Value::as_str)
+            .ok_or_else(|| format!("missing header field '{field}'"))?;
+        s.parse::<B256>()
+            .map_err(|e| format!("parse header '{field}' '{s}': {e}"))
+    };
+    Ok(BlockHeaderSummary {
+        number: parse_u64("number")?,
+        hash: parse_b256("hash")?,
+        parent_hash: parse_b256("parentHash")?,
+        timestamp_sec: parse_u64("timestamp")?,
+        base_fee_per_gas_wei: u128::from(parse_u64("baseFeePerGas").unwrap_or(0)),
+        gas_limit: parse_u64("gasLimit")?,
+        gas_used: parse_u64("gasUsed")?,
+        slot: None,
+    })
+}
+
+fn open_stage0_historical_rpc_revm_core() -> Result<Arc<RevmCoreInner>, String> {
+    let reader = Arc::new(LoopbackRethHistoricalStateReader::new(
+        dominance_reth_rpc_url(),
+    )?);
+    let state_db = Arc::new(StateDb::open_historical_rpc(
+        reader as Arc<dyn HistoricalStateReader>,
+        StateDbConfig::default(),
+    ));
     Ok(Arc::new(RevmCoreInner::new_inproc(
         state_db,
         hot_pool_threads(),
@@ -1423,11 +1499,11 @@ fn build_stage0_safety_config(run_dir: &Path) -> LiveSafetyConfig {
     }
 }
 
-fn load_botvm_v5_code_hex(sqlite: &OfflineSqliteStateFixture) -> Result<String, String> {
-    let (_, code_opt) = sqlite
-        .read_account_and_code(BOTVM_EXECUTOR, SQLITE_MIN_BLOCK)?
-        .ok_or("BotVM v5 account missing from SQLite fixture")?;
-    let code = code_opt.ok_or("BotVM v5 runtime bytecode missing from SQLite fixture")?;
+fn load_botvm_v5_code_hex(reader: &LoopbackRethHistoricalStateReader) -> Result<String, String> {
+    let code = reader.read_code_at_address(SQLITE_MIN_BLOCK, B256::ZERO, BOTVM_EXECUTOR)?;
+    if code.is_empty() {
+        return Err("BotVM v5 runtime bytecode is empty on loopback Reth historical RPC".to_string());
+    }
     Ok(format!("0x{}", hex::encode(&code)))
 }
 
@@ -1438,12 +1514,9 @@ fn load_botvm_v5_code_hex(sqlite: &OfflineSqliteStateFixture) -> Result<String, 
 #[test]
 #[ignore = "release-only heavy dominance gate; run with --release --ignored --test-threads=1"]
 fn gate_a_stage0_215_winning_frames_sequential_parity_and_dominance() -> Result<(), String> {
-    if !Path::new(SEALED_PKG_DIR).is_dir()
-        || !Path::new(STAGE0_SQLITE_FIXTURE).is_file()
-        || !Path::new(PACKAGE_B_DIR).is_dir()
-    {
+    if !Path::new(SEALED_PKG_DIR).is_dir() || !Path::new(PACKAGE_B_DIR).is_dir() {
         return Err(format!(
-            "BLOCKED_MISSING_FIXTURE: Stage 0 golden fixtures missing on host (sqlite={STAGE0_SQLITE_FIXTURE})"
+            "BLOCKED_MISSING_FIXTURE: Stage 0 golden fixtures missing on host (pkg={SEALED_PKG_DIR})"
         ));
     }
 
@@ -1460,8 +1533,9 @@ fn gate_a_stage0_215_winning_frames_sequential_parity_and_dominance() -> Result<
         clock.as_ref(),
     )?);
     let catalog = Arc::new(SelectorNativeCatalog::load_from_dir(&sel_root)?);
-    let sqlite_probe = OfflineSqliteStateFixture::open_readonly(STAGE0_SQLITE_FIXTURE, SQLITE_MIN_BLOCK)?;
-    let botvm_code_hex = load_botvm_v5_code_hex(&sqlite_probe)?;
+    let rpc_url = dominance_reth_rpc_url();
+    let rpc_reader = LoopbackRethHistoricalStateReader::new(&rpc_url)?;
+    let botvm_code_hex = load_botvm_v5_code_hex(&rpc_reader)?;
 
     let all_frames = load_all_215_stage0_winning_frames()?;
     assert_eq!(
@@ -1527,7 +1601,7 @@ fn gate_a_stage0_215_winning_frames_sequential_parity_and_dominance() -> Result<
 
     // C12.1: Native `StateDb::open_offline_sqlite` backend serves R2/R3a directly without
     // `PreSizingStateSeeder` glue!
-    let revm_core = open_stage0_offline_sqlite_revm_core()?;
+    let revm_core = open_stage0_historical_rpc_revm_core()?;
 
     // Group frames by parent_block for clean per-block UnifiedEnumTable reuse & SQLite caching.
     let mut frames_by_block: BTreeMap<u64, Vec<&Stage0WinningFrame>> = BTreeMap::new();
@@ -1606,9 +1680,6 @@ fn gate_a_stage0_215_winning_frames_sequential_parity_and_dominance() -> Result<
     let mut divergences: Vec<String> = Vec::new();
     let mut next_task_id = 1u64;
 
-    let sqlite_hdr_reader =
-        OfflineSqliteStateFixture::open_readonly(STAGE0_SQLITE_FIXTURE, SQLITE_MIN_BLOCK)?;
-
     for (&block_num, frames) in &frames_by_block {
         if !full_revm_all_162 && !debug_sample_blocks.contains(&block_num) {
             continue;
@@ -1625,20 +1696,23 @@ fn gate_a_stage0_215_winning_frames_sequential_parity_and_dominance() -> Result<
         // Build canonical BlockSnapshot for this block.
         let (block_hash, parent_hash, ts_sec, base_fee, next_bf, gas_limit, gas_used) =
             if in_sqlite {
-                let hdr = sqlite_hdr_reader.read_header(block_num)?;
+                let hdr = fetch_loopback_reth_header_by_number(&rpc_url, block_num)?;
+                revm_core
+                    .state_db()
+                    .register_historical_block(hdr.number, hdr.hash);
                 let nbf = revm_core
                     .read_head_next_base_fee_inproc(
-                        hdr.base_fee_per_gas as u128,
+                        hdr.base_fee_per_gas_wei,
                         hdr.gas_used,
                         hdr.gas_limit,
                     )
                     .and_then(|v| u128::try_from(v).ok())
-                    .unwrap_or(hdr.base_fee_per_gas as u128);
+                    .unwrap_or(hdr.base_fee_per_gas_wei);
                 (
-                    hdr.block_hash,
+                    hdr.hash,
                     hdr.parent_hash,
-                    hdr.timestamp,
-                    hdr.base_fee_per_gas as u128,
+                    hdr.timestamp_sec,
+                    hdr.base_fee_per_gas_wei,
                     nbf,
                     hdr.gas_limit,
                     hdr.gas_used,
@@ -2103,12 +2177,9 @@ impl BlockHeadPricer for Stage0ReplayBlockPricer {
 #[tokio::test]
 #[ignore = "release-only heavy dominance gate; run with --release --ignored --test-threads=1"]
 async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> {
-    if !Path::new(SEALED_PKG_DIR).is_dir()
-        || !Path::new(STAGE0_SQLITE_FIXTURE).is_file()
-        || !Path::new(PACKAGE_B_DIR).is_dir()
-    {
+    if !Path::new(SEALED_PKG_DIR).is_dir() || !Path::new(PACKAGE_B_DIR).is_dir() {
         return Err(format!(
-            "BLOCKED_MISSING_FIXTURE: Stage 0 golden fixtures missing on host (sqlite={STAGE0_SQLITE_FIXTURE})"
+            "BLOCKED_MISSING_FIXTURE: Stage 0 golden fixtures missing on host (pkg={SEALED_PKG_DIR})"
         ));
     }
 
@@ -2125,8 +2196,9 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
         wall_clock.as_ref(),
     )?);
     let catalog = Arc::new(SelectorNativeCatalog::load_from_dir(&sel_root)?);
-    let sqlite = OfflineSqliteStateFixture::open_readonly(STAGE0_SQLITE_FIXTURE, SQLITE_MIN_BLOCK)?;
-    let botvm_code_hex = load_botvm_v5_code_hex(&sqlite)?;
+    let rpc_url = dominance_reth_rpc_url();
+    let rpc_reader = LoopbackRethHistoricalStateReader::new(&rpc_url)?;
+    let botvm_code_hex = load_botvm_v5_code_hex(&rpc_reader)?;
 
     // Select real Stage 0 winning frames across BOTH `bombora` (block 26708697) and
     // `titan-eu` (block 26708720) — plus a non-winning frame so `latency.py` + `C08` verify BOTH
@@ -2188,17 +2260,7 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
     // Build headers for ReplayBlockFeed from real Stage 0 SQLite fixture headers.
     let mut headers = Vec::new();
     for &blk in &selected_blocks {
-        let h = sqlite.read_header(blk)?;
-        headers.push(BlockHeaderSummary {
-            number: h.block_number,
-            hash: h.block_hash,
-            parent_hash: h.parent_hash,
-            timestamp_sec: h.timestamp,
-            base_fee_per_gas_wei: h.base_fee_per_gas as u128,
-            gas_limit: h.gas_limit,
-            gas_used: h.gas_used,
-            slot: None,
-        });
+        headers.push(fetch_loopback_reth_header_by_number(&rpc_url, blk)?);
     }
 
     let first_hdr = &headers[0];
@@ -2217,7 +2279,7 @@ async fn gate_b_wall1x_real_speed_preemption_replay_e2e() -> Result<(), String> 
         quote_overlay: Arc::new(QuoteOverlay::default()),
     });
     let snapshots = Arc::new(BlockSnapshotStore::new(init_snap));
-    let revm_core = open_stage0_offline_sqlite_revm_core()?;
+    let revm_core = open_stage0_historical_rpc_revm_core()?;
     let r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
         Arc::clone(&snapshots),
         Arc::clone(&revm_core),
@@ -2956,12 +3018,9 @@ try {
 #[tokio::test]
 #[ignore = "release-only heavy dominance gate; run with --release --ignored --test-threads=1"]
 async fn stage5_6_gate_b_wall1x_async_shared_evaluator_parity() -> Result<(), String> {
-    if !Path::new(SEALED_PKG_DIR).is_dir()
-        || !Path::new(STAGE0_SQLITE_FIXTURE).is_file()
-        || !Path::new(PACKAGE_B_DIR).is_dir()
-    {
+    if !Path::new(SEALED_PKG_DIR).is_dir() || !Path::new(PACKAGE_B_DIR).is_dir() {
         return Err(format!(
-            "BLOCKED_MISSING_FIXTURE: Stage 0 golden fixtures missing on host (sqlite={STAGE0_SQLITE_FIXTURE})"
+            "BLOCKED_MISSING_FIXTURE: Stage 0 golden fixtures missing on host (pkg={SEALED_PKG_DIR})"
         ));
     }
 
@@ -2978,8 +3037,9 @@ async fn stage5_6_gate_b_wall1x_async_shared_evaluator_parity() -> Result<(), St
         wall_clock.as_ref(),
     )?);
     let catalog = Arc::new(SelectorNativeCatalog::load_from_dir(&sel_root)?);
-    let sqlite = OfflineSqliteStateFixture::open_readonly(STAGE0_SQLITE_FIXTURE, SQLITE_MIN_BLOCK)?;
-    let botvm_code_hex = load_botvm_v5_code_hex(&sqlite)?;
+    let rpc_url = dominance_reth_rpc_url();
+    let rpc_reader = LoopbackRethHistoricalStateReader::new(&rpc_url)?;
+    let botvm_code_hex = load_botvm_v5_code_hex(&rpc_reader)?;
 
     // Exact same 4 Gate B Stage 0 winning frames spanning blocks 26708697 & 26708720.
     let all_frames = load_all_215_stage0_winning_frames()?;
@@ -3029,17 +3089,7 @@ async fn stage5_6_gate_b_wall1x_async_shared_evaluator_parity() -> Result<(), St
 
     let mut headers = Vec::new();
     for &blk in &selected_blocks {
-        let h = sqlite.read_header(blk)?;
-        headers.push(BlockHeaderSummary {
-            number: h.block_number,
-            hash: h.block_hash,
-            parent_hash: h.parent_hash,
-            timestamp_sec: h.timestamp,
-            base_fee_per_gas_wei: h.base_fee_per_gas as u128,
-            gas_limit: h.gas_limit,
-            gas_used: h.gas_used,
-            slot: None,
-        });
+        headers.push(fetch_loopback_reth_header_by_number(&rpc_url, blk)?);
     }
 
     let mut r2_map = HashMap::new();
@@ -3122,7 +3172,7 @@ async fn stage5_6_gate_b_wall1x_async_shared_evaluator_parity() -> Result<(), St
         })
     };
 
-    let warmup_revm = open_stage0_offline_sqlite_revm_core()?;
+    let warmup_revm = open_stage0_historical_rpc_revm_core()?;
     let warmup_store = Arc::new(BlockSnapshotStore::new(make_init_snap()));
     let warmup_r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
         warmup_store,
@@ -3344,7 +3394,7 @@ async fn stage5_6_gate_b_wall1x_async_shared_evaluator_parity() -> Result<(), St
                 static_topology: Arc::clone(&ready_rt.topology.static_topology),
                 quote_overlay: Arc::new(QuoteOverlay::default()),
             })));
-            let revm_core = open_stage0_offline_sqlite_revm_core()?;
+            let revm_core = open_stage0_historical_rpc_revm_core()?;
             let r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
                 Arc::clone(&snapshots),
                 Arc::clone(&revm_core),

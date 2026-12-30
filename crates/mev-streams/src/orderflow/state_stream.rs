@@ -12,9 +12,9 @@ use std::sync::{Arc, RwLock};
 
 use alloy_primitives::B256;
 use mev_contracts::{
-    BoxFuture, ObservedAddressRecord, OrderflowEvent, OrderflowFeed, OrderflowStreamKind,
-    QuoteDependencyCheckRequest, QuoteDependencyCheckResult, QuoteVersionSyncSink, RuntimeClock,
-    StateStreamEndpointConfig, StreamFrameSnapshot,
+    AsyncInputJournalWriter, BoxFuture, ObservedAddressRecord, OrderflowEvent, OrderflowFeed,
+    OrderflowStreamKind, QuoteDependencyCheckRequest, QuoteDependencyCheckResult,
+    QuoteVersionSyncSink, RuntimeClock, StateStreamEndpointConfig, StreamFrameSnapshot,
 };
 use tokio::sync::{watch, Notify};
 use tokio::task::JoinHandle;
@@ -42,6 +42,8 @@ pub struct StateStreamFeedConfig {
     /// Authoritative synchronous quote-version observer sink bridged to `R2OverlayCoordinator`'s
     /// `GuardedOverlayStore` (`P0-09`).
     pub version_sync_sink: Option<Arc<dyn QuoteVersionSyncSink>>,
+    /// Optional non-blocking raw-wire `InputJournal` writer tapped BEFORE decoding.
+    pub input_journal: Option<Arc<AsyncInputJournalWriter>>,
 }
 
 impl std::fmt::Debug for StateStreamFeedConfig {
@@ -59,6 +61,7 @@ impl std::fmt::Debug for StateStreamFeedConfig {
                 &self.require_trusted_metadata_for_wave,
             )
             .field("has_version_sync_sink", &self.version_sync_sink.is_some())
+            .field("has_input_journal", &self.input_journal.is_some())
             .finish()
     }
 }
@@ -75,6 +78,7 @@ impl Default for StateStreamFeedConfig {
             custom_tls_ca_pem: None,
             require_trusted_metadata_for_wave: false,
             version_sync_sink: None,
+            input_journal: None,
         }
     }
 }
@@ -83,6 +87,12 @@ impl StateStreamFeedConfig {
     /// Attaches the authoritative [`QuoteVersionSyncSink`] (`P0-09`).
     pub fn with_version_sync_sink(mut self, sink: Arc<dyn QuoteVersionSyncSink>) -> Self {
         self.version_sync_sink = Some(sink);
+        self
+    }
+
+    /// Attaches the non-blocking [`AsyncInputJournalWriter`] tapped at WS ingress before decode.
+    pub fn with_input_journal(mut self, writer: Arc<AsyncInputJournalWriter>) -> Self {
+        self.input_journal = Some(writer);
         self
     }
 }
@@ -179,6 +189,7 @@ impl StateStreamOrderflowFeed {
             watchdog_timeout_ms: self.config.watchdog_timeout_ms,
             custom_tls_ca_pem: self.config.custom_tls_ca_pem.clone(),
             version_sync_sink: self.config.version_sync_sink.clone(),
+            input_journal: self.config.input_journal.clone(),
         };
         for slot_arc in &self.slots {
             let handle = tokio::spawn(run_state_stream_ws_loop(
@@ -216,16 +227,36 @@ impl StateStreamOrderflowFeed {
         out
     }
 
-    /// Propagates canonical head cutover across all State-Stream slots, cancelling stale frames
-    /// and draining 3-role observed addresses up to `head_number`.
-    pub fn on_new_head(
+    /// Directly invokes `on_connect` on a named stream slot (for replay / deterministic lifecycle).
+    pub fn on_stream_connect(&self, stream_name: &str, now_ms: u64) -> Result<u64, String> {
+        let key = normalize_stream_label(stream_name);
+        let &idx = self
+            .slot_index_by_key
+            .get(&key)
+            .ok_or_else(|| format!("unknown state-stream: {stream_name}"))?;
+        Ok(write_ok(&self.slots[idx]).on_connect(now_ms))
+    }
+
+    /// Directly invokes `on_disconnect` on a named stream slot (for replay / deterministic lifecycle).
+    pub fn on_stream_disconnect(&self, stream_name: &str, now_ms: u64) -> Result<u64, String> {
+        let key = normalize_stream_label(stream_name);
+        let &idx = self
+            .slot_index_by_key
+            .get(&key)
+            .ok_or_else(|| format!("unknown state-stream: {stream_name}"))?;
+        Ok(write_ok(&self.slots[idx]).on_disconnect(now_ms))
+    }
+
+    /// Propagates canonical head cutover across all State-Stream slots with an explicit timestamp,
+    /// cancelling stale frames and draining 3-role observed addresses up to `head_number`.
+    pub fn on_new_head_at_ms(
         &self,
         head_number: u64,
         head_hash: B256,
         graph_generation: u64,
         execution_epoch: u64,
+        now_ms: u64,
     ) -> Vec<ObservedAddressRecord> {
-        let now_ms = self.clock.now_unix_ms();
         let mut drained = Vec::new();
         for slot_arc in &self.slots {
             drained.extend(write_ok(slot_arc).set_execution_context(
@@ -237,6 +268,25 @@ impl StateStreamOrderflowFeed {
             ));
         }
         drained
+    }
+
+    /// Propagates canonical head cutover across all State-Stream slots, cancelling stale frames
+    /// and draining 3-role observed addresses up to `head_number`.
+    pub fn on_new_head(
+        &self,
+        head_number: u64,
+        head_hash: B256,
+        graph_generation: u64,
+        execution_epoch: u64,
+    ) -> Vec<ObservedAddressRecord> {
+        let now_ms = self.clock.now_unix_ms();
+        self.on_new_head_at_ms(
+            head_number,
+            head_hash,
+            graph_generation,
+            execution_epoch,
+            now_ms,
+        )
     }
 
     /// `< 1 us` read-only quote dependency validation against the authoritative per-stream `QuoteVersionTracker`.
@@ -292,6 +342,11 @@ impl StateStreamOrderflowFeed {
             self.event_notify.notify_one();
         }
         Ok(outcome)
+    }
+
+    /// Non-blockingly drains the next queued Latest-Wins `OrderflowEvent` without starting WS tasks.
+    pub fn try_pop_event(&mut self) -> Option<OrderflowEvent> {
+        self.try_pop_next_event()
     }
 
     fn try_pop_next_event(&mut self) -> Option<OrderflowEvent> {

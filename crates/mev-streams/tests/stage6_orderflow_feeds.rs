@@ -9,9 +9,10 @@
 //!    `UnifiedOrderflowFeed` + Step 1 graceful `stop_ingress()`.
 //! 3. R-29 Mempool 1,000-tx flood backpressure test: bounded high-watermark drop of stale pending
 //!    txs + bounded `BestEffortMempool` semaphore + ZERO starvation of `StateStream`/`MevShare`/`Servo`!
-//! 4. `ReplayOrderflowFeed` reading real Stage 0 `package-b-dryrun/state-stream-frames*.jsonl` &
-//!    `orderflow-journal/segment-26708672.bin` in `Sequential`, `EventOverlap`, AND `Wall1x` modes
-//!    with injected `RebasedWall1xClock`, real-speed Latest-Wins coalescing & `< 1 ms` preemption!
+//! 4. `ReplayOrderflowFeed` single-pipeline `InputJournal` (`input-journal.zst`) replay through
+//!    the exact live decoders in `Sequential`, `EventOverlap`, AND `Wall1x` modes with
+//!    `GuardedOverlayQuoteVersionSyncSink`, deterministic `VirtualClock` advancement, real-speed
+//!    Latest-Wins coalescing & `< 1 ms` preemption!
 //! 5. `StateStreamOrderflowFeed` `P0-11` strict rejection + endpoint allowlist / 0-Alchemy-CU guards.
 
 #![forbid(unsafe_code)]
@@ -28,14 +29,14 @@ use std::time::{Duration, Instant};
 use alloy_primitives::{address, keccak256, Address, Bytes, B256, U256};
 use futures_util::{SinkExt, StreamExt};
 use mev_contracts::{
-    CanonicalOrderflowPayloadRecord, FeeRecipientSpec, HotPoolAdmissionConfig, HotPoolTier,
+    AsyncInputJournalWriter, FeeRecipientSpec, HotPoolAdmissionConfig, HotPoolTier,
+    InputJournalHeader, InputJournalRecord, InputJournalRecordKind, InputJournalSource,
     OrderflowEvent, OrderflowFeed, OrderflowPayload, OrderflowStreamKind, PublicMempoolTxPayload,
     QuoteVersionSyncSink, QuoteVersionSyncSnapshot, RebasedWall1xClock, ReplayTimingMode,
     RuntimeClock, SimulatedCallPayload, StateStreamEndpointConfig, StreamFrameSnapshot,
-    SystemClock, VirtualClock, CANONICAL_ORDERFLOW_PAYLOAD_SCHEMA_VERSION,
+    SystemClock, VirtualClock,
 };
 use mev_core::r2_overlay::GuardedOverlayStore;
-use mev_core::telemetry::orderflow_journal::{OrderflowJournalWriter, OrderflowTxSource};
 use mev_core::touch::{
     ClaimTouchBindingRow, ClaimTouchBindingsHeader, ClaimTouchBindingsTable, SqlExtraPoolTouch,
 };
@@ -43,10 +44,9 @@ use mev_streams::orderflow::{
     assert_mev_blocker_endpoint_allowed, assert_mev_share_endpoint_allowed,
     assert_servo_endpoint_allowed, parse_pending_tx_payload, ClaimFeedConfig, ClaimLogTriggerEvent,
     ClaimOrderflowFeed, ClaimTargetRegistration, MevBlockerFeedConfig, MevBlockerOrderflowFeed,
-    MevBlockerWsSendError, MevShareFeedConfig, MevShareOrderflowFeed,
-    OrderflowPayloadSidecarRecord, PublicMempoolFeedConfig, PublicMempoolOrderflowFeed,
-    ReplayOrderflowFeed, ReplayOrderflowOptions, ServoFeedConfig, ServoOrderflowFeed,
-    StateStreamFeedConfig, StateStreamOrderflowFeed, UnifiedOrderflowFeed,
+    MevBlockerWsSendError, MevShareFeedConfig, MevShareOrderflowFeed, PublicMempoolFeedConfig,
+    PublicMempoolOrderflowFeed, ReplayOrderflowFeed, ReplayOrderflowOptions, ServoFeedConfig,
+    ServoOrderflowFeed, StateStreamFeedConfig, StateStreamOrderflowFeed, UnifiedOrderflowFeed,
 };
 use mev_streams::state_stream_codec::QuoteSnapshotRejectReason;
 use mev_streams::ws_stream::{
@@ -59,13 +59,6 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::{broadcast, Notify};
 use tokio_tungstenite::tungstenite::protocol::Message;
-
-const STAGE0_DRYRUN_FRAMES_BASE: &str =
-    "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-b-dryrun/state-stream-frames.jsonl";
-const STAGE0_DRYRUN_FRAMES_0021: &str =
-    "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-b-dryrun/state-stream-frames.0021.jsonl";
-const STAGE0_ORDERFLOW_JOURNAL_SEG: &str =
-    "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-b-dryrun/orderflow-journal/segment-26708672.bin";
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -1168,123 +1161,430 @@ async fn fact_gate_3_r29_mempool_1000_tx_flood_high_watermark_and_zero_high_prio
 }
 
 // ============================================================================
-// Fact-Gate 4: ReplayOrderflowFeed on Real Stage 0 `package-b-dryrun`
+// Fact-Gate 4: Single-Pipeline `InputJournal` Live-Tap -> Live-Decoder Replay
 // (`Sequential`, `EventOverlap`, & `Wall1x` with `RebasedWall1xClock` + Latest-Wins Preemption)
 // ============================================================================
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fact_gate_4_replay_orderflow_real_stage0_sequential_event_overlap_and_wall1x() {
-    assert!(
-        Path::new(STAGE0_DRYRUN_FRAMES_BASE).exists(),
-        "missing Stage 0 fixture: {STAGE0_DRYRUN_FRAMES_BASE}"
-    );
-    assert!(
-        Path::new(STAGE0_DRYRUN_FRAMES_0021).exists(),
-        "missing Stage 0 fixture: {STAGE0_DRYRUN_FRAMES_0021}"
-    );
-    assert!(
-        Path::new(STAGE0_ORDERFLOW_JOURNAL_SEG).exists(),
-        "missing Stage 0 fixture: {STAGE0_ORDERFLOW_JOURNAL_SEG}"
+async fn fact_gate_4_replay_orderflow_input_journal_live_tap_roundtrip_and_wall1x() {
+    let td = TempDir::new("fg4-input-journal");
+    let journal_path = td.path.join("input-journal.zst");
+
+    let live_clock = Arc::new(VirtualClock::new(1_798_217_189_000));
+    let (ss_url, ss_tx, ss_ready, ss_srv) = spawn_mock_state_stream_ws().await;
+    let (mp_url, mp_tx, mp_ready, mp_srv) = spawn_mock_jsonrpc_ws_sub("eth_subscribe", None).await;
+    let (mb_url, mb_tx, mb_ready, mb_srv) = spawn_mock_jsonrpc_ws_sub("eth_subscribe", None).await;
+    let (sv_url, sv_tx, sv_ready, sv_srv) = spawn_mock_jsonrpc_ws_sub("eth_subscribe", None).await;
+    let (ms_url, ms_tx, ms_ready, ms_srv) = spawn_mock_sse_server().await;
+    let (cl_url, cl_tx, cl_ready, cl_srv) = spawn_mock_jsonrpc_ws_sub("eth_subscribe", None).await;
+
+    let ep = StateStreamEndpointConfig {
+        stream_name: "bombora".into(),
+        ws_url: ss_url.clone(),
+        ws_headers: BTreeMap::from([("Authorization".into(), "Bearer SECRET_FG4".into())]),
+        fee_recipient_spec: FeeRecipientSpec::DefaultCoinbase,
+        venue_ttl_ms: 5_000,
+        strict_wire_protocol: false,
+    };
+    let writer = Arc::new(
+        AsyncInputJournalWriter::open_default(
+            &journal_path,
+            InputJournalHeader::new(
+                "fg4-live-tap",
+                1,
+                "deadbeef",
+                "rel-sha",
+                "cfg-sha",
+                "ready-sha",
+                live_clock.now_unix_ms(),
+                std::slice::from_ref(&ep),
+                Vec::new(),
+            ),
+        )
+        .expect("open input journal"),
     );
 
-    let clock = VirtualClock::new(1_798_217_189_000);
+    let claim_target = address!("5555555555555555555555555555555555555555");
+    let claim_pool = address!("6666666666666666666666666666666666666666");
+    let claim_table = Arc::new(ClaimTouchBindingsTable {
+        header: ClaimTouchBindingsHeader {
+            format: "claim-touch-bindings/v2".into(),
+            schema_version: 2,
+            binding_semantics: "v2".into(),
+            engine_fingerprint: "0x11".into(),
+            touched_digest_by_selector: BTreeMap::new(),
+            chain_id: Some(1),
+            anchor_block_hash: None,
+            source_claims_sha256: "0x22".into(),
+            source_claim_bindings_sha256: "0x33".into(),
+            from_block: 1,
+            to_block: 26_708_900,
+            row_count: 1,
+            bound_claim_count: 1,
+            quarantined_claim_count: 0,
+            total_extra_touches: 1,
+            total_extra_resource_keys: 0,
+        },
+        sha256: "0x44".into(),
+        rows_by_key: BTreeMap::from([(
+            "claim-fg4-1".to_string(),
+            ClaimTouchBindingRow {
+                claim_instance_key: "claim-fg4-1".to_string(),
+                selector: "0x12345678".to_string(),
+                target: claim_target,
+                token_out: address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2"),
+                action_group_key: "grp-1".to_string(),
+                touches: vec![SqlExtraPoolTouch {
+                    pool_address: claim_pool,
+                    pool_id: None,
+                    pool_namespace: None,
+                    activity: None,
+                }],
+                resource_keys: Vec::new(),
+                quarantined: false,
+            },
+        )]),
+        quarantined_keys: BTreeSet::new(),
+    });
 
-    // 1. Sequential mode reading BOTH real Stage 0 `state-stream-frames.jsonl` AND
-    //    real `orderflow-journal/segment-26708672.bin`!
-    let mut seq_feed = ReplayOrderflowFeed::from_options(ReplayOrderflowOptions {
-        state_stream_frames_path: Some(PathBuf::from(STAGE0_DRYRUN_FRAMES_BASE)),
-        orderflow_journal_path: Some(PathBuf::from(STAGE0_ORDERFLOW_JOURNAL_SEG)),
-        timing_mode: ReplayTimingMode::Sequential,
-        max_events: Some(60),
-        ..ReplayOrderflowOptions::default()
+    // 1. Start ALL 6 live feeds with `input_journal = Some(writer)` tapped BEFORE decoding!
+    let mut ss_feed = StateStreamOrderflowFeed::new(
+        StateStreamFeedConfig {
+            endpoints: vec![ep],
+            input_journal: Some(Arc::clone(&writer)),
+            ..StateStreamFeedConfig::default()
+        },
+        Arc::clone(&live_clock) as Arc<dyn RuntimeClock>,
+    )
+    .expect("ss feed");
+    let mut mp_feed = PublicMempoolOrderflowFeed::new(
+        PublicMempoolFeedConfig {
+            ws_url: mp_url,
+            input_journal: Some(Arc::clone(&writer)),
+            ..PublicMempoolFeedConfig::default()
+        },
+        Arc::clone(&live_clock) as Arc<dyn RuntimeClock>,
+    )
+    .expect("mp feed");
+    let mut mb_feed = MevBlockerOrderflowFeed::new(
+        MevBlockerFeedConfig {
+            endpoint_url: mb_url,
+            api_key: "mb-key-fg4".into(),
+            allow_localhost_for_tests: true,
+            input_journal: Some(Arc::clone(&writer)),
+            ..MevBlockerFeedConfig::default()
+        },
+        Arc::clone(&live_clock) as Arc<dyn RuntimeClock>,
+    )
+    .expect("mb feed");
+    let mut sv_feed = ServoOrderflowFeed::new(
+        ServoFeedConfig {
+            ws_url: sv_url,
+            allow_localhost_for_tests: true,
+            input_journal: Some(Arc::clone(&writer)),
+            ..ServoFeedConfig::default()
+        },
+        Arc::clone(&live_clock) as Arc<dyn RuntimeClock>,
+    )
+    .expect("sv feed");
+    let mut ms_feed = MevShareOrderflowFeed::new(
+        MevShareFeedConfig {
+            sse_url: ms_url,
+            allow_localhost_for_tests: true,
+            input_journal: Some(Arc::clone(&writer)),
+            ..MevShareFeedConfig::default()
+        },
+        Arc::clone(&live_clock) as Arc<dyn RuntimeClock>,
+    )
+    .expect("ms feed");
+    let mut cl_feed = ClaimOrderflowFeed::from_claim_touch_bindings(
+        &claim_table,
+        ClaimFeedConfig {
+            ws_url: Some(cl_url),
+            input_journal: Some(Arc::clone(&writer)),
+            ..ClaimFeedConfig::default()
+        },
+        Arc::clone(&live_clock) as Arc<dyn RuntimeClock>,
+    );
+
+    ss_feed.start().expect("start ss");
+    mp_feed.start().expect("start mp");
+    mb_feed.start().expect("start mb");
+    sv_feed.start().expect("start sv");
+    ms_feed.start().expect("start ms");
+    cl_feed.start().expect("start cl");
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !ss_feed.stream_status("bombora").is_some_and(|s| s.connected) {
+            ss_ready.notified().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        while !mp_feed.metrics().connected {
+            mp_ready.notified().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        while !mb_feed.metrics().connected {
+            mb_ready.notified().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        while !sv_feed.metrics().connected {
+            sv_ready.notified().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        while !ms_feed.metrics().connected {
+            ms_ready.notified().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        while !cl_feed.metrics().ws_connected {
+            cl_ready.notified().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     })
-    .expect("load real Stage 0 Sequential replay");
+    .await
+    .expect("all 6 live feeds connected");
 
-    let mut seq_events = Vec::new();
-    while let Some(ev) = seq_feed.next_event(&clock).await {
-        seq_events.push(ev);
-    }
-    assert_eq!(seq_events.len(), 60, "expected 60 bounded real Stage 0 events");
-    // Verify monotonic timestamp ordering across merged sources
-    for pair in seq_events.windows(2) {
-        assert!(pair[0].received_at_ms <= pair[1].received_at_ms);
-    }
-    // Verify real StateStream frames decoded complete Stage 0 fields (venues, pricedAddresses, stateDiff)!
-    let first_ss = seq_events
-        .iter()
-        .find_map(|ev| match &ev.payload {
-            OrderflowPayload::StateStream(s) => Some((ev, s)),
-            _ => None,
-        })
-        .expect("at least one real Stage 0 StateStream frame");
-    assert_eq!(first_ss.0.tier, HotPoolTier::HighPriority);
-    assert!(first_ss.1.active_venue_count > 0);
-    assert!(!first_ss.1.priced_addresses.is_empty());
-    assert!(!first_ss.1.merged_state_diff.is_empty());
-    assert!(first_ss.1.target_block.is_some());
+    let qa = "0x00000003f1ec2379e79f58e12ec6c4f51ee92149";
+    let orc = "0xda7afeed021eafc1c1af9c362de477dad0396b81";
+    let h_mp = B256::repeat_byte(0x11);
+    let h_mb = B256::repeat_byte(0x22);
+    let h_ms = B256::repeat_byte(0x44);
 
-    // Also verify standalone binary `orderflow-journal/segment-26708672.bin` decodes ALL 4 tx streams!
-    let mut bin_feed = ReplayOrderflowFeed::from_options(ReplayOrderflowOptions {
-        state_stream_frames_path: None,
-        orderflow_journal_path: Some(PathBuf::from(STAGE0_ORDERFLOW_JOURNAL_SEG)),
-        timing_mode: ReplayTimingMode::Sequential,
-        max_events: Some(200),
-        ..ReplayOrderflowOptions::default()
-    })
-    .expect("load real Stage 0 binary orderflow journal");
-    let mut bin_kinds = BTreeSet::new();
-    while let Some(ev) = bin_feed.next_event(&clock).await {
-        assert!(ev.target_block.is_some());
-        bin_kinds.insert(ev.stream_kind);
+    // Emit live wire traffic across all 6 streams and confirm each live decoder received it.
+    live_clock.advance_ms(10);
+    let _ = ss_tx.send(make_state_stream_wire_frame(
+        26_708_901,
+        live_clock.now_unix_ms(),
+        qa,
+        "M1",
+        orc,
+        1,
+    ));
+    let live_ss = tokio::time::timeout(
+        Duration::from_secs(2),
+        ss_feed.next_event(live_clock.as_ref()),
+    )
+    .await
+    .expect("live ss timeout")
+    .expect("live ss");
+
+    live_clock.advance_ms(10);
+    let _ = mp_tx.send(json!({
+        "hash": format!("{h_mp:#x}"),
+        "from": "0x1111111111111111111111111111111111111111",
+        "to": "0x2222222222222222222222222222222222222222",
+        "raw": "0x02f804deadbeef"
+    }));
+    let live_mp = tokio::time::timeout(
+        Duration::from_secs(2),
+        mp_feed.next_event(live_clock.as_ref()),
+    )
+    .await
+    .expect("live mp timeout")
+    .expect("live mp");
+
+    live_clock.advance_ms(10);
+    let _ = mb_tx.send(json!({
+        "hash": format!("{h_mb:#x}"),
+        "targetBlock": 26_708_901,
+        "gas": "0x30d40"
+    }));
+    let live_mb = tokio::time::timeout(
+        Duration::from_secs(2),
+        mb_feed.next_event(live_clock.as_ref()),
+    )
+    .await
+    .expect("live mb timeout")
+    .expect("live mb");
+
+    live_clock.advance_ms(10);
+    let _ = sv_tx.send(json!({
+        "orderId": "servo-fg4-901",
+        "targetBlock": 26_708_901
+    }));
+    let live_sv = tokio::time::timeout(
+        Duration::from_secs(2),
+        sv_feed.next_event(live_clock.as_ref()),
+    )
+    .await
+    .expect("live sv timeout")
+    .expect("live sv");
+
+    live_clock.advance_ms(10);
+    let _ = ms_tx.send(format!(
+        "data: {{\"hash\":\"{h_ms:#x}\",\"logs\":[{{\"address\":\"0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640\",\"topics\":[],\"data\":\"0x01\"}}]}}\n\n"
+    ));
+    let live_ms = tokio::time::timeout(
+        Duration::from_secs(2),
+        ms_feed.next_event(live_clock.as_ref()),
+    )
+    .await
+    .expect("live ms timeout")
+    .expect("live ms");
+
+    live_clock.advance_ms(10);
+    let _ = cl_tx.send(json!({
+        "address": format!("{claim_pool:#x}"),
+        "blockNumber": format!("0x{:x}", 26_708_900u64),
+        "blockHash": format!("{:#x}", B256::repeat_byte(0xaa)),
+        "transactionHash": format!("{:#x}", B256::repeat_byte(0xbb)),
+        "logIndex": "0x0",
+        "removed": false
+    }));
+    let live_cl = tokio::time::timeout(
+        Duration::from_secs(2),
+        cl_feed.next_event(live_clock.as_ref()),
+    )
+    .await
+    .expect("live cl timeout")
+    .expect("live cl");
+
+    ss_feed.stop_ingress();
+    mp_feed.stop_ingress();
+    mb_feed.stop_ingress();
+    sv_feed.stop_ingress();
+    ms_feed.stop_ingress();
+    cl_feed.stop_ingress();
+    writer.flush_and_close().expect("flush input journal");
+
+    for h in [ss_srv, mp_srv, mb_srv, sv_srv, ms_srv, cl_srv] {
+        h.abort();
     }
-    assert!(
-        bin_kinds.contains(&OrderflowStreamKind::PublicMempool)
-            && bin_kinds.contains(&OrderflowStreamKind::MevBlocker)
-            && bin_kinds.contains(&OrderflowStreamKind::Servo)
-            && bin_kinds.contains(&OrderflowStreamKind::MevShare),
-        "real Stage 0 orderflow-journal must decode all 4 tx stream kinds, got {bin_kinds:?}"
+
+    // 2. Replay the recorded `input-journal.zst` through the EXACT SAME live decoders in
+    //    Sequential mode and verify bit-exact parity with live outputs!
+    let overlay_store = Arc::new(GuardedOverlayStore::new());
+    let sync_sink: Arc<dyn QuoteVersionSyncSink> = Arc::new(
+        GuardedOverlayQuoteVersionSyncSink::new(Arc::clone(&overlay_store)),
     );
+    let det_clock = Arc::new(VirtualClock::new(1_798_217_189_000));
+    let mut seq_feed = ReplayOrderflowFeed::from_input_journal(
+        &journal_path,
+        ReplayOrderflowOptions {
+            timing_mode: ReplayTimingMode::Sequential,
+            deterministic_clock: Some(Arc::clone(&det_clock)),
+            version_sync_sink: Some(sync_sink),
+            claim_touch_bindings: Some(Arc::clone(&claim_table)),
+            ..ReplayOrderflowOptions::default()
+        },
+    )
+    .expect("open ReplayOrderflowFeed from live-tapped input-journal.zst");
 
-    // 2. EventOverlap mode reading real Stage 0 `state-stream-frames.0021.jsonl` (12 frames)
-    let mut overlap_feed = ReplayOrderflowFeed::from_options(ReplayOrderflowOptions {
-        state_stream_frames_path: Some(PathBuf::from(STAGE0_DRYRUN_FRAMES_0021)),
-        timing_mode: ReplayTimingMode::EventOverlap,
-        max_events: Some(12),
-        ..ReplayOrderflowOptions::default()
-    })
-    .expect("load Stage 0 EventOverlap replay");
+    let mut replayed = Vec::new();
+    while let Some(ev) = seq_feed.next_event(det_clock.as_ref()).await {
+        assert_eq!(det_clock.now_unix_ms(), ev.received_at_ms);
+        replayed.push(ev);
+    }
+    assert_eq!(replayed.len(), 6, "all 6 live-tapped streams must roundtrip through replay");
+    let synced_state = overlay_store
+        .with_tracker("bombora", |t| (t.is_connected(), t.last_applied_seq()))
+        .expect("GuardedOverlayStore must be populated via GuardedOverlayQuoteVersionSyncSink during replay");
+    assert!(synced_state.0 && synced_state.1.unwrap_or(0) >= 1);
+
+    let find_kind = |k: OrderflowStreamKind| -> &OrderflowEvent {
+        replayed
+            .iter()
+            .find(|e| e.stream_kind == k)
+            .expect("expected replayed stream kind")
+    };
+    assert_eq!(find_kind(OrderflowStreamKind::PublicMempool).payload, live_mp.payload);
+    assert_eq!(find_kind(OrderflowStreamKind::MevBlocker).payload, live_mb.payload);
+    assert_eq!(find_kind(OrderflowStreamKind::Servo).payload, live_sv.payload);
+    assert_eq!(find_kind(OrderflowStreamKind::MevShare).payload, live_ms.payload);
+    assert_eq!(find_kind(OrderflowStreamKind::Claim).payload, live_cl.payload);
+    match (&find_kind(OrderflowStreamKind::StateStream).payload, &live_ss.payload) {
+        (OrderflowPayload::StateStream(r), OrderflowPayload::StateStream(l)) => {
+            assert_eq!(r.stream_name, l.stream_name);
+            assert_eq!(r.target_block, l.target_block);
+            assert_eq!(r.state_diff_digest, l.state_diff_digest);
+            assert_eq!(r.merged_state_diff, l.merged_state_diff);
+        }
+        other => panic!("unexpected state stream payloads: {other:?}"),
+    }
+
+    // 3. EventOverlap mode over the exact same journal delivers all 6 events cleanly.
+    let mut overlap_feed = ReplayOrderflowFeed::from_input_journal(
+        &journal_path,
+        ReplayOrderflowOptions {
+            timing_mode: ReplayTimingMode::EventOverlap,
+            claim_touch_bindings: Some(claim_table),
+            ..ReplayOrderflowOptions::default()
+        },
+    )
+    .expect("EventOverlap replay feed");
     let mut overlap_count = 0usize;
-    while let Some(ev) = overlap_feed.next_event(&clock).await {
-        assert_eq!(ev.stream_kind, OrderflowStreamKind::StateStream);
+    let ov_clock = VirtualClock::new(1_798_217_189_000);
+    while overlap_feed.next_event(&ov_clock).await.is_some() {
         overlap_count += 1;
     }
-    assert_eq!(overlap_count, 12);
+    assert_eq!(overlap_count, 6);
 
-    // 3. Wall1x mode reading real Stage 0 `state-stream-frames.jsonl` (stream = "bombora")
-    //    with explicitly injected `RebasedWall1xClock` + real-speed Latest-Wins preemption & cancellation!
+    // 4. Wall1x mode with real-speed Latest-Wins preemption & `< 1 ms` cancellation!
+    let wall_journal = td.path.join("wall1x-input-journal.zst");
+    let wall_ep = StateStreamEndpointConfig {
+        stream_name: "bombora".into(),
+        ws_url: "wss://bombora.local/ws".into(),
+        ws_headers: BTreeMap::new(),
+        fee_recipient_spec: FeeRecipientSpec::DefaultCoinbase,
+        venue_ttl_ms: 5_000,
+        strict_wire_protocol: false,
+    };
+    let w_writer = AsyncInputJournalWriter::open_default(
+        &wall_journal,
+        InputJournalHeader::new(
+            "fg4-wall1x",
+            1,
+            "sha",
+            "rel",
+            "cfg",
+            "ready",
+            1_798_217_189_000,
+            &[wall_ep],
+            Vec::new(),
+        ),
+    )
+    .expect("open wall1x journal");
+    w_writer.try_record(InputJournalRecord {
+        mono_ns: 0,
+        wall_ms: 1_798_217_189_000,
+        source: InputJournalSource::StateStream("bombora".into()),
+        kind: InputJournalRecordKind::Connect,
+        payload: Vec::new(),
+    });
+    for i in 1..=15u64 {
+        let ts = 1_798_217_189_000 + i * 10;
+        w_writer.try_record(InputJournalRecord {
+            mono_ns: i * 10_000_000,
+            wall_ms: ts,
+            source: InputJournalSource::StateStream("bombora".into()),
+            kind: InputJournalRecordKind::WsText,
+            payload: make_state_stream_wire_frame(26_708_901, ts, qa, "M1", orc, i).into_bytes(),
+        });
+    }
+    w_writer.flush_and_close().expect("flush wall1x journal");
+
     let wall_clock = Arc::new(RebasedWall1xClock::new(1_798_217_189_000, 15));
-    let mut wall_feed = ReplayOrderflowFeed::from_options(ReplayOrderflowOptions {
-        state_stream_frames_path: Some(PathBuf::from(STAGE0_DRYRUN_FRAMES_BASE)),
-        timing_mode: ReplayTimingMode::Wall1x,
-        max_gap_ms: 15,
-        rebased_clock: Some(Arc::clone(&wall_clock)),
-        stream_filter: Some("bombora".into()),
-        max_events: Some(15),
-        wall1x_latest_wins_preemption: true,
-        ..ReplayOrderflowOptions::default()
-    })
-    .expect("load Stage 0 Wall1x replay");
+    let mut wall_feed = ReplayOrderflowFeed::from_input_journal(
+        &wall_journal,
+        ReplayOrderflowOptions {
+            timing_mode: ReplayTimingMode::Wall1x,
+            max_gap_ms: 15,
+            rebased_clock: Some(Arc::clone(&wall_clock)),
+            stream_filter: Some("bombora".into()),
+            wall1x_latest_wins_preemption: true,
+            ..ReplayOrderflowOptions::default()
+        },
+    )
+    .expect("Wall1x replay feed");
 
     let wall_t0 = Instant::now();
-    let first_wall_ev = tokio::time::timeout(Duration::from_secs(3), wall_feed.next_event(wall_clock.as_ref()))
-        .await
-        .expect("first wall1x event timeout")
-        .expect("first wall1x event present");
+    let first_wall_ev =
+        tokio::time::timeout(Duration::from_secs(3), wall_feed.next_event(wall_clock.as_ref()))
+            .await
+            .expect("first wall1x event timeout")
+            .expect("first wall1x event present");
     let first_seq = first_wall_ev.seq;
     let first_tok = Arc::clone(&first_wall_ev.cancel_token);
 
-    // Simulate slow evaluation (~120 ms) while real-speed Wall1x frames continue arriving!
-    // Newer frames for "bombora" MUST preempt `first_tok` in < 1 ms and coalesce via Latest-Wins!
     tokio::time::sleep(Duration::from_millis(120)).await;
     assert!(
         first_tok.load(Ordering::Acquire),
@@ -1873,234 +2173,11 @@ async fn astra_p1_06_claim_block_hash_dedup_and_removed_reorg_revocation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn astra_g03_replay_orderflow_sidecar_payload_reconstruction_and_provenance_flag() {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "mev-streams-g03-test-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    let journal_dir = tmp_dir.join("orderflow-journal");
-    std::fs::create_dir_all(&journal_dir).expect("create temp journal dir");
+async fn cut1_input_journal_raw_byte_roundtrip_all_five_victim_payload_kinds_and_hash_rpc() {
+    let td = TempDir::new("cut1-raw-roundtrip");
+    let journal_path = td.path.join("input-journal.zst");
 
-    let mut writer =
-        OrderflowJournalWriter::open(journal_dir.clone(), "g03-run-1".to_string())
-            .expect("journal writer");
-    let h_mp_raw = B256::repeat_byte(0x11);
-    let h_mp_sim = B256::repeat_byte(0x12);
-    let h_mb = B256::repeat_byte(0x22);
-    let h_sv = B256::repeat_byte(0x33);
-    let h_ms = B256::repeat_byte(0x44);
-
-    for (src, h, ts) in [
-        (OrderflowTxSource::PublicMempool, h_mp_raw, 1_798_800_000_001u64),
-        (OrderflowTxSource::PublicMempool, h_mp_sim, 1_798_800_000_002u64),
-        (OrderflowTxSource::MevBlocker, h_mb, 1_798_800_000_003u64),
-        (OrderflowTxSource::Servo, h_sv, 1_798_800_000_004u64),
-        (OrderflowTxSource::MevShare, h_ms, 1_798_800_000_005u64),
-    ] {
-        writer
-            .record_tx_admitted(26_708_900, src, h.0, ts)
-            .expect("record tx admitted");
-    }
-    writer.flush().expect("flush binary journal");
-
-    let clock = VirtualClock::new(1_798_800_000_000);
-
-    // 1. WITHOUT companion sidecar -> MUST flag `payload_provenance_incomplete == true`!
-    let feed_incomplete = ReplayOrderflowFeed::from_options(ReplayOrderflowOptions {
-        orderflow_journal_path: Some(journal_dir.clone()),
-        timing_mode: ReplayTimingMode::Sequential,
-        ..ReplayOrderflowOptions::default()
-    })
-    .expect("load without sidecar");
-    assert!(feed_incomplete.payload_provenance_incomplete());
-    assert!(feed_incomplete.metrics().payload_provenance_incomplete);
-    assert_eq!(feed_incomplete.metrics().incomplete_payload_provenance_events, 5);
-
-    // 2. With `require_complete_payload_provenance = true` and NO sidecar -> 0 empty placeholders emitted!
-    let mut feed_strict_drop = ReplayOrderflowFeed::from_options(ReplayOrderflowOptions {
-        orderflow_journal_path: Some(journal_dir.clone()),
-        require_complete_payload_provenance: true,
-        timing_mode: ReplayTimingMode::Sequential,
-        ..ReplayOrderflowOptions::default()
-    })
-    .expect("load strict without sidecar");
-    assert!(feed_strict_drop.payload_provenance_incomplete());
-    assert_eq!(feed_strict_drop.metrics().dropped_incomplete_payload_events, 5);
-    assert!(feed_strict_drop.next_event(&clock).await.is_none());
-
-    // 3. Write companion `orderflow-payloads.jsonl` sidecar with REAL payloads for all 4 streams + SimulatedCall!
-    let sidecar_path = journal_dir.join("orderflow-payloads.jsonl");
-    let records = vec![
-        OrderflowPayloadSidecarRecord {
-            source: "public-mempool".into(),
-            tx_hash: format!("{h_mp_raw:#x}"),
-            head_block: Some(26_708_900),
-            target_block: Some(26_708_901),
-            seen_at_ms: Some(1_798_800_000_001),
-            from: Some("0x1111111111111111111111111111111111111111".into()),
-            to: Some("0x2222222222222222222222222222222222222222".into()),
-            raw_tx: Some("0x02f804deadbeef".into()),
-            simulated_call: None,
-            hint_json: None,
-            order_id: None,
-            raw_payload: None,
-            logs_json: None,
-        },
-        OrderflowPayloadSidecarRecord {
-            source: "public-mempool".into(),
-            tx_hash: format!("{h_mp_sim:#x}"),
-            head_block: Some(26_708_900),
-            target_block: Some(26_708_901),
-            seen_at_ms: Some(1_798_800_000_002),
-            from: None,
-            to: None,
-            raw_tx: None,
-            simulated_call: Some(SimulatedCallPayload {
-                tx_hash: h_mp_sim,
-                from: address!("3333333333333333333333333333333333333333"),
-                to: Some(address!("4444444444444444444444444444444444444444")),
-                data: Bytes::from_static(&[0xab, 0xcd, 0xef, 0x01]),
-                value: U256::from(500u64),
-                gas_limit: 150_000,
-                max_fee_per_gas_wei: 25_000_000_000,
-                nonce: 9,
-                target_block: Some(26_708_901),
-            }),
-            hint_json: None,
-            order_id: None,
-            raw_payload: None,
-            logs_json: None,
-        },
-        OrderflowPayloadSidecarRecord {
-            source: "mev-blocker".into(),
-            tx_hash: format!("{h_mb:#x}"),
-            head_block: Some(26_708_900),
-            target_block: Some(26_708_901),
-            seen_at_ms: Some(1_798_800_000_003),
-            from: None,
-            to: None,
-            raw_tx: None,
-            simulated_call: None,
-            hint_json: Some(r#"{"from":"0x5555555555555555555555555555555555555555","gas":"0x30d40"}"#.into()),
-            order_id: None,
-            raw_payload: None,
-            logs_json: None,
-        },
-        OrderflowPayloadSidecarRecord {
-            source: "servo".into(),
-            tx_hash: format!("{h_sv:#x}"),
-            head_block: Some(26_708_900),
-            target_block: Some(26_708_901),
-            seen_at_ms: Some(1_798_800_000_004),
-            from: None,
-            to: None,
-            raw_tx: None,
-            simulated_call: None,
-            hint_json: None,
-            order_id: Some("servo-ord-901".into()),
-            raw_payload: Some(r#"{"orderId":"servo-ord-901","targetBlock":26708901}"#.into()),
-            logs_json: None,
-        },
-        OrderflowPayloadSidecarRecord {
-            source: "mev-share".into(),
-            tx_hash: format!("{h_ms:#x}"),
-            head_block: Some(26_708_900),
-            target_block: Some(26_708_901),
-            seen_at_ms: Some(1_798_800_000_005),
-            from: None,
-            to: None,
-            raw_tx: None,
-            simulated_call: None,
-            hint_json: None,
-            order_id: None,
-            raw_payload: None,
-            logs_json: Some(r#"[{"address":"0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640","topics":[],"data":"0x01"}]"#.into()),
-        },
-    ];
-    let mut sidecar_text = String::new();
-    for r in &records {
-        sidecar_text.push_str(&serde_json::to_string(r).expect("serialize sidecar"));
-        sidecar_text.push('\n');
-    }
-    std::fs::write(&sidecar_path, sidecar_text).expect("write sidecar jsonl");
-
-    // Auto-discovers sibling `orderflow-payloads.jsonl`!
-    let mut feed_complete = ReplayOrderflowFeed::from_options(ReplayOrderflowOptions {
-        orderflow_journal_path: Some(journal_dir.clone()),
-        require_complete_payload_provenance: true,
-        timing_mode: ReplayTimingMode::Sequential,
-        ..ReplayOrderflowOptions::default()
-    })
-    .expect("load with sidecar");
-
-    assert!(
-        !feed_complete.payload_provenance_incomplete(),
-        "complete sidecar replay must report payload_provenance_incomplete == false"
-    );
-    assert_eq!(feed_complete.metrics().reconstructed_sidecar_payloads, 5);
-    assert_eq!(feed_complete.metrics().reconstructed_simulated_calls, 1);
-    assert_eq!(feed_complete.reconstructed_simulated_calls().len(), 1);
-    assert_eq!(
-        feed_complete.reconstructed_simulated_calls()[0].tx_hash,
-        h_mp_sim
-    );
-
-    let mut replayed = Vec::new();
-    while let Some(ev) = feed_complete.next_event(&clock).await {
-        replayed.push(ev);
-    }
-    // G-03: ALL 5 payload kinds (including `OrderflowPayload::SimulatedCall`) MUST be emitted
-    // directly into the replay `OrderflowEvent` stream, NOT trapped in a disconnected side list!
-    assert_eq!(replayed.len(), 5);
-    assert!(matches!(
-        &replayed[0].payload,
-        OrderflowPayload::PublicMempool { tx_hash, raw_tx, .. }
-            if *tx_hash == h_mp_raw && raw_tx.as_ref() == [0x02, 0xf8, 0x04, 0xde, 0xad, 0xbe, 0xef]
-    ));
-    assert!(matches!(
-        &replayed[1].payload,
-        OrderflowPayload::SimulatedCall(sim)
-            if sim.tx_hash == h_mp_sim
-                && sim.from == address!("3333333333333333333333333333333333333333")
-                && sim.to == Some(address!("4444444444444444444444444444444444444444"))
-                && sim.data.as_ref() == [0xab, 0xcd, 0xef, 0x01]
-                && sim.gas_limit == 150_000
-    ));
-    assert!(matches!(
-        &replayed[2].payload,
-        OrderflowPayload::MevBlocker { tx_hash, hint_json }
-            if *tx_hash == h_mb && hint_json.contains("0x30d40")
-    ));
-    assert!(matches!(
-        &replayed[3].payload,
-        OrderflowPayload::Servo { order_id, raw_payload, .. }
-            if order_id == "servo-ord-901" && raw_payload.contains("servo-ord-901")
-    ));
-    assert!(matches!(
-        &replayed[4].payload,
-        OrderflowPayload::MevShare { hint_hash, logs_json }
-            if *hint_hash == h_ms && logs_json.contains("88e6a0c2")
-    ));
-
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-}
-
-#[tokio::test]
-async fn astra_r2_g03_canonical_orderflow_payload_record_roundtrip_all_five_payload_kinds() {
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "mev_streams_g03_canonical_roundtrip_{}_{}",
-        std::process::id(),
-        SystemClock.now_unix_ms()
-    ));
-    let journal_dir = tmp_dir.join("orderflow-journal");
-    std::fs::create_dir_all(&journal_dir).expect("create journal dir");
-
-    let head_block = 26_709_100u64;
-    let target_block = head_block + 1;
-    let clock = VirtualClock::new(1_798_900_000_000);
-
-    // Real signed EIP-1559 raw tx (sender = 0xf39Fd6e5..., to = 0x2222...2222).
+    let target_block = 26_709_101u64;
     let signed_raw_bytes = Bytes::from(
         hex::decode("02f8c9010784773594008506fc23ac0083030d4094222222222222222222222222222222222222222280a4111111110000000000000000000000000000000000000000000000000000000000123456f838f7942222222222222222222222222222222222222222e1a0000000000000000000000000000000000000000000000000000000000000000001a092135b29beeabb8f354e78167f2172569bfd00f054b531c101b026e0d7ca50c7a01f4f169498a8712ebd8292f87a21f3dad56946e93b900a2af62dee9a3b25ad99")
             .expect("valid signed raw tx hex"),
@@ -2108,207 +2185,181 @@ async fn astra_r2_g03_canonical_orderflow_payload_record_roundtrip_all_five_payl
     let h_raw = keccak256(signed_raw_bytes.as_ref());
     let h_sim = B256::repeat_byte(0x21);
     let h_mb = B256::repeat_byte(0x22);
-    let servo_order_id = "servo-canon-9101";
-    let h_servo = keccak256(servo_order_id.as_bytes());
+    let servo_order_id = "servo-cut1-9101";
     let h_ms = B256::repeat_byte(0x24);
 
-    let sim_payload = SimulatedCallPayload {
-        tx_hash: h_sim,
-        from: address!("3333333333333333333333333333333333333333"),
-        to: Some(address!("4444444444444444444444444444444444444444")),
-        data: Bytes::from_static(&[0x12, 0x34, 0x56, 0x78]),
-        value: U256::from(777u64),
-        gas_limit: 210_000,
-        max_fee_per_gas_wei: 30_000_000_000,
-        nonce: 11,
-        target_block: Some(target_block),
-    };
-    let mb_hint = r#"{"from":"0x5555555555555555555555555555555555555555","gas":"0x493e0"}"#;
-    let servo_raw = format!(
-        r#"{{"orderId":"{servo_order_id}","targetBlock":{target_block},"txs":["0x02f801aa"]}}"#
-    );
-    let ms_logs = r#"[{"address":"0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640","topics":[],"data":"0xdead"}]"#;
-
-    let orig_events = vec![
-        OrderflowEvent {
-            stream_kind: OrderflowStreamKind::PublicMempool,
-            stream_name: "public-mempool".into(),
-            tier: HotPoolTier::BestEffortMempool,
-            connection_epoch: 1,
-            seq: 1,
-            target_block: Some(target_block),
-            received_at_ms: 1_798_900_000_001,
-            payload: OrderflowPayload::PublicMempool {
-                tx_hash: h_raw,
-                from: address!("f39Fd6e51aad88F6F4ce6aB8827279cffFb92266"),
-                to: Some(address!("2222222222222222222222222222222222222222")),
-                raw_tx: signed_raw_bytes.clone(),
-            },
-            cancel_token: Arc::new(AtomicBool::new(false)),
-        },
-        OrderflowEvent {
-            stream_kind: OrderflowStreamKind::PublicMempool,
-            stream_name: "public-mempool".into(),
-            tier: HotPoolTier::BestEffortMempool,
-            connection_epoch: 1,
-            seq: 2,
-            target_block: Some(target_block),
-            received_at_ms: 1_798_900_000_002,
-            payload: OrderflowPayload::SimulatedCall(sim_payload.clone()),
-            cancel_token: Arc::new(AtomicBool::new(false)),
-        },
-        OrderflowEvent {
-            stream_kind: OrderflowStreamKind::MevBlocker,
-            stream_name: "mev-blocker".into(),
-            tier: HotPoolTier::BestEffortMempool,
-            connection_epoch: 1,
-            seq: 3,
-            target_block: Some(target_block),
-            received_at_ms: 1_798_900_000_003,
-            payload: OrderflowPayload::MevBlocker {
-                tx_hash: h_mb,
-                hint_json: mb_hint.to_string(),
-            },
-            cancel_token: Arc::new(AtomicBool::new(false)),
-        },
-        OrderflowEvent {
-            stream_kind: OrderflowStreamKind::Servo,
-            stream_name: "servo".into(),
-            tier: HotPoolTier::HighPriority,
-            connection_epoch: 1,
-            seq: 4,
-            target_block: Some(target_block),
-            received_at_ms: 1_798_900_000_004,
-            payload: OrderflowPayload::Servo {
-                order_id: servo_order_id.to_string(),
-                target_block,
-                raw_payload: servo_raw.clone(),
-            },
-            cancel_token: Arc::new(AtomicBool::new(false)),
-        },
-        OrderflowEvent {
-            stream_kind: OrderflowStreamKind::MevShare,
-            stream_name: "mev-share".into(),
-            tier: HotPoolTier::HighPriority,
-            connection_epoch: 1,
-            seq: 5,
-            target_block: Some(target_block),
-            received_at_ms: 1_798_900_000_005,
-            payload: OrderflowPayload::MevShare {
-                hint_hash: h_ms,
-                logs_json: ms_logs.to_string(),
-            },
-            cancel_token: Arc::new(AtomicBool::new(false)),
-        },
-    ];
-
-    // Write matching 48-byte binary orderflow journal + canonical `payloads.jsonl` sidecar!
-    let mut writer =
-        OrderflowJournalWriter::open(journal_dir.clone(), "g03-canon-run".to_string())
-            .expect("open journal writer");
-    writer.record_tx_admitted(head_block, OrderflowTxSource::PublicMempool, h_raw.0, 1_798_900_000_001).expect("raw");
-    writer.record_tx_admitted(head_block, OrderflowTxSource::PublicMempool, h_sim.0, 1_798_900_000_002).expect("sim");
-    writer.record_tx_admitted(head_block, OrderflowTxSource::MevBlocker, h_mb.0, 1_798_900_000_003).expect("mb");
-    writer.record_tx_admitted(head_block, OrderflowTxSource::Servo, h_servo.0, 1_798_900_000_004).expect("servo");
-    writer.record_tx_admitted(head_block, OrderflowTxSource::MevShare, h_ms.0, 1_798_900_000_005).expect("ms");
-    writer.flush().expect("flush journal");
-
-    let mut payloads_jsonl = String::new();
-    for ev in &orig_events {
-        let rec = CanonicalOrderflowPayloadRecord::from_orderflow_event(head_block, ev)
-            .expect("canonical record for non-StateStream event");
-        assert_eq!(rec.schema_version, CANONICAL_ORDERFLOW_PAYLOAD_SCHEMA_VERSION);
-        assert!(rec.has_meaningful_payload());
-        payloads_jsonl.push_str(&serde_json::to_string(&rec).expect("serialize canonical"));
-        payloads_jsonl.push('\n');
-    }
-    let payloads_path = journal_dir.join("payloads.jsonl");
-    std::fs::write(&payloads_path, &payloads_jsonl).expect("write canonical payloads.jsonl");
-
-    // Verify BOTH journal+sidecar auto-discovery AND standalone canonical `payloads.jsonl` replay!
-    for (label, opts) in [
-        (
-            "journal_plus_canonical_payloads",
-            ReplayOrderflowOptions {
-                orderflow_journal_path: Some(journal_dir.clone()),
-                require_complete_payload_provenance: true,
-                timing_mode: ReplayTimingMode::Sequential,
-                ..ReplayOrderflowOptions::default()
-            },
+    let writer = AsyncInputJournalWriter::open_default(
+        &journal_path,
+        InputJournalHeader::new(
+            "cut1-roundtrip",
+            1,
+            "sha",
+            "rel",
+            "cfg",
+            "ready",
+            1_798_900_000_000,
+            &[],
+            Vec::new(),
         ),
-        (
-            "standalone_canonical_payloads",
-            ReplayOrderflowOptions {
-                orderflow_payloads_path: Some(payloads_path.clone()),
-                require_complete_payload_provenance: true,
-                timing_mode: ReplayTimingMode::Sequential,
-                ..ReplayOrderflowOptions::default()
-            },
-        ),
-    ] {
-        let mut feed = ReplayOrderflowFeed::from_options(opts).expect(label);
-        assert!(
-            !feed.payload_provenance_incomplete(),
-            "{label}: canonical roundtrip must have complete provenance"
-        );
-        assert_eq!(feed.metrics().reconstructed_sidecar_payloads, 5, "{label}");
-        assert_eq!(feed.metrics().reconstructed_simulated_calls, 1, "{label}");
+    )
+    .expect("open input journal");
 
-        let mut replayed = Vec::new();
-        while let Some(ev) = feed.next_event(&clock).await {
-            replayed.push(ev);
-        }
-        assert_eq!(replayed.len(), 5, "{label}: all 5 payload kinds must be emitted in stream");
-        assert!(
-            matches!(
-                &replayed[0].payload,
-                OrderflowPayload::PublicMempool { tx_hash, from, to, raw_tx }
-                    if *tx_hash == h_raw
-                        && *from == address!("f39Fd6e51aad88F6F4ce6aB8827279cffFb92266")
-                        && *to == Some(address!("2222222222222222222222222222222222222222"))
-                        && *raw_tx == signed_raw_bytes
-            ),
-            "{label}: PublicMempool raw_tx mismatch: {:?}",
-            replayed[0].payload
-        );
-        assert!(
-            matches!(
-                &replayed[1].payload,
-                OrderflowPayload::SimulatedCall(sim) if *sim == sim_payload
-            ),
-            "{label}: SimulatedCall mismatch: {:?}",
-            replayed[1].payload
-        );
-        assert!(
-            matches!(
-                &replayed[2].payload,
-                OrderflowPayload::MevBlocker { tx_hash, hint_json }
-                    if *tx_hash == h_mb && hint_json == mb_hint
-            ),
-            "{label}: MevBlocker mismatch: {:?}",
-            replayed[2].payload
-        );
-        assert!(
-            matches!(
-                &replayed[3].payload,
-                OrderflowPayload::Servo { order_id, target_block: tb, raw_payload }
-                    if order_id == servo_order_id && *tb == target_block && raw_payload == &servo_raw
-            ),
-            "{label}: Servo mismatch: {:?}",
-            replayed[3].payload
-        );
-        assert!(
-            matches!(
-                &replayed[4].payload,
-                OrderflowPayload::MevShare { hint_hash, logs_json }
-                    if *hint_hash == h_ms && logs_json == ms_logs
-            ),
-            "{label}: MevShare mismatch: {:?}",
-            replayed[4].payload
-        );
+    // 1. PublicMempool signed RawTx over WS
+    writer.try_record(InputJournalRecord {
+        mono_ns: 1_000_000,
+        wall_ms: 1_798_900_000_001,
+        source: InputJournalSource::PublicMempool,
+        kind: InputJournalRecordKind::WsText,
+        payload: json!({
+            "jsonrpc": "2.0",
+            "method": "eth_subscription",
+            "params": {
+                "subscription": "0x1",
+                "result": {
+                    "hash": format!("{h_raw:#x}"),
+                    "from": "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266",
+                    "to": "0x2222222222222222222222222222222222222222",
+                    "raw": format!("0x{}", hex::encode(&signed_raw_bytes))
+                }
+            }
+        })
+        .to_string()
+        .into_bytes(),
+    });
+    // 2. PublicMempool hash-only fallback -> raw `eth_getTransactionByHash` JSON response -> SimulatedCall
+    writer.try_record(InputJournalRecord {
+        mono_ns: 2_000_000,
+        wall_ms: 1_798_900_000_002,
+        source: InputJournalSource::PublicMempool,
+        kind: InputJournalRecordKind::RpcTxByHashJson,
+        payload: json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "hash": format!("{h_sim:#x}"),
+                "from": "0x3333333333333333333333333333333333333333",
+                "to": "0x4444444444444444444444444444444444444444",
+                "input": "0x12345678",
+                "value": "0x309",
+                "gas": "0x33450",
+                "maxFeePerGas": "0x6fc23ac00",
+                "nonce": "0xb",
+                "targetBlock": target_block
+            }
+        })
+        .to_string()
+        .into_bytes(),
+    });
+    // 3. MEV-Blocker raw WS hint
+    writer.try_record(InputJournalRecord {
+        mono_ns: 3_000_000,
+        wall_ms: 1_798_900_000_003,
+        source: InputJournalSource::MevBlocker,
+        kind: InputJournalRecordKind::WsText,
+        payload: json!({
+            "jsonrpc": "2.0",
+            "method": "eth_subscription",
+            "params": {
+                "subscription": "0x2",
+                "result": {
+                    "hash": format!("{h_mb:#x}"),
+                    "from": "0x5555555555555555555555555555555555555555",
+                    "gas": "0x493e0",
+                    "targetBlock": target_block
+                }
+            }
+        })
+        .to_string()
+        .into_bytes(),
+    });
+    // 4. Servo raw WS message
+    writer.try_record(InputJournalRecord {
+        mono_ns: 4_000_000,
+        wall_ms: 1_798_900_000_004,
+        source: InputJournalSource::Servo,
+        kind: InputJournalRecordKind::WsText,
+        payload: json!({
+            "jsonrpc": "2.0",
+            "method": "eth_subscription",
+            "params": {
+                "subscription": "0x3",
+                "result": {
+                    "orderId": servo_order_id,
+                    "targetBlock": target_block,
+                    "txs": ["0x02f801aa"]
+                }
+            }
+        })
+        .to_string()
+        .into_bytes(),
+    });
+    // 5. MEV-Share raw SSE chunk
+    writer.try_record(InputJournalRecord {
+        mono_ns: 5_000_000,
+        wall_ms: 1_798_900_000_005,
+        source: InputJournalSource::MevShare,
+        kind: InputJournalRecordKind::SseChunk,
+        payload: format!(
+            "data: {{\"hash\":\"{h_ms:#x}\",\"logs\":[{{\"address\":\"0x88e6a0c2ddd26feeb64f039a2c41296fcb3f5640\",\"topics\":[],\"data\":\"0xdead\"}}]}}\n\n"
+        )
+        .into_bytes(),
+    });
+    writer.flush_and_close().expect("flush journal");
+
+    let det_clock = Arc::new(VirtualClock::new(1_798_900_000_000));
+    let mut feed = ReplayOrderflowFeed::from_input_journal(
+        &journal_path,
+        ReplayOrderflowOptions {
+            timing_mode: ReplayTimingMode::Sequential,
+            deterministic_clock: Some(Arc::clone(&det_clock)),
+            ..ReplayOrderflowOptions::default()
+        },
+    )
+    .expect("open replay feed");
+
+    let mut replayed = Vec::new();
+    while let Some(ev) = feed.next_event(det_clock.as_ref()).await {
+        assert_eq!(det_clock.now_unix_ms(), ev.received_at_ms);
+        replayed.push(ev);
     }
 
-    let _ = std::fs::remove_dir_all(&tmp_dir);
+    assert_eq!(replayed.len(), 5);
+    assert!(matches!(
+        &replayed[0].payload,
+        OrderflowPayload::PublicMempool { tx_hash, from, to, raw_tx }
+            if *tx_hash == h_raw
+                && *from == address!("f39Fd6e51aad88F6F4ce6aB8827279cffFb92266")
+                && *to == Some(address!("2222222222222222222222222222222222222222"))
+                && *raw_tx == signed_raw_bytes
+    ));
+    assert!(matches!(
+        &replayed[1].payload,
+        OrderflowPayload::SimulatedCall(sim)
+            if sim.tx_hash == h_sim
+                && sim.from == address!("3333333333333333333333333333333333333333")
+                && sim.to == Some(address!("4444444444444444444444444444444444444444"))
+                && sim.data.as_ref() == [0x12, 0x34, 0x56, 0x78]
+                && sim.value == U256::from(777u64)
+                && sim.gas_limit == 210_000
+                && sim.max_fee_per_gas_wei == 30_000_000_000
+                && sim.nonce == 11
+                && sim.target_block == Some(target_block)
+    ));
+    assert!(matches!(
+        &replayed[2].payload,
+        OrderflowPayload::MevBlocker { tx_hash, hint_json }
+            if *tx_hash == h_mb && hint_json.contains("0x493e0")
+    ));
+    assert!(matches!(
+        &replayed[3].payload,
+        OrderflowPayload::Servo { order_id, target_block: tb, raw_payload }
+            if order_id == servo_order_id && *tb == target_block && raw_payload.contains("0x02f801aa")
+    ));
+    assert!(matches!(
+        &replayed[4].payload,
+        OrderflowPayload::MevShare { hint_hash, logs_json }
+            if *hint_hash == h_ms && logs_json.contains("88e6a0c2")
+    ));
 }
 
 // ============================================================================

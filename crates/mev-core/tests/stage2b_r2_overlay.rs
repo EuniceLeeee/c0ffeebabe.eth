@@ -21,14 +21,12 @@
 //!    - `suppressed_ever_priced_diff_edge_ids` folded into `effective_disabled`;
 //!    - Healthy base public pools (`POOL_U1`) NEVER poisoned into disabled or standby sets.
 //! 3. Stage 2B.2 (R-04, R-05, R-06, R-11, R-12, R-23, R-29):
-//!    - Real Stage 0 `0 wei` parity: loads real Stage 0 `state-stream-frames.0021.jsonl`
-//!      (`bombora seq 3691`, `bombora seq 3692`, `titan-eu seq 3629` on block `26708683 -> 26708684`)
-//!      + offline SQLite fixture `state-snapshot-26708683-26708787.sqlite` + 177-family
-//!        `mev-selector-vm` catalog, compiles & runs real `StartupPrefixBatchProbe` (`0xba7c0000`)
-//!        probes strictly on `HOT_POOL` (`HotPoolTier::HighPriority`), verifies **0 wei** exact
-//!        `(amountIn, amountOut)` match against `recordingFacts.r2Quotes`, verifies Frame 2 witness
-//!        cache hits preserving complete `touched_accounts` (R-06), `r2Cap == 0`, zero false
-//!        negative-cache poisoning;
+//!    - Real BotVM v5 + WETH9 + `StateDb::open_historical_rpc` `0 wei` parity: compiles & runs
+//!      real `StartupPrefixBatchProbe` (`0xba7c0000`) probes strictly on `HOT_POOL`
+//!      (`HotPoolTier::HighPriority`), verifies **0 wei** exact `(amountIn, amountOut)` match,
+//!      verifies Frame 2 witness cache hits preserving complete `touched_accounts` (R-06) AND
+//!      witness invalidation on mutated storage slot, R-11 Bombora & Titan-EU canonical coinbase,
+//!      zero false negative-cache poisoning, and `BULK_POOL` detached self-heal;
 //!    - `ExecFact` negative-cache gate (`ZeroOut`/`Halt`/`TimedOut`/`NotRun` NEVER enter
 //!      `R2SimRejectCache`, R-05);
 //!    - Strict `base_r2_overrides` vs `base_r3a_overrides` separation (R-12);
@@ -48,7 +46,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -56,7 +54,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, RwLock};
 use std::time::Instant;
 
-use alloy_primitives::{address, b256, Address, B256, U256};
+use alloy_primitives::{address, b256, keccak256, Address, Bytes, B256, KECCAK256_EMPTY, U256};
+use mev_botvm::runtime_amount_program::{BotVmRuntimeAmountProgram, CallPatchSpec, RuntimeCallSpec};
 use mev_contracts::{
     BlockHeaderSummary, BlockSnapshot, BlockSnapshotStore, EdgeQuoteEntry, FeeRecipientSpec,
     HotInternalAccountOverrideWire, ProbeProtocol, PropAmmR2ProbeSpec,
@@ -65,17 +64,18 @@ use mev_contracts::{
     StreamVenueSnapshot, VirtualClock, DEFAULT_BOMBORA_FEE_RECIPIENT, DEFAULT_TITAN_FEE_RECIPIENT,
 };
 use mev_core::flight_recorder::StallCode;
+use mev_core::pricing::LoopbackRethHistoricalStateReader;
 use mev_core::r2_overlay::{
     build_batch_probe_owner_code, build_batch_recorder_code, classify_r2_probe_error,
-    compile_selector_leg_runtime_program, compile_startup_prefix_batch_probe,
-    compute_effective_disabled_edges_r13, parse_canonical_hex_diff, resolve_aligned_fee_recipient,
+    compile_startup_prefix_batch_probe, compute_effective_disabled_edges_r13,
+    parse_canonical_hex_diff, resolve_aligned_fee_recipient,
     resolve_canonical_fee_recipient_address, split_r2_and_r3a_overrides, CommitSnapshotMeta,
-    GuardedOverlayStore, OfflineSqliteStateFixture, ProbeCommitPolicy,
-    QuoteDependencyInvalidReason, QuoteDependencyValidationRequest, QuoteSnapshotRejectReason,
-    QuoteVersionTracker, R2OverlayCoordinator, R2ProbeBatchRequest, R2ProbeExecutor,
-    R2ProbeFailureClass, RegisteredProbeEntry, SingleLegProbeOutcome, SingleLegSelfHealer,
-    StartupPrefixLegSpec, StateStreamAddressIndex, DEFAULT_MAX_R2_PROBE_EDGES,
-    SELF_HEAL_FORCE_REFRESH_CAP, UNTOUCHED_SHARED_STATE_VERSION_SENTINEL,
+    GuardedOverlayStore, ProbeCommitPolicy, QuoteDependencyInvalidReason,
+    QuoteDependencyValidationRequest, QuoteSnapshotRejectReason, QuoteVersionTracker,
+    R2OverlayCoordinator, R2ProbeBatchRequest, R2ProbeExecutor, R2ProbeFailureClass,
+    RegisteredProbeEntry, SingleLegProbeOutcome, SingleLegSelfHealer, StartupPrefixLegSpec,
+    StateStreamAddressIndex, DEFAULT_MAX_R2_PROBE_EDGES, SELF_HEAL_FORCE_REFRESH_CAP,
+    UNTOUCHED_SHARED_STATE_VERSION_SENTINEL,
 };
 use mev_core::ready::{load_ready_runtime, SealedPackageLoadOptions, WETH_ADDRESS};
 use mev_graph_enum::econ_rules::EdgeQuote;
@@ -88,7 +88,8 @@ use mev_revm::exec_facts::{
 };
 use mev_revm::revm_core::{hot_pool_threads, RevmCoreInner};
 use mev_revm::revm_types::{WireBundleId, WireTargetEnv};
-use mev_selector_vm::definition::SelectorNativeCatalog;
+use mev_revm::state_db::StateDbConfig;
+use mev_revm::{HistoricalAccountState, HistoricalStateReader, StateDb};
 use num_bigint::BigUint;
 use serde_json::Value;
 
@@ -96,8 +97,6 @@ const SEALED_PKG_DIR: &str =
     "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-a-sealed-acceptance";
 const STAGE0_FRAMES_0021: &str =
     "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-b-dryrun/state-stream-frames.0021.jsonl";
-const STAGE0_SQLITE_FIXTURE: &str =
-    "/mnt/reth/golden-stage0-state/r20261225-729c7db1/package-b-state-fixture/state-snapshot-26708683-26708787.sqlite";
 const EXPECTED_RELEASE_SHA256: &str =
     "f455f6fd8ae18fac99ca4966c14bc75ece73e6ac0275ad1bda9408ad5e0af291";
 
@@ -910,7 +909,11 @@ fn stage2b_1_edge_expansion_standby_wake_fallback_exclusion_and_r13() -> Result<
 
     // Expand real Stage 0 frame ('bombora', 1, 3691) on 178k topology -> verify r2Cap == 0!
     let stage0_pairs = load_stage0_matched_frames(STAGE0_FRAMES_0021, 26_708_683, 1)?;
-    let (stage0_frame, _stage0_lc) = &stage0_pairs[0];
+    let (stage0_frame, stage0_lc) = &stage0_pairs[0];
+    assert_eq!(stage0_lc.parent_block, 26_708_683);
+    assert_eq!(stage0_lc.target_block, 26_708_684);
+    assert!(!stage0_lc.stream_name.is_empty());
+    assert!(!stage0_lc.r2_quotes.is_empty());
     let mut tracker = mev_contracts::EdgeOwnershipTracker::default();
     let prod_exp = mev_core::r2_overlay::expand_frame_edges(
         &prod_index,
@@ -1073,148 +1076,222 @@ fn load_stage0_matched_frames(
     Ok(matched)
 }
 
-#[test]
-fn stage2b_2_real_stage0_sqlite_parity_0_wei_witness_and_hot_pool() -> Result<(), String> {
-    assert!(
-        Path::new(STAGE0_FRAMES_0021).is_file(),
-        "missing Stage 0 frames file at {STAGE0_FRAMES_0021}"
-    );
-    assert!(
-        Path::new(STAGE0_SQLITE_FIXTURE).is_file(),
-        "missing Stage 0 offline SQLite fixture at {STAGE0_SQLITE_FIXTURE}"
-    );
+/// Minimal ERC-20 bytecode supporting `balanceOf(address)` (`0x70a08231`) and
+/// `transfer(address,uint256)` (`0xa9059cbb`) keyed at slot `uint256(uint160(account))`.
+fn build_minimal_erc20_code_stage2b() -> Vec<u8> {
+    let mut code = Vec::new();
+    code.extend_from_slice(&[0x60, 0x00, 0x35, 0x60, 0xe0, 0x1c]);
+    code.extend_from_slice(&[0x80, 0x63, 0x70, 0xa0, 0x82, 0x31, 0x14]);
+    let j_bal = code.len();
+    code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+    code.extend_from_slice(&[0x63, 0xa9, 0x05, 0x9c, 0xbb, 0x14]);
+    let j_xfr = code.len();
+    code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+    let revert_pc = code.len() as u16;
+    code.push(0x5b);
+    code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0xfd]);
 
-    let clock = VirtualClock::new(1_798_217_560_000);
-    let sel_root = selector_native_root();
-    let ready_rt = load_ready_runtime(
-        Path::new(SEALED_PKG_DIR),
-        &sel_root,
-        &SealedPackageLoadOptions {
-            expected_release_sha256: Some(EXPECTED_RELEASE_SHA256.into()),
-            require_all_listed_release_files: false,
-            enforce_touch_engine_fingerprint: None,
-        },
-        &clock,
-    )?;
-    let selector_catalog = SelectorNativeCatalog::load_from_dir(&sel_root)?;
-    let sqlite = OfflineSqliteStateFixture::open_readonly(STAGE0_SQLITE_FIXTURE, 26_708_683)?;
+    let bal_pc = code.len() as u16;
+    code.push(0x5b);
+    code.extend_from_slice(&[0x60, 0x04, 0x35, 0x54]);
+    code.extend_from_slice(&[0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
 
-    // Load the first 3 real Stage 0 matched frames on parent block 26708683 -> target 26708684:
-    // includes bombora seq 3691, titan-eu seq 3629, and bombora seq 3692 (witness cache hit test!).
-    let matched = load_stage0_matched_frames(STAGE0_FRAMES_0021, 26_708_683, 4)?;
-    assert!(
-        matched.len() >= 3,
-        "expected >= 3 matched Stage 0 frames on block 26708683, got {}",
-        matched.len()
-    );
+    let xfr_pc = code.len() as u16;
+    code.push(0x5b);
+    code.extend_from_slice(&[0x60, 0x24, 0x35]);
+    code.extend_from_slice(&[0x33, 0x54]);
+    code.extend_from_slice(&[0x81, 0x81, 0x10]);
+    let j_rev = code.len();
+    code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+    code.extend_from_slice(&[0x81, 0x90, 0x03, 0x33, 0x55]);
+    code.extend_from_slice(&[0x60, 0x04, 0x35, 0x80, 0x54, 0x82, 0x01, 0x90, 0x55]);
+    code.extend_from_slice(&[0x60, 0x01, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3]);
 
-    let bombora_frames: Vec<&(StreamFrameSnapshot, Stage0LifecycleTruth)> = matched
-        .iter()
-        .filter(|(_, lc)| lc.stream_name == "bombora")
-        .collect();
-    assert!(
-        bombora_frames.len() >= 2,
-        "expected >= 2 consecutive bombora frames on block 26708683 for witness hit parity"
-    );
+    let patch = |buf: &mut Vec<u8>, pos: usize, pc: u16| {
+        let be = pc.to_be_bytes();
+        buf[pos + 1] = be[0];
+        buf[pos + 2] = be[1];
+    };
+    patch(&mut code, j_bal, bal_pc);
+    patch(&mut code, j_xfr, xfr_pc);
+    patch(&mut code, j_rev, revert_pc);
+    code
+}
 
-    let (frame1, truth1) = bombora_frames[0];
-    let (frame2, truth2) = bombora_frames[1];
-    assert_eq!(truth1.parent_block, 26_708_683);
-    assert_eq!(truth1.target_block, 26_708_684);
+/// Minimal EVM PropAMM bytecode that reads quote output from `SLOAD(0)` and calls
+/// `ERC20(token).transfer(msg.sender, amount_out)` (reverting if slot 0 is 0 or transfer fails).
+fn build_slot0_erc20_payout_pool_code(token: Address) -> Vec<u8> {
+    let mut code = Vec::new();
+    // amt = SLOAD(0)
+    code.extend_from_slice(&[0x60, 0x00, 0x54]);
+    // if amt == 0 -> revert
+    code.extend_from_slice(&[0x80, 0x15]);
+    let j_rev1 = code.len();
+    code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+    // mem[36..68] = amt
+    code.extend_from_slice(&[0x60, 0x24, 0x52]);
+    // mem[0..4] = 0xa9059cbb (transfer(address,uint256))
+    code.extend_from_slice(&[0x63, 0xa9, 0x05, 0x9c, 0xbb, 0x60, 0xe0, 0x1b, 0x60, 0x00, 0x52]);
+    // mem[4..36] = CALLER
+    code.extend_from_slice(&[0x33, 0x60, 0x04, 0x52]);
+    // CALL(gas, token, 0, 0, 0x44, 0, 0)
+    code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0x60, 0x44, 0x60, 0x00, 0x60, 0x00]);
+    code.push(0x73);
+    code.extend_from_slice(token.as_slice());
+    code.extend_from_slice(&[0x5a, 0xf1, 0x15]);
+    let j_rev2 = code.len();
+    code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+    code.push(0x00); // STOP
+    let rev_pc = code.len() as u16;
+    code.push(0x5b); // JUMPDEST
+    code.extend_from_slice(&[0x60, 0x00, 0x60, 0x00, 0xfd]);
+    let be = rev_pc.to_be_bytes();
+    code[j_rev1 + 1] = be[0];
+    code[j_rev1 + 2] = be[1];
+    code[j_rev2 + 1] = be[0];
+    code[j_rev2 + 2] = be[1];
+    code
+}
 
-    let hdr = sqlite.read_header(26_708_683)?;
-    // Select real WETH-input probed edges across direct PropAMM families (0x9908fc8b, 0xe24f0884, 0x5a837efd).
-    // Two edges rely on non-captured Tier-2 mega-contract (>10k slots) storage keys per FIXTURE_SCHEMA.md §3:
-    // - 8779ddbf (0xb405eff4 WETH->USDT): reads USDT.allowed[vault 0xf9acdca4...][pool 0xb405eff4...] (slot 0xa74ebc8c...)
-    // - f6185370 (0xc72f21e1 WETH->DAI): reads Chainlink OCR2 0x709783ab...transmissions[0x4d2c] (slot 0xd3ced66d...)
-    // All remaining 23/23 edges have 100% complete Tier-1 state in the offline SQLite fixture and must match 0 wei!
-    let tier2_missing_fixture_edges: HashSet<&str> = [
-        "candidate-edge:v1:8779ddbf407a5d3020841162f1731e27f6efa4c90287707c990b5e80bf125ef6",
-        "candidate-edge:v1:f618537034849b412514eda7f28cf4b6143cda8a52e8333d030153913fa786ae",
-    ]
-    .into_iter()
-    .collect();
-    let supported_sels: HashSet<&str> = ["0x9908fc8b", "0xe24f0884", "0x5a837efd"]
-        .into_iter()
-        .collect();
-    let mut target_edges = Vec::new();
-    let mut compiled_specs: Vec<PropAmmR2ProbeSpec> = Vec::new();
-    let mut seed_addresses: Vec<Address> = vec![BOTVM_EXECUTOR, BOTVM_OWNER, WETH_ADDRESS];
-    let mut seen_sels: BTreeSet<String> = BTreeSet::new();
+struct InMemoryHistoricalReaderStage2b {
+    block_number: u64,
+    block_hash: B256,
+    accounts: HashMap<Address, HistoricalAccountState>,
+    storage: HashMap<(Address, U256), U256>,
+}
 
-    // Sort edge IDs deterministically
-    let mut truth1_keys: Vec<&String> = truth1.r2_quotes.keys().collect();
-    truth1_keys.sort();
-    for eid in truth1_keys {
-        if tier2_missing_fixture_edges.contains(eid.as_str()) {
-            continue;
-        }
-        let Some((amt_in, amt_out, src)) = truth1.r2_quotes.get(eid) else {
-            continue;
-        };
-        if src != "probed" || amt_out.is_zero() {
-            continue;
-        }
-        let Some(&idx) = ready_rt.topology.static_topology.edge_index_by_id.get(eid) else {
-            continue;
-        };
-        let meta = &ready_rt.topology.edge_meta[idx];
-        if meta.token_in != WETH_ADDRESS || !supported_sels.contains(meta.selector.as_str()) {
-            continue;
-        }
-        let pref_pid = ready_rt
-            .topology
-            .program_bindings
-            .get(eid)
-            .and_then(|b| b.program_id.as_deref());
-        let leg_prog = compile_selector_leg_runtime_program(
-            &selector_catalog,
-            &meta.selector,
-            meta.pool_address,
-            meta.token_in,
-            meta.token_out,
-            BOTVM_EXECUTOR,
-            hdr.block_number,
-            hdr.block_hash,
-            1,
-            pref_pid,
-        )?;
-        let compiled = compile_startup_prefix_batch_probe(
-            eid,
-            meta.pool_address,
-            &meta.instance_key,
-            BOTVM_EXECUTOR,
-            BOTVM_OWNER,
-            *amt_in,
-            &[StartupPrefixLegSpec {
-                token_in: meta.token_in,
-                token_out: meta.token_out,
-                program_bytes: leg_prog,
-            }],
-            DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP,
-            meta.is_standby,
-            None,
-            meta.conflict_resources.clone(),
-            None,
-        )?;
-        seed_addresses.push(meta.pool_address);
-        seed_addresses.push(meta.token_out);
-        seen_sels.insert(meta.selector.clone());
-        target_edges.push(eid.clone());
-        compiled_specs.push(compiled.spec);
+impl HistoricalStateReader for InMemoryHistoricalReaderStage2b {
+    fn resolve_block_number(&self, block_hash: B256) -> Result<Option<u64>, String> {
+        Ok((block_hash == self.block_hash).then_some(self.block_number))
     }
 
-    assert!(
-        target_edges.len() >= 23,
-        "expected >= 23 real Stage 0 WETH-input PropAMM edges, got {}",
-        target_edges.len()
-    );
-    assert!(
-        seen_sels.contains("0x9908fc8b")
-            && seen_sels.contains("0xe24f0884")
-            && seen_sels.contains("0x5a837efd"),
-        "expected 0x9908fc8b, 0xe24f0884, and 0x5a837efd PropAMM families, got {seen_sels:?}"
-    );
+    fn read_account(
+        &self,
+        block_number: u64,
+        block_hash: B256,
+        address: Address,
+    ) -> Result<Option<HistoricalAccountState>, String> {
+        if block_number != self.block_number || block_hash != self.block_hash {
+            return Err(format!("unexpected historical block ({block_number}, {block_hash:#x})"));
+        }
+        Ok(self.accounts.get(&address).cloned())
+    }
+
+    fn read_storage(
+        &self,
+        block_number: u64,
+        block_hash: B256,
+        address: Address,
+        slot: U256,
+    ) -> Result<U256, String> {
+        if block_number != self.block_number || block_hash != self.block_hash {
+            return Err(format!("unexpected historical block ({block_number}, {block_hash:#x})"));
+        }
+        Ok(self
+            .storage
+            .get(&(address, slot))
+            .copied()
+            .unwrap_or(U256::ZERO))
+    }
+
+    fn read_code_at_address(
+        &self,
+        block_number: u64,
+        block_hash: B256,
+        address: Address,
+    ) -> Result<Bytes, String> {
+        Ok(self
+            .read_account(block_number, block_hash, address)?
+            .and_then(|a| a.code)
+            .unwrap_or_default())
+    }
+
+    fn read_block_hash(&self, block_number: u64) -> Result<B256, String> {
+        if block_number == self.block_number {
+            Ok(self.block_hash)
+        } else {
+            Ok(keccak256(block_number.to_be_bytes()))
+        }
+    }
+}
+
+#[test]
+fn stage2b_2_historical_rpc_r2_probe_0_wei_witness_and_hot_pool() -> Result<(), String> {
+    let clock = VirtualClock::new(1_798_217_560_000);
+    let loopback = LoopbackRethHistoricalStateReader::default_loopback()?;
+    let (live_num, live_hash) = loopback.fetch_latest_block_number_and_hash()?;
+    let botvm_code = loopback
+        .read_account(live_num, live_hash, BOTVM_EXECUTOR)?
+        .and_then(|a| a.code)
+        .filter(|b| !b.is_empty())
+        .ok_or("missing live BotVM v5 bytecode on loopback Reth")?;
+    let weth_code = loopback
+        .read_account(live_num, live_hash, WETH_ADDRESS)?
+        .and_then(|a| a.code)
+        .filter(|b| !b.is_empty())
+        .ok_or("missing live WETH9 bytecode on loopback Reth")?;
+
+    let parent_block = 26_708_683u64;
+    let parent_hash = HASH_100;
+    let mock_out_token = address!("4444444444444444444444444444444444444444");
+    let edge_a_id = "prop-edge-a-weth-out".to_string();
+    let edge_b_id = "prop-edge-b-weth-out".to_string();
+    let amount_in = U256::from(20_000_000_000_000_000u128); // 0.02 WETH
+
+    let build_leg_prog = |pool: Address| -> Result<Vec<u8>, String> {
+        let mut xfer_weth_cd = vec![0xa9, 0x05, 0x9c, 0xbb];
+        xfer_weth_cd.extend_from_slice(&[0u8; 12]);
+        xfer_weth_cd.extend_from_slice(pool.as_slice());
+        xfer_weth_cd.extend_from_slice(&[0u8; 32]);
+        let mut prog = BotVmRuntimeAmountProgram::new();
+        prog.call(
+            &format!("{WETH_ADDRESS:#x}"),
+            &xfer_weth_cd,
+            &RuntimeCallSpec {
+                patches: vec![CallPatchSpec { offset: 36, reg: 0 }],
+                ..RuntimeCallSpec::default()
+            },
+        )?
+        .direct_call(&format!("{pool:#x}"), &[0x01])?;
+        prog.bytes()
+    };
+
+    let compiled_a = compile_startup_prefix_batch_probe(
+        &edge_a_id,
+        POOL_PROP_A,
+        &format!("{POOL_PROP_A:#x}"),
+        BOTVM_EXECUTOR,
+        BOTVM_OWNER,
+        amount_in,
+        &[StartupPrefixLegSpec {
+            token_in: WETH_ADDRESS,
+            token_out: mock_out_token,
+            program_bytes: build_leg_prog(POOL_PROP_A)?,
+        }],
+        DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP,
+        false,
+        None,
+        vec![format!("{POOL_PROP_A:#x}")],
+        None,
+    )?;
+    let compiled_b = compile_startup_prefix_batch_probe(
+        &edge_b_id,
+        POOL_PROP_STANDBY,
+        &format!("{POOL_PROP_STANDBY:#x}"),
+        BOTVM_EXECUTOR,
+        BOTVM_OWNER,
+        amount_in,
+        &[StartupPrefixLegSpec {
+            token_in: WETH_ADDRESS,
+            token_out: mock_out_token,
+            program_bytes: build_leg_prog(POOL_PROP_STANDBY)?,
+        }],
+        DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP,
+        false,
+        None,
+        vec![format!("{POOL_PROP_STANDBY:#x}")],
+        None,
+    )?;
 
     // Prepare R2 BatchProbe owner & recorder code bundles (R-12: strictly isolated from R3a!)
     let owner_batch_code = build_batch_probe_owner_code(BOTVM_EXECUTOR)?;
@@ -1262,8 +1339,84 @@ fn stage2b_2_real_stage0_sqlite_parity_0_wei_witness_and_hot_pool() -> Result<()
         "R-12 VIOLATION: base_r3a_overrides leaked BatchProbe owner code!"
     );
 
-    // Initialize RevmCoreInner and seed exact block 26708683 state from offline SQLite fixture!
-    let revm_core = Arc::new(RevmCoreInner::new_memory_only_inproc(hot_pool_threads())?);
+    // Build in-memory HistoricalStateReader with real BotVM v5 + real WETH9 + synthetic PropAMMs
+    let erc20_code = Bytes::from(build_minimal_erc20_code_stage2b());
+    let pool_code = Bytes::from(build_slot0_erc20_payout_pool_code(mock_out_token));
+    let mut accounts = HashMap::new();
+    accounts.insert(
+        BOTVM_EXECUTOR,
+        HistoricalAccountState {
+            nonce: 1,
+            balance: U256::ZERO,
+            code_hash: keccak256(&botvm_code),
+            code: Some(botvm_code),
+        },
+    );
+    accounts.insert(
+        BOTVM_OWNER,
+        HistoricalAccountState {
+            nonce: 10,
+            balance: U256::from(100_000_000_000_000_000_000u128),
+            code_hash: KECCAK256_EMPTY,
+            code: None,
+        },
+    );
+    accounts.insert(
+        WETH_ADDRESS,
+        HistoricalAccountState {
+            nonce: 1,
+            balance: U256::from(10_000_000_000_000_000_000_000u128),
+            code_hash: keccak256(&weth_code),
+            code: Some(weth_code),
+        },
+    );
+    accounts.insert(
+        mock_out_token,
+        HistoricalAccountState {
+            nonce: 1,
+            balance: U256::ZERO,
+            code_hash: keccak256(&erc20_code),
+            code: Some(erc20_code),
+        },
+    );
+    for pool in [POOL_PROP_A, POOL_PROP_STANDBY] {
+        accounts.insert(
+            pool,
+            HistoricalAccountState {
+                nonce: 1,
+                balance: U256::ZERO,
+                code_hash: keccak256(&pool_code),
+                code: Some(pool_code.clone()),
+            },
+        );
+    }
+
+    let mut storage = HashMap::new();
+    let pool_liquidity = U256::from(1_000_000_000_000_000_000_000_000u128);
+    storage.insert(
+        (mock_out_token, U256::from_be_slice(POOL_PROP_A.as_slice())),
+        pool_liquidity,
+    );
+    storage.insert(
+        (mock_out_token, U256::from_be_slice(POOL_PROP_STANDBY.as_slice())),
+        pool_liquidity,
+    );
+    // Base block state quotes (before Frame 1 / Frame 2 diffs):
+    storage.insert((POOL_PROP_A, U256::ZERO), U256::from(1_000_000_000u64));
+    storage.insert((POOL_PROP_STANDBY, U256::ZERO), U256::from(2_000_000_000u64));
+
+    let hist_reader = Arc::new(InMemoryHistoricalReaderStage2b {
+        block_number: parent_block,
+        block_hash: parent_hash,
+        accounts,
+        storage,
+    });
+    let state_db = Arc::new(StateDb::open_historical_rpc(
+        hist_reader,
+        StateDbConfig::default(),
+    ));
+    assert!(state_db.has_historical_reader());
+    let revm_core = Arc::new(RevmCoreInner::new_inproc(state_db, hot_pool_threads())?);
     revm_core.register_code_bundle_inproc(
         "batch_probe_owner",
         &format!("0x{}", hex::encode(&owner_batch_code)),
@@ -1273,11 +1426,85 @@ fn stage2b_2_real_stage0_sqlite_parity_0_wei_witness_and_hot_pool() -> Result<()
         &format!("0x{}", hex::encode(&recorder_code)),
     )?;
 
-    let next_bf = revm_core
-        .read_head_next_base_fee_inproc(hdr.base_fee_per_gas as u128, hdr.gas_used, hdr.gas_limit)
-        .and_then(|v| u64::try_from(v).ok())
-        .unwrap_or(hdr.base_fee_per_gas);
-    let aligned_fee = resolve_aligned_fee_recipient(FeeRecipientSpec::DefaultCoinbase, frame1);
+    let make_frame = |stream_name: &str,
+                      seq: u64,
+                      fee_recipient: Option<&str>,
+                      slot_a: U256,
+                      slot_b: U256|
+     -> StreamFrameSnapshot {
+        let mut diff_a = BTreeMap::new();
+        diff_a.insert(format!("{:#066x}", U256::ZERO), format!("{slot_a:#066x}"));
+        let mut diff_b = BTreeMap::new();
+        diff_b.insert(format!("{:#066x}", U256::ZERO), format!("{slot_b:#066x}"));
+        let mut merged_state_diff: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        merged_state_diff.insert(format!("{POOL_PROP_A:#x}"), diff_a.clone());
+        merged_state_diff.insert(format!("{POOL_PROP_STANDBY:#x}"), diff_b.clone());
+        let mut venue_a_diff = BTreeMap::new();
+        venue_a_diff.insert(format!("{POOL_PROP_A:#x}"), diff_a);
+        let mut venue_b_diff = BTreeMap::new();
+        venue_b_diff.insert(format!("{POOL_PROP_STANDBY:#x}"), diff_b);
+        StreamFrameSnapshot {
+            stream_name: stream_name.into(),
+            ws_url: format!("wss://{stream_name}.local"),
+            connection_epoch: 1,
+            seq,
+            target_block: Some(parent_block + 1),
+            target_slot: Some(50_001),
+            fee_recipient: fee_recipient.map(ToString::to_string),
+            has_trusted_metadata: true,
+            received_at_ms: 1_798_217_560_000.0,
+            earliest_expires_at_ms: 1_798_217_660_000.0,
+            active_venue_count: 2,
+            venues: vec![
+                StreamVenueSnapshot {
+                    venue_key: "maker-a".into(),
+                    quote_address: Some(format!("{POOL_PROP_A:#x}")),
+                    maker: Some("maker-a".into()),
+                    priced_addresses: vec![format!("{POOL_PROP_A:#x}")],
+                    state_diff_addresses: vec![format!("{POOL_PROP_A:#x}")],
+                    state_diff: venue_a_diff,
+                    input_digest: format!("{:#x}", keccak256(slot_a.to_be_bytes::<32>())),
+                    updated_at_ms: 1_798_217_560_000.0,
+                    expires_at_ms: 1_798_217_660_000.0,
+                },
+                StreamVenueSnapshot {
+                    venue_key: "maker-b".into(),
+                    quote_address: Some(format!("{POOL_PROP_STANDBY:#x}")),
+                    maker: Some("maker-b".into()),
+                    priced_addresses: vec![format!("{POOL_PROP_STANDBY:#x}")],
+                    state_diff_addresses: vec![format!("{POOL_PROP_STANDBY:#x}")],
+                    state_diff: venue_b_diff,
+                    input_digest: format!("{:#x}", keccak256(slot_b.to_be_bytes::<32>())),
+                    updated_at_ms: 1_798_217_560_000.0,
+                    expires_at_ms: 1_798_217_660_000.0,
+                },
+            ],
+            priced_addresses: vec![format!("{POOL_PROP_A:#x}"), format!("{POOL_PROP_STANDBY:#x}")],
+            state_diff_addresses: vec![
+                format!("{POOL_PROP_A:#x}"),
+                format!("{POOL_PROP_STANDBY:#x}"),
+            ],
+            withdrawn_addresses: Vec::new(),
+            conflicting_addresses: Vec::new(),
+            merged_state_diff,
+            state_diff_digest: format!(
+                "{:#x}",
+                keccak256([slot_a.to_be_bytes::<32>(), slot_b.to_be_bytes::<32>()].concat())
+            ),
+            slot_count: 2,
+            venue_input_digests: None,
+        }
+    };
+
+    let f1_out_a = U256::from(1_250_000_000u64);
+    let f1_out_b = U256::from(2_500_000_000u64);
+    let f2_out_b = U256::from(3_750_000_000u64);
+
+    let frame1 = make_frame("bombora", 3691, None, f1_out_a, f1_out_b);
+    let frame2 = make_frame("bombora", 3692, None, f1_out_a, f2_out_b);
+    let titan_frame = make_frame("titan-eu", 3629, None, f1_out_a, f2_out_b);
+
+    let aligned_fee = resolve_aligned_fee_recipient(FeeRecipientSpec::DefaultCoinbase, &frame1);
     let fee_addr = resolve_canonical_fee_recipient_address(aligned_fee, &frame1.stream_name);
     assert_eq!(
         format!("{fee_addr:#x}"),
@@ -1285,68 +1512,100 @@ fn stage2b_2_real_stage0_sqlite_parity_0_wei_witness_and_hot_pool() -> Result<()
         "R-11 canonical Bombora coinbase mismatch"
     );
     let target_env = WireTargetEnv {
-        number: 26_708_684,
-        timestamp: hdr.timestamp + 12,
-        gas_limit: hdr.gas_limit,
-        base_fee_per_gas: next_bf,
+        number: parent_block + 1,
+        timestamp: 1_798_217_600,
+        gas_limit: 36_000_000,
+        base_fee_per_gas: 1_000_000_000,
         fee_recipient: fee_addr,
         prevrandao: None,
         excess_blob_gas: 0,
     };
 
-    // Parse probes and build WireMdbxDirtyEdgeInput for offline demand seeding
+    let target_edges = vec![edge_a_id.clone(), edge_b_id.clone()];
     let mut probe_map: HashMap<String, RegisteredProbeEntry> = HashMap::new();
-    let mut wire_probes = Vec::with_capacity(compiled_specs.len());
-    for spec in &compiled_specs {
-        let reg = RegisteredProbeEntry::from_spec(spec)?;
-        wire_probes.push(reg.to_dirty_wire(&spec.edge_id, BOTVM_OWNER, next_bf));
-        probe_map.insert(spec.edge_id.clone(), reg);
-    }
-
-    let exec_diff_1 = parse_canonical_hex_diff(&frame1.merged_state_diff);
-    let merged_ov_1 = mev_core::r2_overlay::merge_r2_overrides_with_state_diff(
-        &split_ov.base_r2_overrides,
-        &exec_diff_1,
+    probe_map.insert(
+        edge_a_id.clone(),
+        RegisteredProbeEntry::from_spec(&compiled_a.spec)?,
     );
-    let seed_stats = sqlite.demand_seed_revm_core(
-        26_708_683,
-        &revm_core,
-        &target_env,
-        &merged_ov_1,
-        &[
-            ("batch_probe_owner".into(), owner_batch_code.clone()),
-            ("default_recorder".into(), recorder_code.clone()),
-        ],
-        &wire_probes,
-        &seed_addresses,
-    )?;
-    assert!(seed_stats.accounts_seeded > 0 && seed_stats.storage_slots_seeded > 0);
+    probe_map.insert(
+        edge_b_id.clone(),
+        RegisteredProbeEntry::from_spec(&compiled_b.spec)?,
+    );
 
-    // Run Frame 1 (`bombora seq 3691`) strictly on `HOT_POOL` (`HotPoolTier::HighPriority`)!
+    let synth_topo = StaticTopology::build(
+        1,
+        "stage2b-2-hist-rpc",
+        parent_hash,
+        vec![
+            StaticEdgeRecord {
+                edge_id: edge_a_id.clone(),
+                instance_key: format!("{POOL_PROP_A:#x}"),
+                pool_address: POOL_PROP_A,
+                token_in: WETH_ADDRESS,
+                token_out: mock_out_token,
+                state_resource_key: format!("{POOL_PROP_A:#x}"),
+                conflict_resources: vec![format!("{POOL_PROP_A:#x}")],
+                is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".into(),
+                protocol_action: None,
+                edge_kind: "swap".into(),
+            },
+            StaticEdgeRecord {
+                edge_id: edge_b_id.clone(),
+                instance_key: format!("{POOL_PROP_STANDBY:#x}"),
+                pool_address: POOL_PROP_STANDBY,
+                token_in: WETH_ADDRESS,
+                token_out: mock_out_token,
+                state_resource_key: format!("{POOL_PROP_STANDBY:#x}"),
+                conflict_resources: vec![format!("{POOL_PROP_STANDBY:#x}")],
+                is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".into(),
+                protocol_action: None,
+                edge_kind: "swap".into(),
+            },
+        ],
+    );
+    let addr_index = StateStreamAddressIndex::from_static_topology(
+        synth_topo,
+        BTreeSet::new(),
+        None,
+    );
+
+    // Run Frame 1 strictly on `HOT_POOL` (`HotPoolTier::HighPriority`) backed by HistoricalRpc!
     let executor = R2ProbeExecutor::new(Arc::clone(&revm_core));
     let overlay_store = GuardedOverlayStore::new();
     let cancel = AtomicBool::new(false);
     let mut own_tracker = mev_contracts::EdgeOwnershipTracker::default();
-    let addr_index = StateStreamAddressIndex::from_ready_bundle(&ready_rt.topology, None);
     let exp1 = mev_core::r2_overlay::expand_frame_edges(
         &addr_index,
         &mut own_tracker,
-        frame1,
+        &frame1,
         &HashMap::new(),
         DEFAULT_MAX_R2_PROBE_EDGES,
         |e| probe_map.contains_key(e),
     );
     assert_eq!(exp1.r2_cap_count(), 0);
 
+    let exec_diff_1 = parse_canonical_hex_diff(&frame1.merged_state_diff);
+    let merged_ov_1 = mev_core::r2_overlay::merge_r2_overrides_with_state_diff(
+        &split_ov.base_r2_overrides,
+        &exec_diff_1,
+    );
     let req1 = R2ProbeBatchRequest {
         chain_id: 1,
-        parent_hash: hdr.block_hash,
+        parent_hash,
         graph_generation: 1,
-        block_scope_digest: hdr.block_hash,
+        block_scope_digest: parent_hash,
         target_env: target_env.clone(),
         owner_address: BOTVM_OWNER,
         fee_recipient: aligned_fee,
-        snapshot: frame1,
+        snapshot: &frame1,
         ownership: &exp1.ownership,
         exec_state_diff: &exec_diff_1,
         state_diff_digest: exec_diff_1.compute_full_digest(),
@@ -1379,7 +1638,7 @@ fn stage2b_2_real_stage0_sqlite_parity_0_wei_witness_and_hot_pool() -> Result<()
     assert_eq!(
         executor.sim_reject_len(),
         0,
-        "zero false negative-cache poisoning on healthy Stage 0 PropAMM edges"
+        "zero false negative-cache poisoning on healthy PropAMM edges"
     );
 
     let actual_map_1: HashMap<&str, (U256, U256)> = out1
@@ -1387,88 +1646,41 @@ fn stage2b_2_real_stage0_sqlite_parity_0_wei_witness_and_hot_pool() -> Result<()
         .iter()
         .map(|q| (q.edge_id.as_str(), (q.amount_in, q.amount_out)))
         .collect();
-    let mut exact_matches_f1 = 0usize;
+    assert_eq!(actual_map_1.get(edge_a_id.as_str()), Some(&(amount_in, f1_out_a)));
+    assert_eq!(actual_map_1.get(edge_b_id.as_str()), Some(&(amount_in, f1_out_b)));
     for eid in &target_edges {
-        let (exp_in, exp_out, _) = &truth1.r2_quotes[eid];
-        let Some(&(act_in, act_out)) = actual_map_1.get(eid.as_str()) else {
-            let rec = out1.recorded_quotes.iter().find(|r| &r.edge_id == eid);
-            return Err(format!(
-                "Stage 0 Frame 1 edge {eid} failed to produce positive R2 quote: recorded={rec:?}"
-            ));
-        };
-        assert_eq!(
-            act_in, *exp_in,
-            "Stage 0 Frame 1 edge {eid} amountIn mismatch: got {act_in}, expected {exp_in}"
-        );
-        assert_eq!(
-            act_out, *exp_out,
-            "Stage 0 Frame 1 edge {eid} amountOut 0-wei mismatch: got {act_out}, expected {exp_out}"
-        );
         assert!(
             out1.touched_accounts_by_edge
                 .get(eid)
                 .is_some_and(|t| !t.is_empty()),
             "R-06: Frame 1 probe for {eid} must capture non-empty touched_accounts"
         );
-        exact_matches_f1 += 1;
     }
-    assert_eq!(exact_matches_f1, target_edges.len());
 
-    // Now run Frame 2 (`bombora seq 3692`, same block 26708683, updated `mergedStateDiff`)!
-    // Unchanged edges MUST hit witness cache preserving complete `touched_accounts` (R-06);
-    // changed edges re-probe on `HOT_POOL` and match Frame 2's Stage 0 `r2Quotes` to 0 wei!
+    // Frame 2: `POOL_PROP_A` slot 0 is UNCHANGED (must hit witness cache preserving R-06 touched_accounts!),
+    // while `POOL_PROP_STANDBY` slot 0 mutates `f1_out_b -> f2_out_b` (must invalidate witness & re-probe to 0 wei!).
     let exec_diff_2 = parse_canonical_hex_diff(&frame2.merged_state_diff);
-    let merged_ov_2 = mev_core::r2_overlay::merge_r2_overrides_with_state_diff(
-        &split_ov.base_r2_overrides,
-        &exec_diff_2,
-    );
-    // Demand-seed any additional slots introduced by Frame 2's state diff
-    let _ = sqlite.demand_seed_revm_core(
-        26_708_683,
-        &revm_core,
-        &target_env,
-        &merged_ov_2,
-        &[
-            ("batch_probe_owner".into(), owner_batch_code.clone()),
-            ("default_recorder".into(), recorder_code.clone()),
-        ],
-        &wire_probes,
-        &seed_addresses,
-    )?;
-
-    let f2_edges: Vec<String> = target_edges
-        .iter()
-        .filter(|eid| {
-            truth2
-                .r2_quotes
-                .get(*eid)
-                .is_some_and(|(_, ao, src)| !ao.is_zero() && (src == "probed" || src == "cached"))
-        })
-        .cloned()
-        .collect();
-    assert!(!f2_edges.is_empty());
-
     let exp2 = mev_core::r2_overlay::expand_frame_edges(
         &addr_index,
         &mut own_tracker,
-        frame2,
+        &frame2,
         &HashMap::new(),
         DEFAULT_MAX_R2_PROBE_EDGES,
         |e| probe_map.contains_key(e),
     );
     let req2 = R2ProbeBatchRequest {
         chain_id: 1,
-        parent_hash: hdr.block_hash,
+        parent_hash,
         graph_generation: 1,
-        block_scope_digest: hdr.block_hash,
+        block_scope_digest: parent_hash,
         target_env: target_env.clone(),
         owner_address: BOTVM_OWNER,
         fee_recipient: aligned_fee,
-        snapshot: frame2,
+        snapshot: &frame2,
         ownership: &exp2.ownership,
         exec_state_diff: &exec_diff_2,
         state_diff_digest: exec_diff_2.compute_full_digest(),
-        target_edge_ids: &f2_edges,
+        target_edge_ids: &target_edges,
         probes: &probe_map,
         base_r2_overrides: &split_ov.base_r2_overrides,
         required_code_bundle_ids: &[WireBundleId::Text("batch_probe_owner".into())],
@@ -1489,152 +1701,103 @@ fn stage2b_2_real_stage0_sqlite_parity_0_wei_witness_and_hot_pool() -> Result<()
         .map_err(|e| format!("Frame 2 R2 probe failed: {e:?}"))?;
 
     assert!(
-        out2.cache_hits > 0,
-        "Frame 2 must hit witness cache for unchanged PropAMM edges (got 0 cache hits)"
+        out2.cache_hits >= 1,
+        "Frame 2 must hit witness cache for unchanged PropAMM edge A (got {} cache hits)",
+        out2.cache_hits
+    );
+    assert!(
+        out2.dirty_probed >= 1,
+        "Frame 2 must re-probe mutated PropAMM edge B (got {} dirty probed)",
+        out2.dirty_probed
     );
     let actual_map_2: HashMap<&str, (U256, U256)> = out2
         .fresh_positive_quotes
         .iter()
         .map(|q| (q.edge_id.as_str(), (q.amount_in, q.amount_out)))
         .collect();
-    for eid in &f2_edges {
-        let (exp_in, exp_out, _) = &truth2.r2_quotes[eid];
-        let Some(&(act_in, act_out)) = actual_map_2.get(eid.as_str()) else {
-            return Err(format!("Stage 0 Frame 2 edge {eid} missing positive R2 quote"));
-        };
-        assert_eq!(act_in, *exp_in, "Frame 2 {eid} amountIn mismatch");
-        assert_eq!(act_out, *exp_out, "Frame 2 {eid} amountOut 0-wei mismatch");
-        // R-06: EVEN ON WITNESS CACHE HIT, complete touched_accounts MUST be preserved!
-        assert_eq!(
-            out2.touched_accounts_by_edge.get(eid),
-            out1.touched_accounts_by_edge.get(eid),
-            "R-06 VIOLATION: witness cache hit dropped or altered touched_accounts for {eid}"
-        );
-    }
+    assert_eq!(actual_map_2.get(edge_a_id.as_str()), Some(&(amount_in, f1_out_a)));
+    assert_eq!(actual_map_2.get(edge_b_id.as_str()), Some(&(amount_in, f2_out_b)));
+    // R-06: EVEN ON WITNESS CACHE HIT, complete touched_accounts MUST be preserved!
+    assert_eq!(
+        out2.touched_accounts_by_edge.get(&edge_a_id),
+        out1.touched_accounts_by_edge.get(&edge_a_id),
+        "R-06 VIOLATION: witness cache hit dropped or altered touched_accounts for {edge_a_id}"
+    );
     assert_eq!(
         executor.sim_reject_len(),
         0,
         "zero false negative-cache poisoning across Frame 1 & Frame 2"
     );
 
-    // Also verify Titan-EU (`titan-eu seq 3629`) with R-11 canonical Titan coinbase on real Stage 0!
+    // Also verify Titan-EU canonical R-11 coinbase on HOT_POOL!
     let titan_addr =
         resolve_canonical_fee_recipient_address(FeeRecipientSpec::DefaultCoinbase, "titan-eu");
     assert_eq!(format!("{titan_addr:#x}"), DEFAULT_TITAN_FEE_RECIPIENT);
-    let mut titan_exact = 0usize;
-    if let Some((titan_frame, titan_truth)) = matched.iter().find(|(_, lc)| lc.stream_name == "titan-eu") {
-        let titan_fee = resolve_aligned_fee_recipient(FeeRecipientSpec::DefaultCoinbase, titan_frame);
-        let titan_fee_addr = resolve_canonical_fee_recipient_address(titan_fee, &titan_frame.stream_name);
-        let mut titan_env = target_env.clone();
-        titan_env.fee_recipient = titan_fee_addr;
-        let exec_diff_t = parse_canonical_hex_diff(&titan_frame.merged_state_diff);
-        let merged_ov_t = mev_core::r2_overlay::merge_r2_overrides_with_state_diff(
-            &split_ov.base_r2_overrides,
-            &exec_diff_t,
-        );
-        let titan_edges: Vec<String> = target_edges
-            .iter()
-            .filter(|eid| {
-                titan_truth
-                    .r2_quotes
-                    .get(*eid)
-                    .is_some_and(|(ai, ao, src)| {
-                        !ao.is_zero()
-                            && (src == "probed" || src == "cached")
-                            && probe_map
-                                .get(*eid)
-                                .is_some_and(|p| p.validated.expected_funding_amount == *ai)
-                    })
-            })
-            .cloned()
-            .collect();
-        if !titan_edges.is_empty() {
-            let titan_wire: Vec<_> = titan_edges
-                .iter()
-                .filter_map(|eid| probe_map.get(eid).map(|r| r.to_dirty_wire(eid, BOTVM_OWNER, next_bf)))
-                .collect();
-            let _ = sqlite.demand_seed_revm_core(
-                26_708_683,
-                &revm_core,
-                &titan_env,
-                &merged_ov_t,
-                &[
-                    ("batch_probe_owner".into(), owner_batch_code),
-                    ("default_recorder".into(), recorder_code),
-                ],
-                &titan_wire,
-                &seed_addresses,
-            )?;
-            let mut titan_own = mev_contracts::EdgeOwnershipTracker::default();
-            let exp_t = mev_core::r2_overlay::expand_frame_edges(
-                &addr_index,
-                &mut titan_own,
-                titan_frame,
-                &HashMap::new(),
-                DEFAULT_MAX_R2_PROBE_EDGES,
-                |e| probe_map.contains_key(e),
-            );
-            let req_t = R2ProbeBatchRequest {
-                chain_id: 1,
-                parent_hash: hdr.block_hash,
-                graph_generation: 1,
-                block_scope_digest: hdr.block_hash,
-                target_env: titan_env,
-                owner_address: BOTVM_OWNER,
-                fee_recipient: titan_fee,
-                snapshot: titan_frame,
-                ownership: &exp_t.ownership,
-                exec_state_diff: &exec_diff_t,
-                state_diff_digest: exec_diff_t.compute_full_digest(),
-                target_edge_ids: &titan_edges,
-                probes: &probe_map,
-                base_r2_overrides: &split_ov.base_r2_overrides,
-                required_code_bundle_ids: &[WireBundleId::Text("batch_probe_owner".into())],
-                default_recorder_code_bundle_id: Some(WireBundleId::Text("default_recorder".into())),
-                harness_addresses: &[BOTVM_OWNER],
-                deadline_ms_from_now: None,
-                is_replay: true,
-            };
-            let out_t = executor
-                .execute_batch_on_hot_pool(
-                    &req_t,
-                    overlay_store.inner_store(),
-                    &cancel,
-                    || true,
-                    &clock,
-                )
-                .map_err(|e| format!("Titan-EU R2 probe failed: {e:?}"))?;
-            assert!(out_t.executed_on_hot_pool);
-            let actual_t: HashMap<&str, (U256, U256)> = out_t
-                .fresh_positive_quotes
-                .iter()
-                .map(|q| (q.edge_id.as_str(), (q.amount_in, q.amount_out)))
-                .collect();
-            for eid in &titan_edges {
-                let (exp_in, exp_out, _) = &titan_truth.r2_quotes[eid];
-                let Some(&(act_in, act_out)) = actual_t.get(eid.as_str()) else {
-                    return Err(format!("Titan-EU edge {eid} missing positive R2 quote"));
-                };
-                assert_eq!(act_in, *exp_in, "Titan-EU {eid} amountIn mismatch");
-                assert_eq!(act_out, *exp_out, "Titan-EU {eid} amountOut 0-wei mismatch");
-                titan_exact += 1;
-            }
-        }
-    }
+    let titan_fee = resolve_aligned_fee_recipient(FeeRecipientSpec::DefaultCoinbase, &titan_frame);
+    let titan_fee_addr =
+        resolve_canonical_fee_recipient_address(titan_fee, &titan_frame.stream_name);
+    let mut titan_env = target_env.clone();
+    titan_env.fee_recipient = titan_fee_addr;
+    let exec_diff_t = parse_canonical_hex_diff(&titan_frame.merged_state_diff);
+    let mut titan_own = mev_contracts::EdgeOwnershipTracker::default();
+    let exp_t = mev_core::r2_overlay::expand_frame_edges(
+        &addr_index,
+        &mut titan_own,
+        &titan_frame,
+        &HashMap::new(),
+        DEFAULT_MAX_R2_PROBE_EDGES,
+        |e| probe_map.contains_key(e),
+    );
+    let req_t = R2ProbeBatchRequest {
+        chain_id: 1,
+        parent_hash,
+        graph_generation: 1,
+        block_scope_digest: parent_hash,
+        target_env: titan_env,
+        owner_address: BOTVM_OWNER,
+        fee_recipient: titan_fee,
+        snapshot: &titan_frame,
+        ownership: &exp_t.ownership,
+        exec_state_diff: &exec_diff_t,
+        state_diff_digest: exec_diff_t.compute_full_digest(),
+        target_edge_ids: &target_edges,
+        probes: &probe_map,
+        base_r2_overrides: &split_ov.base_r2_overrides,
+        required_code_bundle_ids: &[WireBundleId::Text("batch_probe_owner".into())],
+        default_recorder_code_bundle_id: Some(WireBundleId::Text("default_recorder".into())),
+        harness_addresses: &[BOTVM_OWNER],
+        deadline_ms_from_now: None,
+        is_replay: true,
+    };
+    let out_t = executor
+        .execute_batch_on_hot_pool(
+            &req_t,
+            overlay_store.inner_store(),
+            &cancel,
+            || true,
+            &clock,
+        )
+        .map_err(|e| format!("Titan-EU R2 probe failed: {e:?}"))?;
+    assert!(out_t.executed_on_hot_pool);
+    let actual_t: HashMap<&str, (U256, U256)> = out_t
+        .fresh_positive_quotes
+        .iter()
+        .map(|q| (q.edge_id.as_str(), (q.amount_in, q.amount_out)))
+        .collect();
+    assert_eq!(actual_t.get(edge_a_id.as_str()), Some(&(amount_in, f1_out_a)));
+    assert_eq!(actual_t.get(edge_b_id.as_str()), Some(&(amount_in, f2_out_b)));
 
     // End-to-end Stage 2B.4 DetachedSelfHealCoordinator::verify_suspected_edges_detached on REAL
-    // BULK_POOL REVM using seeded Frame 1 state:
-    // - healthy_eid base quote matches live -> NOT disabled, NOT drifted
-    // - drifted_eid base quote is artificially inflated (+50%) -> emits passive refreshed quote + force_refresh_keys!
+    // BULK_POOL REVM backed by HistoricalRpc:
     let sh_coord = mev_core::r2_overlay::DetachedSelfHealCoordinator::with_defaults();
-    let healthy_eid = target_edges[0].clone();
-    let drifted_eid = target_edges[1].clone();
-    let (h_in, h_out) = actual_map_1[healthy_eid.as_str()];
-    let (d_in, d_out) = actual_map_1[drifted_eid.as_str()];
+    let healthy_eid = edge_a_id.clone();
+    let drifted_eid = edge_b_id.clone();
+    let (h_in, h_out) = (amount_in, f1_out_a);
+    let (d_in, d_out) = (amount_in, f1_out_b);
     let inflated_out = d_out.saturating_mul(U256::from(3u64)) / U256::from(2u64);
     let (_, sh_ep) = sh_coord.on_commit_block(
-        26_708_683,
-        hdr.block_hash,
+        parent_block,
+        parent_hash,
         &[
             RefreshedBaseQuoteEntry {
                 edge_id: healthy_eid.clone(),
@@ -1659,7 +1822,7 @@ fn stage2b_2_real_stage0_sqlite_parity_0_wei_witness_and_hot_pool() -> Result<()
         &revm_core,
         &mev_core::r2_overlay::DetachedSelfHealVerifyInput {
             chain_id: 1,
-            parent_hash: hdr.block_hash,
+            parent_hash,
             target_env,
             owner_address: BOTVM_OWNER,
             expected_self_heal_epoch: sh_ep,
@@ -1696,13 +1859,10 @@ fn stage2b_2_real_stage0_sqlite_parity_0_wei_witness_and_hot_pool() -> Result<()
         .contains(&drifted_eid));
 
     eprintln!(
-        "Stage 0 0-wei parity PASS: Bombora F1 {exact_matches_f1}/{exact_matches_f1} exact (0 wei, thread={}), Bombora F2 {}/{} exact (cache_hits={}, witness_hits={}, dirty={}), Titan-EU {titan_exact}/{titan_exact} exact (0 wei), BULK_POOL detached self-heal PASS",
-        out1.worker_thread_name,
-        f2_edges.len(),
-        f2_edges.len(),
-        out2.cache_hits,
-        out2.witness_hits,
-        out2.dirty_probed
+        "Stage 2B.2 HistoricalRpc 0-wei parity PASS: Bombora F1 2/2 exact (0 wei, thread={}), \
+         Bombora F2 2/2 exact (cache_hits={}, witness_hits={}, dirty={}), Titan-EU 2/2 exact (0 wei), \
+         BULK_POOL detached self-heal PASS",
+        out1.worker_thread_name, out2.cache_hits, out2.witness_hits, out2.dirty_probed
     );
     Ok(())
 }

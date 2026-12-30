@@ -1203,6 +1203,9 @@ impl UnifiedTelemetrySink {
         &self,
         record: &OrderflowPayloadProvenanceRecord,
     ) -> Result<(), String> {
+        if !self.orderflow_enabled {
+            return Ok(());
+        }
         let has_raw_tx = record
             .raw_tx_hex
             .as_deref()
@@ -2506,41 +2509,9 @@ impl UnifiedTelemetrySink {
                     }
                 }
             } else {
-                let (_, hash64) = compute_orderflow_run_id_hash64(&self.run_id);
-                let receipt = OrderflowJournalCloseReceipt {
-                    schema: ORDERFLOW_CLOSE_RECEIPT_SCHEMA.to_string(),
-                    directory: self.contract.orderflow_journal_dir.display().to_string(),
-                    run_id: self.run_id.clone(),
-                    run_id_hash64: hash64,
-                    closed_at_ms: now_ms,
-                    clean: !receipt_had_gap,
-                    flush_errors: u64::try_from(flush_errors.len()).unwrap_or(u64::MAX),
-                    dropped_by_overflow: 0,
-                    records_queued: 0,
-                    records_written: 0,
-                    min_head_block: None,
-                    max_head_block: None,
-                    last_sealed_head_block: None,
-                    unpersisted_gap_blocks: Vec::new(),
-                    last_error: flush_errors.last().cloned(),
-                };
-                if let Err(err) = assert_not_harness_owned(
-                    &self.contract.run_dir,
-                    &self.contract.orderflow_journal_close_receipt,
-                )
-                .and_then(|()| {
-                    let json = serde_json::to_string_pretty(&receipt)
-                        .map_err(|e| format!("serialize close receipt failed: {e}"))?;
-                    let suffix = format!("{}-{now_ms}", std::process::id());
-                    orderflow_journal::write_atomic_0600(
-                        &self.contract.orderflow_journal_close_receipt,
-                        format!("{json}\n").as_bytes(),
-                        &suffix,
-                    )
-                }) {
-                    flush_errors.push(err);
-                }
-                Some(receipt)
+                // Cut 1: when `enable_orderflow_journal == false`, do NOT emit a legacy
+                // `orderflow-journal-close-receipt.json` file; `input-journal.zst` replaces it.
+                None
             }
         };
 
@@ -3253,6 +3224,9 @@ impl TelemetryAndJournal for UnifiedTelemetrySink {
         head_block: u64,
         event: &mev_contracts::OrderflowEvent,
     ) -> Result<(), String> {
+        if !self.orderflow_enabled {
+            return Ok(());
+        }
         let observed_at_ms = if event.received_at_ms > 0 {
             event.received_at_ms
         } else {
@@ -3531,7 +3505,51 @@ mod tests {
         let phases = sink.execute_ordered_shutdown(false).expect("ordered shutdown");
         assert_eq!(phases.as_slice(), &ShutdownPhase::ORDERED_SEQUENCE);
         assert!(dir.join("flight-recorder/index.sqlite").exists());
-        assert!(dir.join("orderflow-journal-close-receipt.json").exists());
+        assert!(!dir.join("orderflow-journal-close-receipt.json").exists());
+        assert!(!dir.join("orderflow-journal").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cut1_disabled_orderflow_journal_skips_payloads_jsonl_and_passes_manifest_verification() {
+        let dir = std::env::temp_dir().join(format!(
+            "mev_core_cut1_no_of_journal_{}_{}",
+            std::process::id(),
+            SystemClock.now_unix_ms()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let contract = RunDirContract::from_run_dir(&dir);
+        let mut cfg = UnifiedTelemetryConfig::full_for_entry_mode(
+            EntryMode::Live,
+            contract,
+            Arc::new(mev_contracts::VirtualClock::new(1_798_260_000_000)),
+            "run-cut1-no-of".to_string(),
+            1,
+        );
+        cfg.enable_orderflow_journal = false;
+        let sink = UnifiedTelemetrySink::open_with_config(cfg).expect("open sink");
+        sink.record_orderflow_payload_provenance_raw(
+            OrderflowTxSource::PublicMempool,
+            26_741_132,
+            Some(26_741_133),
+            [0xab; 32],
+            Some(&[0x02, 0xf8, 0x01, 0x02]),
+            None,
+            None,
+            None,
+        )
+        .expect("noop provenance when orderflow journal disabled");
+        let report = sink
+            .execute_ordered_shutdown_with_hooks(false, || {}, |_| Ok(()))
+            .expect("clean shutdown");
+        assert!(!report.had_gap);
+        assert!(report.orderflow_receipt.is_none());
+        assert!(!dir.join("orderflow-journal").exists());
+        assert!(!dir.join("orderflow-journal-close-receipt.json").exists());
+        let manifest = verify_run_artifacts_manifest(&dir)
+            .expect("manifest must verify cleanly without orderflow-journal or close receipt");
+        assert!(!manifest.had_gap);
+        assert!(manifest.orderflow_journal.clean);
         let _ = fs::remove_dir_all(&dir);
     }
 

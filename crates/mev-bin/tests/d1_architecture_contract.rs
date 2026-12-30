@@ -5,8 +5,9 @@
 //!    - ZERO calls to retired legacy `joint_dfs` DFS functions across `mev-streams`, `mev-core`, `mev-bin`;
 //!    - Sole seed-decision planner lives exclusively in `crates/mev-graph-enum/src/unified/seeds.rs`;
 //!    - Single `SingleLegSelfHealer` (`r2_overlay/self_healer.rs`), single `QuoteVersionTracker`
-//!      (`r2_overlay/quote_versions.rs`), single `OfflineSqliteStateFixture` SQLite reader
-//!      (`mev-revm/src/sqlite_fixture.rs`), and single `UnifiedSeatSelector` entry (`mev-graph-enum`).
+//!      (`r2_overlay/quote_versions.rs`), zero direct SQLite state opens in `pricing`/`r2_overlay`
+//!      (historical state served via `LoopbackRethHistoricalStateReader`), and single
+//!      `UnifiedSeatSelector` entry (`mev-graph-enum`).
 //! 2. Default `max_hops == 6` and exact stage caps (`224 -> 112 -> 28`) across `mev-graph-enum`
 //!    and `mev-bin::env_config` (ZERO compile-time dependency on retired `hot_pipeline.rs` so
 //!    `@integrator-2` can physically delete `hot_pipeline.rs` cleanly on Wave R4 merge!).
@@ -197,7 +198,7 @@ fn d1_b_d1_h_source_level_single_engine_and_zero_duplication_guards() {
     );
     assert!(
         direct_sqlite_opens_in_pricing_or_r2.is_empty(),
-        "pricing/r2_overlay must delegate SQLite reads to mev_revm::OfflineSqliteStateFixture, found: {direct_sqlite_opens_in_pricing_or_r2:?}"
+        "pricing/r2_overlay must NOT open SQLite state fixtures directly (Cut 1 uses LoopbackRethHistoricalStateReader), found: {direct_sqlite_opens_in_pricing_or_r2:?}"
     );
     assert!(
         manual_seat_selector_bypasses.is_empty(),
@@ -410,8 +411,23 @@ fn d1_b_d1_h_source_level_single_engine_and_zero_duplication_guards() {
         "P0-09 lock-out: bootstrap.rs must wire GuardedOverlayQuoteVersionSyncSink directly onto StateStreamFeedConfig"
     );
     assert!(
-        boot_joined.contains("ReplayOrderflowFeed::from_options("),
-        "bootstrap.rs must wire real ReplayOrderflowFeed for replay mode"
+        boot_joined.contains("ReplayOrderflowFeed::from_input_journal("),
+        "bootstrap.rs must wire single-pipeline ReplayOrderflowFeed::from_input_journal for replay mode"
+    );
+    assert!(
+        boot_joined.contains("AsyncInputJournalWriter::open_default("),
+        "bootstrap.rs must wire AsyncInputJournalWriter::open_default for live InputJournal recording"
+    );
+    assert!(
+        boot_joined.contains("LoopbackRethHistoricalStateReader::new("),
+        "bootstrap.rs must wire LoopbackRethHistoricalStateReader for Cut-1 replay StateAt(N-1)"
+    );
+    assert!(
+        !boot_joined.contains("OfflineSqliteStateFixture")
+            && !boot_joined.contains("StateDbReadRecorder")
+            && !boot_joined.contains("finalize_recorded_tape")
+            && !boot_joined.contains("delta_rows_by_block"),
+        "Cut-1 lock-out: legacy SQLite fixture / read-recorder / tape / delta_rows_by_block must stay physically deleted"
     );
     // Astra #2 Closure permanent lock-out guards in `bootstrap.rs`:
     assert!(
@@ -494,9 +510,9 @@ fn d1_b_d1_h_source_level_single_engine_and_zero_duplication_guards() {
         "C13.1 Fix 2 lock-out: ServoFeedConfig must wire live fallback_head_block updated on canonical on_snapshot_committed"
     );
     assert!(
-        boot_joined.contains("https://searchers.mevblocker.io")
+        boot_joined.contains("wss://searchers.mevblocker.io")
             && !boot_joined.contains("https://rpc.mevblocker.io"),
-        "C13.1 Fix 3 lock-out: MEV_BLOCKER_RPC_URL default must be https://searchers.mevblocker.io (never user RPC https://rpc.mevblocker.io)"
+        "C13.1/R1-P0-1 Fix 3 lock-out: MEV_BLOCKER_RPC_URL default must be wss://searchers.mevblocker.io (never user RPC https://rpc.mevblocker.io)"
     );
     assert!(
         boot_joined.contains("if total_spent != *last")
@@ -531,8 +547,8 @@ fn d1_b_d1_h_source_level_single_engine_and_zero_duplication_guards() {
     }
     assert!(
         boot_joined.contains("run_dirty_edges_inproc_with_hint(")
-            && boot_joined.contains("build_token_to_weth_ratios("),
-        "C12.3A lock-out: bootstrap.rs must route L0 quoting through run_dirty_edges_inproc_with_hint and TokenMarkRate conversion through build_token_to_weth_ratios"
+            && boot_joined.contains("run_cold_start_forward_propagation_pricing("),
+        "C12.3A/Cut-1 lock-out: bootstrap.rs must route L0 quoting through run_dirty_edges_inproc_with_hint and cold-start through run_cold_start_forward_propagation_pricing"
     );
     // C12.3C permanent lock-out guards (`FastPath > DeepTail`, guarded 3-round BF_MAX,
     // `[l0-readset]` pre-dedup & target scoping, and `probeRefresh` zero O(|disabled|) scans):
@@ -605,8 +621,10 @@ fn d1_b_d1_h_source_level_single_engine_and_zero_duplication_guards() {
         "G-01 lock-out: main.rs MUST NEVER pass agg.local_evaluated_tasks as atomic_denominator to write_gap_report_v2"
     );
     assert!(
-        main_joined.contains("agg.onchain_atomic_denominator"),
-        "G-01 lock-out: main.rs must pass agg.onchain_atomic_denominator (0 when unmeasured) to write_gap_report_v2"
+        main_joined.contains("let onchain_atomic_denominator = 0u64;")
+            && main_joined.contains("ReplayBlockFeed::from_input_journal(")
+            && main_joined.contains("disable_wall_deadlines"),
+        "G-01/Cut-1 lock-out: main.rs must keep onchain_atomic_denominator = 0 when unmeasured, wire ReplayBlockFeed::from_input_journal, and propagate disable_wall_deadlines"
     );
 
     // 4. ZERO `mev_core::hot_pipeline` imports anywhere in `crates/mev-bin/**`.
@@ -2005,173 +2023,194 @@ fn g05_production_assembly_l0_002weth_r2_revm_multihop_coldstart_and_fail_closed
 
 #[tokio::test]
 async fn g03_shared_canonical_record_writer_telemetry_to_replay_reader_roundtrip_all_five_kinds() {
-    use mev_contracts::{OrderflowFeed, ReplayTimingMode, SimulatedCallPayload, TelemetryAndJournal};
+    use mev_contracts::{
+        AsyncInputJournalWriter, FeeRecipientSpec, InputJournalHeader, InputJournalRecord,
+        InputJournalRecordKind, InputJournalSource, OrderflowFeed, ReplayTimingMode,
+        StateStreamEndpointConfig,
+    };
     use mev_streams::orderflow::{ReplayOrderflowFeed, ReplayOrderflowOptions};
 
     let run_dir = std::env::temp_dir().join(format!(
-        "mev_g03_shared_writer_reader_{}",
+        "mev_g03_input_journal_roundtrip_{}",
         std::process::id()
     ));
     let _ = fs::remove_dir_all(&run_dir);
     fs::create_dir_all(&run_dir).expect("mkdir run_dir");
+    let journal_path = run_dir.join("input-journal.zst");
 
-    let clock = Arc::new(VirtualClock::new(1_798_950_000_000));
-    let mut tcfg = UnifiedTelemetryConfig::full_for_mode(
-        RunDirContract::from_run_dir(&run_dir),
-        Arc::clone(&clock) as Arc<dyn RuntimeClock>,
-        "g03-writer-reader-roundtrip".to_string(),
+    let base_wall_ms = 1_766_620_000_000u64;
+    let clock = Arc::new(VirtualClock::new(base_wall_ms));
+    let ep = StateStreamEndpointConfig {
+        stream_name: "bombora".into(),
+        ws_url: "wss://us-rpc.bombora.build/ws?token=DO_NOT_LEAK".into(),
+        ws_headers: BTreeMap::from([("Authorization".into(), "Bearer SECRET".into())]),
+        fee_recipient_spec: FeeRecipientSpec::DefaultCoinbase,
+        venue_ttl_ms: 5_000,
+        strict_wire_protocol: false,
+    };
+    let header = InputJournalHeader::new(
+        "g03-input-journal-roundtrip",
         1,
+        "cut1-g03",
+        "0".repeat(64),
+        "1".repeat(64),
+        "2".repeat(64),
+        base_wall_ms,
+        &[ep],
+        Vec::new(),
     );
-    tcfg.enable_flight_recorder_bin = false;
-    let telemetry =
-        UnifiedTelemetrySink::open_with_config(tcfg).expect("open UnifiedTelemetrySink");
+    assert!(
+        !header.state_stream_endpoints[0]
+            .scrubbed_ws_url
+            .contains("DO_NOT_LEAK"),
+        "InputJournalHeader must scrub credentials/query tokens"
+    );
 
-    // Sign a real EIP-1559 raw tx so ReplayOrderflowFeed decodes sender/to/tx_hash cleanly.
-    let signed = mev_submitter::fast_sign::fast_sign_eip1559_tx_impl(
-        mev_submitter::fast_sign::FastSignEip1559Input {
-            private_key_hex:
-                "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80".into(),
-            chain_id: "1".into(),
-            nonce: "7".into(),
-            max_priority_fee_per_gas: "1000000000".into(),
-            max_fee_per_gas: "20000000000".into(),
-            gas_limit: "120000".into(),
-            to: format!("{:#x}", address!("2222222222222222222222222222222222222222")),
-            value: "0".into(),
-            data_hex: "0xaabbccdd".into(),
-            access_list: None,
-        },
-    )
-    .expect("sign eip1559 raw tx");
-    let raw_bytes = alloy_primitives::hex::decode(
-        signed
-            .signed_tx_hex
-            .strip_prefix("0x")
-            .unwrap_or(&signed.signed_tx_hex),
-    )
-    .expect("decode signed tx hex");
-    let raw_tx = Bytes::from(raw_bytes);
-    let h_raw = alloy_primitives::keccak256(&raw_tx);
-    let h_sim = B256::repeat_byte(0x52);
+    let writer = AsyncInputJournalWriter::open_default(&journal_path, header)
+        .expect("open AsyncInputJournalWriter");
+
+    let h_raw = B256::repeat_byte(0x51);
+    let h_rpc = B256::repeat_byte(0x52);
     let h_mb = B256::repeat_byte(0x53);
     let h_ms = B256::repeat_byte(0x55);
-
-    let sim_payload = SimulatedCallPayload {
-        tx_hash: h_sim,
-        from: address!("1111111111111111111111111111111111111111"),
-        to: Some(address!("3333333333333333333333333333333333333333")),
-        data: Bytes::from_static(&[0x12, 0x34, 0x56, 0x78]),
-        value: U256::from(1000u64),
-        gas_limit: 210_000,
-        max_fee_per_gas_wei: 25_000_000_000,
-        nonce: 11,
-        target_block: Some(26_708_901),
-    };
-    let mb_json = format!(r#"{{"hash":"{h_mb:#x}","txs":["0x02f8"]}}"#);
-    let servo_json = r#"{"orderId":"servo-99","txs":["0x02f9"]}"#.to_string();
-    let ms_logs = r#"[{"address":"0x4444444444444444444444444444444444444444"}]"#;
     let head_block = 26_708_900u64;
 
-    let events = vec![
-        OrderflowEvent {
-            stream_kind: OrderflowStreamKind::PublicMempool,
-            stream_name: "public-mempool".into(),
-            tier: OrderflowStreamKind::PublicMempool.hot_pool_tier(),
-            connection_epoch: 1,
-            seq: 1,
-            target_block: Some(head_block + 1),
-            received_at_ms: 1_798_950_000_001,
-            payload: OrderflowPayload::PublicMempool {
-                tx_hash: h_raw,
-                from: address!("f39Fd6e51aad88F6F4ce6aB8827279cffFb92266"),
-                to: Some(address!("2222222222222222222222222222222222222222")),
-                raw_tx: raw_tx.clone(),
-            },
-            cancel_token: Arc::new(AtomicBool::new(false)),
-        },
-        OrderflowEvent {
-            stream_kind: OrderflowStreamKind::PublicMempool,
-            stream_name: "public-mempool".into(),
-            tier: OrderflowStreamKind::PublicMempool.hot_pool_tier(),
-            connection_epoch: 1,
-            seq: 2,
-            target_block: Some(head_block + 1),
-            received_at_ms: 1_798_950_000_002,
-            payload: OrderflowPayload::SimulatedCall(sim_payload.clone()),
-            cancel_token: Arc::new(AtomicBool::new(false)),
-        },
-        OrderflowEvent {
-            stream_kind: OrderflowStreamKind::MevBlocker,
-            stream_name: "mev-blocker".into(),
-            tier: OrderflowStreamKind::MevBlocker.hot_pool_tier(),
-            connection_epoch: 1,
-            seq: 3,
-            target_block: Some(head_block + 1),
-            received_at_ms: 1_798_950_000_003,
-            payload: OrderflowPayload::MevBlocker {
-                tx_hash: h_mb,
-                hint_json: mb_json.clone(),
-            },
-            cancel_token: Arc::new(AtomicBool::new(false)),
-        },
-        OrderflowEvent {
-            stream_kind: OrderflowStreamKind::Servo,
-            stream_name: "servo".into(),
-            tier: OrderflowStreamKind::Servo.hot_pool_tier(),
-            connection_epoch: 1,
-            seq: 4,
-            target_block: Some(head_block + 1),
-            received_at_ms: 1_798_950_000_004,
-            payload: OrderflowPayload::Servo {
-                order_id: "servo-99".into(),
-                target_block: head_block + 1,
-                raw_payload: servo_json.clone(),
-            },
-            cancel_token: Arc::new(AtomicBool::new(false)),
-        },
-        OrderflowEvent {
-            stream_kind: OrderflowStreamKind::MevShare,
-            stream_name: "mev-share".into(),
-            tier: OrderflowStreamKind::MevShare.hot_pool_tier(),
-            connection_epoch: 1,
-            seq: 5,
-            target_block: Some(head_block + 1),
-            received_at_ms: 1_798_950_000_005,
-            payload: OrderflowPayload::MevShare {
-                hint_hash: h_ms,
-                logs_json: ms_logs.into(),
-            },
-            cancel_token: Arc::new(AtomicBool::new(false)),
-        },
-    ];
+    // 1. StateStream Connect + raw WS frame
+    writer.try_record(InputJournalRecord {
+        mono_ns: 1_000_000,
+        wall_ms: base_wall_ms + 1,
+        source: InputJournalSource::StateStream("bombora".into()),
+        kind: InputJournalRecordKind::Connect,
+        payload: Vec::new(),
+    });
+    let ss_wire = format!(
+        "{{\"venues\":[{{\"maker\":\"M1\",\"quoteAddress\":\"0x00000003f1ec2379e79f58e12ec6c4f51ee92149\",\"blockNumber\":{},\"slot\":1001,\"timestamp\":{},\"pricedAddresses\":[\"0x00000003f1ec2379e79f58e12ec6c4f51ee92149\"],\"stateOverride\":{{\"0xda7afeed021eafc1c1af9c362de477dad0396b81\":{{\"stateDiff\":{{\"0x0000000000000000000000000000000000000000000000000000000000000001\":\"0x0000000000000000000000000000000000000000000000000000000000000007\"}}}}}}}}]}}",
+        head_block + 1,
+        base_wall_ms + 2,
+    );
+    writer.try_record(InputJournalRecord {
+        mono_ns: 2_000_000,
+        wall_ms: base_wall_ms + 2,
+        source: InputJournalSource::StateStream("bombora".into()),
+        kind: InputJournalRecordKind::WsText,
+        payload: ss_wire.into_bytes(),
+    });
 
-    for ev in &events {
-        telemetry
-            .record_orderflow_payload_provenance_event(head_block, ev)
-            .expect("writer records canonical payload provenance");
-    }
-    telemetry
-        .execute_ordered_shutdown(false)
-        .expect("5-step ordered shutdown flushes journal and payloads.jsonl");
-
-    // Verify type identity: `mev_core::telemetry::OrderflowPayloadProvenanceRecord` IS
-    // `mev_contracts::CanonicalOrderflowPayloadRecord` (single struct shared across writer & reader).
-    let parsed_by_core: Vec<mev_contracts::CanonicalOrderflowPayloadRecord> =
-        mev_core::telemetry::read_orderflow_payload_provenance_jsonl(
-            &run_dir.join("orderflow-journal").join("payloads.jsonl"),
-        )
-        .expect("read canonical records");
-    assert_eq!(parsed_by_core.len(), 5);
-
-    // Feed the exact writer output dir into `ReplayOrderflowFeed` (`mev-streams`) and verify all 5 kinds!
-    let mut feed = ReplayOrderflowFeed::from_options(ReplayOrderflowOptions {
-        orderflow_journal_path: Some(run_dir.join("orderflow-journal")),
-        require_complete_payload_provenance: true,
-        timing_mode: ReplayTimingMode::Sequential,
-        ..ReplayOrderflowOptions::default()
+    // 2. PublicMempool raw WS tx + hash-only eth_getTransactionByHash RPC JSON
+    let mp_ws = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "eth_subscription",
+        "params": {
+            "subscription": "0xsub1",
+            "result": {
+                "hash": format!("{h_raw:#x}"),
+                "from": "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266",
+                "to": "0x2222222222222222222222222222222222222222",
+                "raw": "0x02f804deadbeef"
+            }
+        }
     })
-    .expect("ReplayOrderflowFeed auto-discovers canonical payloads.jsonl written by mev-core");
-    assert!(!feed.payload_provenance_incomplete());
+    .to_string();
+    writer.try_record(InputJournalRecord {
+        mono_ns: 3_000_000,
+        wall_ms: base_wall_ms + 3,
+        source: InputJournalSource::PublicMempool,
+        kind: InputJournalRecordKind::WsText,
+        payload: mp_ws.into_bytes(),
+    });
+    let mp_rpc = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "result": {
+            "hash": format!("{h_rpc:#x}"),
+            "from": "0x1111111111111111111111111111111111111111",
+            "to": "0x3333333333333333333333333333333333333333",
+            "input": "0x12345678",
+            "value": "0x3e8",
+            "gas": "0x33450",
+            "maxFeePerGas": "0x5d21dba00",
+            "nonce": "0xb"
+        }
+    })
+    .to_string();
+    writer.try_record(InputJournalRecord {
+        mono_ns: 4_000_000,
+        wall_ms: base_wall_ms + 4,
+        source: InputJournalSource::PublicMempool,
+        kind: InputJournalRecordKind::RpcTxByHashJson,
+        payload: mp_rpc.into_bytes(),
+    });
+
+    // 3. MEV-Blocker raw WS text
+    let mb_ws = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "eth_subscription",
+        "params": {
+            "subscription": "0xmb1",
+            "result": {
+                "hash": format!("{h_mb:#x}"),
+                "txs": ["0x02f8"]
+            }
+        }
+    })
+    .to_string();
+    writer.try_record(InputJournalRecord {
+        mono_ns: 5_000_000,
+        wall_ms: base_wall_ms + 5,
+        source: InputJournalSource::MevBlocker,
+        kind: InputJournalRecordKind::WsText,
+        payload: mb_ws.into_bytes(),
+    });
+
+    // 4. Servo raw WS text (JSON-RPC `eth_subscription` notification)
+    let servo_ws = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "eth_subscription",
+        "params": {
+            "subscription": "0xsub_sv",
+            "result": {
+                "orderId": "servo-99",
+                "targetBlock": head_block + 1,
+                "txs": ["0x02f9"]
+            }
+        }
+    })
+    .to_string();
+    writer.try_record(InputJournalRecord {
+        mono_ns: 6_000_000,
+        wall_ms: base_wall_ms + 6,
+        source: InputJournalSource::Servo,
+        kind: InputJournalRecordKind::WsText,
+        payload: servo_ws.into_bytes(),
+    });
+
+    // 5. MEV-Share raw SSE frame
+    let ms_sse = format!(
+        "data: {{\"hash\":\"{h_ms:#x}\",\"logs\":[{{\"address\":\"0x4444444444444444444444444444444444444444\"}}]}}\n\n"
+    );
+    writer.try_record(InputJournalRecord {
+        mono_ns: 7_000_000,
+        wall_ms: base_wall_ms + 7,
+        source: InputJournalSource::MevShare,
+        kind: InputJournalRecordKind::SseChunk,
+        payload: ms_sse.into_bytes(),
+    });
+
+    writer
+        .flush_and_close()
+        .expect("flush_and_close AsyncInputJournalWriter");
+
+    // Feed `input-journal.zst` straight into `ReplayOrderflowFeed::from_input_journal`
+    // (driving the EXACT SAME live decoders & advancing shared `VirtualClock`).
+    let mut feed = ReplayOrderflowFeed::from_input_journal(
+        &journal_path,
+        ReplayOrderflowOptions {
+            timing_mode: ReplayTimingMode::Sequential,
+            ..ReplayOrderflowOptions::default()
+        }
+        .with_deterministic_clock(Arc::clone(&clock)),
+    )
+    .expect("open ReplayOrderflowFeed::from_input_journal");
 
     let mut replayed = Vec::new();
     while let Some(ev) = feed.next_event(clock.as_ref()).await {
@@ -2179,29 +2218,38 @@ async fn g03_shared_canonical_record_writer_telemetry_to_replay_reader_roundtrip
     }
     assert_eq!(
         replayed.len(),
-        5,
-        "all 5 written payload kinds must roundtrip losslessly through ReplayOrderflowFeed"
+        6,
+        "StateStream + PublicMempool(WS + RPC) + MevBlocker + Servo + MevShare must all roundtrip losslessly through InputJournal -> live decoders"
     );
     assert!(matches!(
         &replayed[0].payload,
-        OrderflowPayload::PublicMempool { tx_hash, raw_tx: r, .. } if *tx_hash == h_raw && *r == raw_tx
+        OrderflowPayload::StateStream(snap) if snap.stream_name == "bombora" && snap.target_block == Some(head_block + 1)
     ));
     assert!(matches!(
         &replayed[1].payload,
-        OrderflowPayload::SimulatedCall(s) if *s == sim_payload
+        OrderflowPayload::PublicMempool { tx_hash, .. } if *tx_hash == h_raw
     ));
     assert!(matches!(
         &replayed[2].payload,
-        OrderflowPayload::MevBlocker { tx_hash, hint_json } if *tx_hash == h_mb && *hint_json == mb_json
+        OrderflowPayload::SimulatedCall(s) if s.tx_hash == h_rpc && s.nonce == 11
     ));
     assert!(matches!(
         &replayed[3].payload,
-        OrderflowPayload::Servo { raw_payload, .. } if *raw_payload == servo_json
+        OrderflowPayload::MevBlocker { tx_hash, .. } if *tx_hash == h_mb
     ));
     assert!(matches!(
         &replayed[4].payload,
-        OrderflowPayload::MevShare { hint_hash, logs_json } if *hint_hash == h_ms && *logs_json == ms_logs
+        OrderflowPayload::Servo { order_id, target_block, .. } if order_id == "servo-99" && *target_block == head_block + 1
     ));
+    assert!(matches!(
+        &replayed[5].payload,
+        OrderflowPayload::MevShare { hint_hash, .. } if *hint_hash == h_ms
+    ));
+    assert_eq!(
+        clock.now_unix_ms(),
+        base_wall_ms + 7,
+        "deterministic VirtualClock must advance strictly to the final record wall_ms"
+    );
 
     let _ = fs::remove_dir_all(&run_dir);
 }

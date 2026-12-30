@@ -18,4 +18,3 @@ sha2.workspace = true
 
 [dev-dependencies]
 revm.workspace = true
-rusqlite.workspace = true

@@ -14,6 +14,7 @@ pub mod block_activity;
 pub mod continuation;
 pub mod coordinator;
 pub mod effective_mid;
+pub mod historical_rpc;
 pub mod rpc_utils;
 pub mod state_backend;
 pub mod v8_codec;
@@ -60,6 +61,10 @@ pub use effective_mid::{
     normalize_effective_entry_tokens, resolve_effective_amount_cascade,
     token_to_weth_references_from_rates, token_to_weth_u256_ratios, u256_to_bigint,
 };
+pub use historical_rpc::{
+    LoopbackRethHistoricalStateReader, DEFAULT_HISTORICAL_RPC_TIMEOUT,
+    DEFAULT_LOOPBACK_RETH_RPC_URL,
+};
 pub use rpc_utils::{
     ALCHEMY_DEFAULT_CU_RATE, AlchemyMethodCounter, AlchemyRpcMeter, AlchemyRpcMeterSnapshot,
     AlchemyWsEventKind, DEFAULT_RPC_GZIP_LEVEL, DEFAULT_RPC_GZIP_MAX_RATIO,
@@ -70,9 +75,9 @@ pub use rpc_utils::{
 };
 pub use state_backend::{
     classify_pricing_error_message, is_transient_mdbx_seqlock_error, parse_typed_infra_error,
-    LiveMdbxStateBackend, OfflineSqliteStateBackend, OfflineSqliteStateFixture, OverlayStateDb,
-    PinnedAccountState, PinnedCallCacheKey, PinnedRevmExecutor, PinnedSingleLegQuote,
-    PinnedStateProvider, PoolStateCache, PricingErrorClass, PricingStateError,
+    LiveMdbxStateBackend, OverlayStateDb, PinnedAccountState, PinnedCallCacheKey,
+    PinnedRevmExecutor, PinnedSingleLegQuote, PinnedStateProvider, PoolStateCache,
+    PricingErrorClass, PricingStateError,
 };
 pub use v8_codec::{
     ContinuationFileRoundtripSummary, V8_WIRE_VERSION_15, V8_WIRE_VERSION_TAG, V8Graph, V8Object,

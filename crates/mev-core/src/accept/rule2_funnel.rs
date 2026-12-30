@@ -10,10 +10,10 @@
 //!      must traverse the target edge's own `poolKey` (with Hard Veto `rescuable-multihop-conflict`).
 //!   4. `partial-fill-shallow-depth`: unquoted startup observation with `status == "success"`
 //!      spending `< 99%` (`is_partial_fill_quote_u256`).
-//! - **Ruler 2 (Exclusions Cache + On-Chain Objective Universal Checks on `OfflineSqliteStateBackend`)**:
+//! - **Ruler 2 (Exclusions Cache + On-Chain Objective Universal Checks on [`PinnedStateProvider`])**:
 //!   - Reads `exclusions-cache.json` (`quoted-edge-exclusions/v1`) and validates block age.
 //!   - Executes real pure-Rust universal objective checks (`eoa-only-target`,
-//!     `zero-pool-token-holding` via `balanceOf` / native ETH balance on `OfflineSqliteStateBackend`
+//!     `zero-pool-token-holding` via `balanceOf` / native ETH balance on [`PinnedStateProvider`]
 //!     with `mev-revm` on `BULK_POOL` per R-29, and live continuation startup/L0 rejection checks
 //!     for `disabled-for-run` / `simRejectPools` verified on-chain).
 //! - **Ruler 3 (Partial Dry-Run Unchanged Sealed Reconciliation)**:
@@ -40,7 +40,7 @@ use crate::pricing::effective_mid::{
     CANONICAL_MAINNET_WETH_ADDR, is_partial_fill_quote_u256,
 };
 use crate::pricing::state_backend::{
-    OfflineSqliteStateFixture, PinnedRevmExecutor, PinnedStateProvider, PoolStateCache,
+    PinnedRevmExecutor, PinnedStateProvider, PoolStateCache,
 };
 use crate::ready::canonical::format_addr_lower;
 use crate::ready::SqlPriceEdge;
@@ -665,11 +665,10 @@ pub struct Rule2FunnelReport {
     pub failed_count: usize,
 }
 
-/// On-chain objective pre-screen executed strictly inside `BULK_POOL` (R-29) against an
-/// `OfflineSqliteStateFixture` (0 Alchemy CU) for residual unquoted edges.
-fn probe_residual_edges_on_sqlite(
-    fixture: &Arc<OfflineSqliteStateFixture>,
-    anchor_block: u64,
+/// On-chain objective pre-screen executed strictly inside `BULK_POOL` (R-29) against a
+/// [`PinnedStateProvider`] (0 Alchemy CU) for residual unquoted edges.
+fn probe_residual_edges_on_state_provider(
+    provider: &Arc<dyn PinnedStateProvider>,
     residual_edges: &[&SqlPriceEdge],
     continuation: &OfflineContinuationSnapshot,
     clock: &dyn RuntimeClock,
@@ -677,13 +676,6 @@ fn probe_residual_edges_on_sqlite(
     if residual_edges.is_empty() {
         return HashMap::new();
     }
-    let pinned_block = anchor_block.max(fixture.base_block());
-    // Probe block: clamp to fixture header availability (try anchor_block, else base_block).
-    let target_block = if fixture.block_header(pinned_block).is_ok() {
-        pinned_block
-    } else {
-        fixture.base_block()
-    };
 
     // Execute all state/REVM probes on `BULK_POOL` (never Tokio I/O thread, R-29).
     let edges_owned: Vec<(String, Address, Address, bool, bool)> = residual_edges
@@ -702,10 +694,9 @@ fn probe_residual_edges_on_sqlite(
         .collect();
 
     let _now_ms = clock.now_unix_ms();
-    let fixture_cloned = Arc::clone(fixture);
+    let pinned = Arc::clone(provider);
 
     shared_bulk_pool().install(move || {
-        let pinned = fixture_cloned.pin_block(target_block);
         let cache = Arc::new(PoolStateCache::new(B256::ZERO, 16_384));
         let vm = PinnedRevmExecutor::new(Arc::clone(&cache));
         let mut code_present_memo: HashMap<Address, bool> = HashMap::new();
@@ -772,7 +763,7 @@ pub fn evaluate_rule2_quoted_edge_funnel(
     sql_edges: &[SqlPriceEdge],
     continuation: &OfflineContinuationSnapshot,
     exclusions: &QuotedEdgeExclusionStore,
-    state_fixture: Option<&Arc<OfflineSqliteStateFixture>>,
+    state_provider: Option<&Arc<dyn PinnedStateProvider>>,
     sealed_receipt_json: Option<&Value>,
     claim_gate2_summary: Option<(usize, usize, f64, bool)>,
     clock: &dyn RuntimeClock,
@@ -823,18 +814,17 @@ pub fn evaluate_rule2_quoted_edge_funnel(
         }
     }
 
-    // Ruler 2b: Universal on-chain objective checks on `OfflineSqliteStateBackend` (BULK_POOL).
+    // Ruler 2b: Universal on-chain objective checks on optional `PinnedStateProvider` (BULK_POOL).
     let universal_checks_total = residual_for_onchain.len();
-    let onchain_excluded = if let Some(fixture) = state_fixture {
-        probe_residual_edges_on_sqlite(
-            fixture,
-            anchor_block,
+    let onchain_excluded = if let Some(provider) = state_provider {
+        probe_residual_edges_on_state_provider(
+            provider,
             &residual_for_onchain,
             continuation,
             clock,
         )
     } else {
-        // Still classify continuation-recorded `disabled-for-run` / `quote-failed` + explicit reject entries even without SQLite.
+        // Still classify continuation-recorded `disabled-for-run` / `quote-failed` + explicit reject entries even without a live state provider.
         let mut out = HashMap::new();
         for edge in &residual_for_onchain {
             let id = &edge.candidate_instance_key;
@@ -957,7 +947,7 @@ pub fn evaluate_rule2_quoted_edge_funnel(
                 gap += 1;
                 let cat = if graph.rescuable_multihop_conflict.contains(id) {
                     "rescuable-multihop-conflict"
-                } else if state_fixture.is_some() {
+                } else if state_provider.is_some() {
                     "external-call-revert"
                 } else {
                     "unverified-no-rpc"

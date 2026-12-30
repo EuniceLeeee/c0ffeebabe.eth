@@ -1,4 +1,4 @@
-//! Rule 3 (Witness Replay via `mev-revm` + `mev-selector-vm` + Offline SQLite / Recent Reth)
+//! Rule 3 (Witness Replay via `mev-revm` + `mev-selector-vm` + Pinned State / Recent Reth)
 //! (`#![forbid(unsafe_code)]`).
 //!
 //! Pure-Rust port of:
@@ -39,9 +39,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::pricing::rpc_utils::is_loopback_rpc_url;
-use crate::pricing::state_backend::{
-    OfflineSqliteStateFixture, PinnedRevmExecutor, PoolStateCache,
-};
+use crate::pricing::state_backend::{PinnedRevmExecutor, PinnedStateProvider, PoolStateCache};
 use crate::ready::canonical::format_addr_lower;
 
 use super::claims::CLAIM_ACCEPTANCE_SCHEMA_VERSION;
@@ -846,7 +844,7 @@ pub fn probe_local_reth_head_readonly(rpc_url: &str) -> Result<Option<u64>, Stri
 fn replay_one_in_window_case(
     case: &InWindowWitnessCase,
     catalog: &SelectorNativeCatalog,
-    fixture: &Arc<OfflineSqliteStateFixture>,
+    pinned: &Arc<dyn PinnedStateProvider>,
     executor: Address,
     clock: &dyn RuntimeClock,
 ) -> Result<InWindowWitnessResult, String> {
@@ -888,12 +886,11 @@ fn replay_one_in_window_case(
         "BULK_POOL"
     };
     let run_fn = || -> Result<InWindowWitnessResult, String> {
-        let pinned = fixture.pin_block(case.block_number);
         let cache = Arc::new(PoolStateCache::new(B256::ZERO, 16_384));
         let vm = PinnedRevmExecutor::new(Arc::clone(&cache));
         let quote = vm
             .quote_single_leg_botvm(
-                &pinned,
+                pinned,
                 executor,
                 None,
                 case.token_in,
@@ -960,25 +957,18 @@ pub fn evaluate_rule3_witness_replay(
     witness_store: Option<&WitnessSourceStore>,
     backrun_cache: Option<&BackrunReplayCache>,
     sealed_receipt_json: Option<&Value>,
-    package_b_fixture: Option<&Arc<OfflineSqliteStateFixture>>,
-    recent_100b_fixture: Option<&Arc<OfflineSqliteStateFixture>>,
+    state_providers: &[Arc<dyn PinnedStateProvider>],
     local_reth_rpc_url: Option<&str>,
     extra_in_window_cases: &[InWindowWitnessCase],
     clock: &dyn RuntimeClock,
 ) -> Result<Rule3WitnessReport, String> {
     let mut available_windows = Vec::new();
-    if let Some(pkg_b) = package_b_fixture {
+    for provider in state_providers {
+        let blk = provider.block_number();
         available_windows.push(ReplayStateWindow {
-            label: "package-b-state-fixture".to_string(),
-            from_block: pkg_b.base_block(),
-            to_block: pkg_b.base_block().saturating_add(104),
-        });
-    }
-    if let Some(rec_100b) = recent_100b_fixture {
-        available_windows.push(ReplayStateWindow {
-            label: "recent-100b-logs-fixture".to_string(),
-            from_block: rec_100b.base_block(),
-            to_block: rec_100b.base_block().saturating_add(100),
+            label: format!("pinned-state-block-{blk}"),
+            from_block: blk,
+            to_block: blk,
         });
     }
     let recent_reth_head_block = if let Some(url) = local_reth_rpc_url {
@@ -1044,23 +1034,15 @@ pub fn evaluate_rule3_witness_replay(
     let mut in_window_exact_0_wei_count = 0usize;
     let mut in_window_failed_count = 0usize;
 
-    if package_b_fixture.is_some() || recent_100b_fixture.is_some() {
+    if !state_providers.is_empty() {
         for case in &cases {
-            let target_fixture = package_b_fixture
-                .filter(|&fix| {
-                    case.block_number >= fix.base_block()
-                        && case.block_number <= fix.base_block().saturating_add(104)
-                })
-                .or_else(|| {
-                    recent_100b_fixture.filter(|&rec| {
-                        case.block_number >= rec.base_block()
-                            && case.block_number <= rec.base_block().saturating_add(100)
-                    })
-                });
-            let Some(tf) = target_fixture else {
+            let Some(provider) = state_providers
+                .iter()
+                .find(|p| p.block_number() == case.block_number)
+            else {
                 continue;
             };
-            let res = replay_one_in_window_case(case, catalog, tf, executor, clock)?;
+            let res = replay_one_in_window_case(case, catalog, provider, executor, clock)?;
             if res.status == WitnessReplayStatus::ExactMatch0Wei {
                 in_window_exact_0_wei_count += 1;
             } else {

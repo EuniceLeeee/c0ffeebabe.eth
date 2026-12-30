@@ -9,12 +9,21 @@
 #![forbid(unsafe_code)]
 
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mev_contracts::{RuntimeClock, SystemClock, HARNESS_OWNED_ARTIFACTS, SEARCHER_OWNED_ARTIFACTS};
+use alloy_primitives::B256;
+use mev_contracts::{
+    AsyncInputJournalWriter, InputJournalHeader, InputJournalReader, InputJournalRecord,
+    InputJournalRecordKind, InputJournalSource, RuntimeClock, SystemClock,
+    HARNESS_OWNED_ARTIFACTS, INPUT_JOURNAL_FILENAME,
+};
 use mev_core::telemetry::verify_run_artifacts_manifest;
 
 const STAGE0_ACCEPTANCE_PKG: &str =
@@ -178,14 +187,26 @@ fn all_three_entrypoints_boot_stage0_sealed_acceptance_and_emit_unified_telemetr
         );
         assert_eq!(lines.last().and_then(|v| v["clean"].as_bool()), Some(true));
 
-        let receipt: serde_json::Value = serde_json::from_str(
-            &fs::read_to_string(dir.join("orderflow-journal-close-receipt.json"))
-                .expect("read receipt"),
-        )
-        .expect("parse receipt");
-        assert_eq!(receipt["schema"], "orderflow-journal-close-receipt/v1");
-        assert_eq!(receipt["clean"], true);
-        assert_eq!(receipt["recordsQueued"], receipt["recordsWritten"]);
+        // Cut 1 Item 1: legacy `orderflow-journal/` `.bin` & close-receipt are NO LONGER written
+        // as replay inputs; Live writes `<run_dir>/input-journal.zst` instead!
+        assert!(
+            !dir.join("orderflow-journal").exists(),
+            "mode={mode} should not emit legacy orderflow-journal/"
+        );
+        assert!(
+            !dir.join("orderflow-journal-close-receipt.json").exists(),
+            "mode={mode} should not emit legacy orderflow-journal-close-receipt.json"
+        );
+        if mode == "live" {
+            let ij_path = dir.join(INPUT_JOURNAL_FILENAME);
+            assert!(
+                ij_path.is_file(),
+                "live mode must emit {INPUT_JOURNAL_FILENAME}"
+            );
+            let peek = InputJournalReader::peek_metadata(&ij_path)
+                .expect("live input-journal.zst must verify cleanly");
+            assert_eq!(peek.header.chain_id, 1);
+        }
         assert!(dir.join("effective-mid-progress.json").exists());
         assert!(!dir.join("routes.jsonl.lock").exists());
 
@@ -322,7 +343,8 @@ fn fail_closed_cli_and_env_rejects_unsafe_or_missing_critical_switches() {
         .expect("run live --broadcast");
     assert!(!out2.status.success());
 
-    // 3. `replay --replay-mode production --disable-selectors 0x48c89491` must fail closed
+    // 3. Legacy/unwired replay flags (`--replay-mode`, `--tape-dir`, `--disable-selectors`) and
+    //    `replay` without `--input-journal` must fail fast!
     let out3 = Command::new(bin_path())
         .env_remove("SEARCHER_DRY_RUN")
         .args([
@@ -331,12 +353,33 @@ fn fail_closed_cli_and_env_rejects_unsafe_or_missing_critical_switches() {
             "production",
             "--disable-selectors",
             "0x48c89491",
-            "--run-dir",
+            "--out-dir",
         ])
         .arg(&dir)
         .output()
-        .expect("run replay production with diagnostic override");
+        .expect("run replay with removed legacy flags");
     assert!(!out3.status.success());
+
+    let out3b = Command::new(bin_path())
+        .env_remove("SEARCHER_DRY_RUN")
+        .args(["replay", "--tape-dir"])
+        .arg(&dir)
+        .output()
+        .expect("run replay with removed --tape-dir");
+    assert!(!out3b.status.success());
+
+    let out3c = Command::new(bin_path())
+        .env_remove("SEARCHER_DRY_RUN")
+        .args(["replay", "--out-dir"])
+        .arg(&dir)
+        .output()
+        .expect("run replay without --input-journal");
+    assert!(!out3c.status.success());
+    assert!(
+        String::from_utf8_lossy(&out3c.stderr).contains("--input-journal"),
+        "stderr={}",
+        String::from_utf8_lossy(&out3c.stderr)
+    );
 
     // 4. `accept --selector invalid` must fail closed
     let out4 = Command::new(bin_path())
@@ -717,10 +760,15 @@ fn stage0_cli_accept_json_positive_and_enforce_active_missing_prior_fails_closed
         "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-b-dryrun/price-continuation";
     const PACKAGE_A3_DIR: &str =
         "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-a-accept-protocols";
-    const PACKAGE_B_STATE_DIR: &str =
-        "/mnt/reth/golden-stage0-state/r20261225-729c7db1/package-b-state-fixture";
     const RECENT_100B_LOGS_DIR: &str =
         "/mnt/reth/golden-stage0-state/r20261225-729c7db1/recent-100b-logs-fixture";
+
+    if !Path::new(RECENT_100B_LOGS_DIR).is_dir() {
+        eprintln!(
+            "SKIP stage0_cli_accept_json_positive_and_enforce_active_missing_prior_fails_closed: external Stage 0 fixture '{RECENT_100B_LOGS_DIR}' not present on host"
+        );
+        return;
+    }
 
     let dir = unique_temp_dir("cli_accept_pos_neg");
 
@@ -762,8 +810,6 @@ fn stage0_cli_accept_json_positive_and_enforce_active_missing_prior_fails_closed
             STAGE0_ACCEPTANCE_PKG,
             "--seed-continuation-dir",
             STAGE0_CONT_DIR,
-            "--package-b-state-fixture",
-            PACKAGE_B_STATE_DIR,
             "--recent-100b-logs-fixture",
             RECENT_100B_LOGS_DIR,
             "--acceptance-root",
@@ -813,8 +859,6 @@ fn stage0_cli_accept_json_positive_and_enforce_active_missing_prior_fails_closed
             STAGE0_ACCEPTANCE_PKG,
             "--seed-continuation-dir",
             STAGE0_CONT_DIR,
-            "--package-b-state-fixture",
-            PACKAGE_B_STATE_DIR,
             "--recent-100b-logs-fixture",
             RECENT_100B_LOGS_DIR,
             "--acceptance-root",
@@ -852,8 +896,6 @@ fn stage0_cli_accept_json_positive_and_enforce_active_missing_prior_fails_closed
             STAGE0_ACCEPTANCE_PKG,
             "--seed-continuation-dir",
             STAGE0_CONT_DIR,
-            "--package-b-state-fixture",
-            PACKAGE_B_STATE_DIR,
             "--recent-100b-logs-fixture",
             RECENT_100B_LOGS_DIR,
             "--acceptance-root",
@@ -880,24 +922,220 @@ fn stage0_cli_accept_json_positive_and_enforce_active_missing_prior_fails_closed
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn spawn_mock_loopback_reth_rpc(
+    headers_by_num: Vec<(u64, B256, B256, u64)>,
+) -> (String, Arc<AtomicBool>, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback mock Reth RPC");
+    let addr = listener.local_addr().expect("local_addr");
+    listener
+        .set_nonblocking(true)
+        .expect("set_nonblocking loopback listener");
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+
+    let handle = thread::spawn(move || {
+        let format_header = |num: u64, hash: B256, parent: B256, ts: u64| {
+            serde_json::json!({
+                "number": format!("0x{num:x}"),
+                "hash": format!("{hash:#x}"),
+                "parentHash": format!("{parent:#x}"),
+                "timestamp": format!("0x{ts:x}"),
+                "baseFeePerGas": "0x2540be400",
+                "gasLimit": "0x2255100",
+                "gasUsed": "0x112a880"
+            })
+        };
+        let handle_one = |req: &serde_json::Value| -> serde_json::Value {
+            let id = req.get("id").cloned().unwrap_or(serde_json::json!(1));
+            let method = req.get("method").and_then(serde_json::Value::as_str).unwrap_or("");
+            let params = req.get("params").and_then(serde_json::Value::as_array);
+            let result = match method {
+                "eth_getBlockByHash" => {
+                    let want = params
+                        .and_then(|p| p.first())
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("")
+                        .to_ascii_lowercase();
+                    headers_by_num
+                        .iter()
+                        .find(|(_, h, _, _)| format!("{h:#x}") == want)
+                        .map(|(n, h, p, ts)| format_header(*n, *h, *p, *ts))
+                        .unwrap_or(serde_json::Value::Null)
+                }
+                "eth_getBlockByNumber" => {
+                    let tag = params
+                        .and_then(|p| p.first())
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("latest");
+                    let found = if tag == "latest" {
+                        headers_by_num.last()
+                    } else if let Some(hex_num) = tag.strip_prefix("0x") {
+                        u64::from_str_radix(hex_num, 16)
+                            .ok()
+                            .and_then(|want| headers_by_num.iter().find(|(n, _, _, _)| *n == want))
+                    } else {
+                        None
+                    };
+                    found
+                        .map(|(n, h, p, ts)| format_header(*n, *h, *p, *ts))
+                        .unwrap_or(serde_json::Value::Null)
+                }
+                "eth_getCode" => serde_json::json!("0x"),
+                "eth_getLogs" => serde_json::json!([]),
+                "eth_getBalance" | "eth_getTransactionCount" => serde_json::json!("0x0"),
+                "eth_getStorageAt" => serde_json::json!(format!("0x{}", "0".repeat(64))),
+                _ => serde_json::Value::Null,
+            };
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result})
+        };
+
+        while !stop_bg.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_nonblocking(false);
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_len = 0usize;
+                    while let Ok(n) = stream.read(&mut chunk) {
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if header_end.is_none() {
+                            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                                for line in hdr_str.lines() {
+                                    if let Some((k, v)) = line.split_once(':') {
+                                        if k.trim().eq_ignore_ascii_case("content-length") {
+                                            content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                        }
+                                    }
+                                }
+                                header_end = Some(pos + 4);
+                            }
+                        }
+                        if let Some(start) = header_end {
+                            if buf.len() >= start + content_len {
+                                break;
+                            }
+                        }
+                    }
+                    let body = header_end
+                        .map(|s| &buf[s..buf.len().min(s + content_len)])
+                        .unwrap_or(&[]);
+                    let resp_val = match serde_json::from_slice::<serde_json::Value>(body) {
+                        Ok(serde_json::Value::Array(arr)) => {
+                            serde_json::Value::Array(arr.iter().map(handle_one).collect())
+                        }
+                        Ok(single) => handle_one(&single),
+                        Err(_) => serde_json::json!({"jsonrpc": "2.0", "id": 1, "result": null}),
+                    };
+                    let resp_body = serde_json::to_vec(&resp_val).unwrap_or_default();
+                    let http = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        resp_body.len()
+                    );
+                    let _ = stream.write_all(http.as_bytes());
+                    let _ = stream.write_all(&resp_body);
+                    let _ = stream.flush();
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    (format!("http://127.0.0.1:{}", addr.port()), stop, handle)
+}
+
 #[test]
 fn wave_r4_replay_writes_all_eight_owned_artifacts_gap_report_and_verified_manifest_and_broadcast_gates() {
-    const STAGE0_CONT_DIR: &str =
-        "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-b-dryrun/price-continuation";
-    const STAGE0_DRYRUN_DIR: &str =
-        "/opt/mev-cloud/golden-stage0/r20261225-729c7db1/package-b-dryrun";
-    const PACKAGE_B_STATE_DIR: &str =
-        "/mnt/reth/golden-stage0-state/r20261225-729c7db1/package-b-state-fixture";
+    let fixture_dir = unique_temp_dir("cut1_replay_journal_src");
+    let journal_path = fixture_dir.join(INPUT_JOURNAL_FILENAME);
+    let base_wall_ms: u64 = 1_766_620_000_000;
+    let base_ts_sec: u64 = base_wall_ms / 1_000;
 
-    assert!(Path::new(STAGE0_ACCEPTANCE_PKG).is_dir());
-    assert!(Path::new(STAGE0_CONT_DIR).is_dir());
-    assert!(Path::new(PACKAGE_B_STATE_DIR).is_dir());
+    let h0 = B256::repeat_byte(0x10);
+    let h1 = B256::repeat_byte(0x11);
+    let h2 = B256::repeat_byte(0x12);
+    let h3 = B256::repeat_byte(0x13);
+    let headers = vec![
+        (26_708_682u64, h0, B256::repeat_byte(0x09), base_ts_sec),
+        (26_708_683u64, h1, h0, base_ts_sec + 12),
+        (26_708_684u64, h2, h1, base_ts_sec + 24),
+        (26_708_685u64, h3, h2, base_ts_sec + 36),
+    ];
+    let (rpc_url, stop_rpc, rpc_handle) = spawn_mock_loopback_reth_rpc(headers);
 
-    // 1. Offline Wave R4 `mev-searcher replay --mode sequential|wall-1x` + `--emit-gap-report` +
-    //    `--emit-wide-cap-recall`: writes ALL 8 owned artifacts + `gap-report-v2.json` +
-    //    `wide-cap-2000-recall.json` + `run-artifacts-manifest.json` while leaving all 7
+    let writer = AsyncInputJournalWriter::open_default(
+        &journal_path,
+        InputJournalHeader::new(
+            "cut1-cli-replay-src",
+            1,
+            "cut1-test",
+            "0".repeat(64),
+            "1".repeat(64),
+            "2".repeat(64),
+            base_wall_ms,
+            &[],
+            Vec::new(),
+        ),
+    )
+    .expect("open source InputJournal");
+    writer.try_record(InputJournalRecord {
+        mono_ns: 100_000_000,
+        wall_ms: base_wall_ms + 100,
+        source: InputJournalSource::BlockHeadArrival,
+        kind: InputJournalRecordKind::HeadArrival {
+            block_number: 26_708_683,
+            block_hash: h1,
+            parent_hash: h0,
+            timestamp: base_ts_sec + 12,
+        },
+        payload: Vec::new(),
+    });
+    writer.try_record(InputJournalRecord {
+        mono_ns: 200_000_000,
+        wall_ms: base_wall_ms + 200,
+        source: InputJournalSource::MevShare,
+        kind: InputJournalRecordKind::SseChunk,
+        payload: b"data: {\"hash\":\"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\"logs\":[]}\n\n"
+            .to_vec(),
+    });
+    writer.try_record(InputJournalRecord {
+        mono_ns: 300_000_000,
+        wall_ms: base_wall_ms + 300,
+        source: InputJournalSource::BlockHeadArrival,
+        kind: InputJournalRecordKind::HeadArrival {
+            block_number: 26_708_684,
+            block_hash: h2,
+            parent_hash: h1,
+            timestamp: base_ts_sec + 24,
+        },
+        payload: Vec::new(),
+    });
+    writer.try_record(InputJournalRecord {
+        mono_ns: 500_000_000,
+        wall_ms: base_wall_ms + 500,
+        source: InputJournalSource::BlockHeadArrival,
+        kind: InputJournalRecordKind::HeadArrival {
+            block_number: 26_708_685,
+            block_hash: h3,
+            parent_hash: h2,
+            timestamp: base_ts_sec + 36,
+        },
+        payload: Vec::new(),
+    });
+    writer.flush_and_close().expect("close source InputJournal");
+
+    // 1. Cut-1 `mev-searcher replay --input-journal <J> --mode deterministic|wall-1x`
+    //    writes unified telemetry + verified `run-artifacts-manifest.json` while leaving all 7
     //    harness-owned sentinels untouched!
-    for mode in ["sequential", "wall-1x"] {
+    for mode in ["deterministic", "wall-1x"] {
         let dir = unique_temp_dir(&format!("w4_replay_{mode}"));
         seed_harness_sentinels(&dir);
 
@@ -909,26 +1147,18 @@ fn wave_r4_replay_writes_all_eight_owned_artifacts_gap_report_and_verified_manif
                 "replay",
                 "--mode",
                 mode,
-                "--ready-dir",
-                STAGE0_ACCEPTANCE_PKG,
-                "--expected-release-sha256",
-                STAGE0_EXPECTED_RELEASE_SHA256,
-                "--replay-frames-dir",
-                STAGE0_DRYRUN_DIR,
-                "--orderflow-journal-dir",
-                &format!("{STAGE0_DRYRUN_DIR}/orderflow-journal"),
-                "--package-b-state-fixture",
-                PACKAGE_B_STATE_DIR,
-                "--seed-continuation-dir",
-                STAGE0_CONT_DIR,
+                "--input-journal",
+            ])
+            .arg(&journal_path)
+            .args([
+                "--reth-rpc-url",
+                &rpc_url,
                 "--from-block",
                 "26708683",
                 "--to-block",
                 "26708685",
-                "--emit-gap-report",
-                "--emit-wide-cap-recall",
                 "--json",
-                "--run-dir",
+                "--out-dir",
             ])
             .arg(&dir)
             .output()
@@ -945,21 +1175,27 @@ fn wave_r4_replay_writes_all_eight_owned_artifacts_gap_report_and_verified_manif
         assert_eq!(summary["mode"], "replay");
         assert_eq!(summary["dryRun"], true);
         assert_eq!(summary["blockEvents"], 3);
+        assert_eq!(summary["sharedHistoricalRpcActive"], true);
         assert_eq!(summary["shutdownPhases"], 5);
         assert_eq!(summary["hadGap"], false);
         assert_eq!(summary["manifestWritten"], true);
-        assert_eq!(summary["gapReportWritten"], true);
 
-        // ALL 8 Stage 6.5.4 owned artifacts MUST exist on disk!
-        for rel in SEARCHER_OWNED_ARTIFACTS {
+        // Required output artifacts MUST exist on disk (and legacy orderflow-journal MUST NOT)!
+        for rel in [
+            "live.log",
+            "state-stream-frames.jsonl",
+            "flight-recorder/index.sqlite",
+            "effective-mid-progress.json",
+            "routes.jsonl",
+            "state-stream-shadow.jsonl",
+            "run-artifacts-manifest.json",
+        ] {
             assert!(
                 dir.join(rel).exists(),
                 "replay mode={mode} missing owned artifact '{rel}'"
             );
         }
-        assert!(dir.join("gap-report-v2.json").is_file());
-        assert!(dir.join("wide-cap-2000-recall.json").is_file());
-        assert!(dir.join("run-artifacts-manifest.json").is_file());
+        assert!(!dir.join("orderflow-journal").exists());
         assert!(!dir.join("routes.jsonl.lock").exists());
 
         // Manifest MUST verify cleanly fail-closed!
@@ -967,10 +1203,6 @@ fn wave_r4_replay_writes_all_eight_owned_artifacts_gap_report_and_verified_manif
             .expect("replay run-artifacts-manifest.json must verify cleanly");
         assert!(!manifest.had_gap);
         assert!(manifest.orderflow_journal.clean);
-        assert!(manifest.required_artifacts.contains(&"gap-report-v2.json".to_string()));
-        assert!(manifest
-            .required_artifacts
-            .contains(&"wide-cap-2000-recall.json".to_string()));
 
         // Negative tamper check: deleting `flight-recorder/index.sqlite` fails verification!
         fs::remove_file(dir.join("flight-recorder/index.sqlite")).expect("delete sqlite");
@@ -982,6 +1214,10 @@ fn wave_r4_replay_writes_all_eight_owned_artifacts_gap_report_and_verified_manif
         assert_harness_sentinels_untouched(&dir);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    stop_rpc.store(true, Ordering::Release);
+    let _ = rpc_handle.join();
+    let _ = fs::remove_dir_all(&fixture_dir);
 
     // 2. Subprocess Stage 6.5 `live --broadcast` fail-closed checks (NEVER touches network!)
     let bc_dir = unique_temp_dir("w4_broadcast_neg");

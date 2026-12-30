@@ -18,8 +18,8 @@ use std::time::Duration;
 use alloy_primitives::{Address, B256};
 use futures_util::{SinkExt, StreamExt};
 use mev_contracts::{
-    BoxFuture, HotPoolTier, OrderflowEvent, OrderflowFeed, OrderflowPayload, OrderflowStreamKind,
-    RuntimeClock,
+    AsyncInputJournalWriter, BoxFuture, HotPoolTier, InputJournalRecordKind, InputJournalSource,
+    OrderflowEvent, OrderflowFeed, OrderflowPayload, OrderflowStreamKind, RuntimeClock,
 };
 use mev_core::touch::ClaimTouchBindingsTable;
 use serde_json::{json, Value};
@@ -53,7 +53,7 @@ pub struct ClaimTargetRegistration {
 }
 
 /// Configuration for [`ClaimOrderflowFeed`].
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ClaimFeedConfig {
     pub registrations: Vec<ClaimTargetRegistration>,
     /// Optional WS endpoint (`ws://`/`wss://`) for live log/head-driven claim triggers.
@@ -66,6 +66,24 @@ pub struct ClaimFeedConfig {
     pub reconnect_max_ms: u64,
     pub handshake_timeout_ms: u64,
     pub custom_tls_ca_pem: Option<String>,
+    /// Optional non-blocking raw-wire `InputJournal` writer tapped BEFORE decoding.
+    pub input_journal: Option<Arc<AsyncInputJournalWriter>>,
+}
+
+impl std::fmt::Debug for ClaimFeedConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ClaimFeedConfig")
+            .field("registrations_len", &self.registrations.len())
+            .field("ws_url", &self.ws_url)
+            .field("emit_all_on_empty_touches", &self.emit_all_on_empty_touches)
+            .field("high_watermark", &self.high_watermark)
+            .field("reconnect_base_ms", &self.reconnect_base_ms)
+            .field("reconnect_max_ms", &self.reconnect_max_ms)
+            .field("handshake_timeout_ms", &self.handshake_timeout_ms)
+            .field("has_custom_tls_ca_pem", &self.custom_tls_ca_pem.is_some())
+            .field("has_input_journal", &self.input_journal.is_some())
+            .finish()
+    }
 }
 
 impl Default for ClaimFeedConfig {
@@ -79,7 +97,15 @@ impl Default for ClaimFeedConfig {
             reconnect_max_ms: DEFAULT_RECONNECT_MAX_MS,
             handshake_timeout_ms: DEFAULT_HANDSHAKE_TIMEOUT_MS,
             custom_tls_ca_pem: None,
+            input_journal: None,
         }
+    }
+}
+
+impl ClaimFeedConfig {
+    pub fn with_input_journal(mut self, writer: Arc<AsyncInputJournalWriter>) -> Self {
+        self.input_journal = Some(writer);
+        self
     }
 }
 
@@ -180,6 +206,7 @@ struct ActiveClaimToken {
 
 struct ClaimShared {
     clock: Arc<dyn RuntimeClock>,
+    input_journal: Option<Arc<AsyncInputJournalWriter>>,
     index: ClaimIndex,
     emit_all_on_empty_touches: bool,
     high_watermark: usize,
@@ -592,6 +619,7 @@ impl ClaimOrderflowFeed {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let shared = Arc::new(ClaimShared {
             clock,
+            input_journal: config.input_journal.clone(),
             index,
             emit_all_on_empty_touches: config.emit_all_on_empty_touches,
             high_watermark,
@@ -658,6 +686,29 @@ impl ClaimOrderflowFeed {
 
     pub fn metrics(&self) -> ClaimFeedMetrics {
         self.shared.metrics()
+    }
+
+    /// Records a WS connection/reconnection lifecycle transition (shared by live WS & replay).
+    pub fn on_connect(&self) -> u64 {
+        let epoch = self.shared.connection_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        self.shared.ws_connected.store(true, Ordering::Release);
+        epoch
+    }
+
+    /// Records a WS disconnection lifecycle transition (shared by live WS & replay).
+    pub fn on_disconnect(&self) {
+        self.shared.ws_connected.store(false, Ordering::Release);
+    }
+
+    /// Directly ingests a raw Claim WS logs message through the exact live decoder
+    /// with an explicit `received_at_ms` timestamp (no wall-clock reads).
+    pub fn ingest_raw_ws_text(&self, text: &str, received_at_ms: u64) -> usize {
+        decode_claim_ws_message(&self.shared, text, None, received_at_ms)
+    }
+
+    /// Non-blockingly pops the next queued Claim `OrderflowEvent` without starting background tasks.
+    pub fn try_pop_event(&self) -> Option<OrderflowEvent> {
+        self.shared.try_pop()
     }
 
     /// Spawns optional WS log/head trigger subscription task if `ws_url` is configured.
@@ -879,6 +930,14 @@ async fn run_claim_ws_loop(
         backoff_ms = base_backoff_ms;
         shared.connection_epoch.fetch_add(1, Ordering::AcqRel);
         shared.ws_connected.store(true, Ordering::Release);
+        if let Some(ref j) = shared.input_journal {
+            let _ = j.record_now(
+                shared.clock.now_unix_ms(),
+                InputJournalSource::Claim,
+                InputJournalRecordKind::Connect,
+                Vec::new(),
+            );
+        }
 
         loop {
             tokio::select! {
@@ -888,6 +947,14 @@ async fn run_claim_ws_loop(
                         let _ = write.send(Message::Close(None)).await;
                         let _ = write.flush().await;
                         shared.ws_connected.store(false, Ordering::Release);
+                        if let Some(ref j) = shared.input_journal {
+                            let _ = j.record_now(
+                                shared.clock.now_unix_ms(),
+                                InputJournalSource::Claim,
+                                InputJournalRecordKind::Disconnect,
+                                Vec::new(),
+                            );
+                        }
                         return;
                     }
                 }
@@ -898,11 +965,29 @@ async fn run_claim_ws_loop(
                         }
                     }
                     Some(Ok(Message::Text(txt))) => {
-                        handle_claim_ws_message(&shared, txt.as_str(), &active_sub);
+                        let now_ms = shared.clock.now_unix_ms();
+                        if let Some(ref j) = shared.input_journal {
+                            let _ = j.record_now(
+                                now_ms,
+                                InputJournalSource::Claim,
+                                InputJournalRecordKind::WsText,
+                                txt.as_bytes().to_vec(),
+                            );
+                        }
+                        handle_claim_ws_message(&shared, txt.as_str(), &active_sub, now_ms);
                     }
                     Some(Ok(Message::Binary(bin))) => {
+                        let now_ms = shared.clock.now_unix_ms();
+                        if let Some(ref j) = shared.input_journal {
+                            let _ = j.record_now(
+                                now_ms,
+                                InputJournalSource::Claim,
+                                InputJournalRecordKind::WsBinary,
+                                bin.as_ref().to_vec(),
+                            );
+                        }
                         if let Ok(txt) = std::str::from_utf8(bin.as_ref()) {
-                            handle_claim_ws_message(&shared, txt, &active_sub);
+                            handle_claim_ws_message(&shared, txt, &active_sub, now_ms);
                         }
                     }
                     Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
@@ -912,6 +997,14 @@ async fn run_claim_ws_loop(
         }
 
         shared.ws_connected.store(false, Ordering::Release);
+        if let Some(ref j) = shared.input_journal {
+            let _ = j.record_now(
+                shared.clock.now_unix_ms(),
+                InputJournalSource::Claim,
+                InputJournalRecordKind::Disconnect,
+                Vec::new(),
+            );
+        }
         if *shutdown_rx.borrow() || shared.stopped.load(Ordering::Acquire) {
             return;
         }
@@ -922,29 +1015,45 @@ async fn run_claim_ws_loop(
     }
 }
 
-fn handle_claim_ws_message(shared: &ClaimShared, raw: &str, expected_sub: &str) {
+fn handle_claim_ws_message(
+    shared: &ClaimShared,
+    raw: &str,
+    expected_sub: &str,
+    received_at_ms: u64,
+) {
+    let _ = decode_claim_ws_message(shared, raw, Some(expected_sub), received_at_ms);
+}
+
+fn decode_claim_ws_message(
+    shared: &ClaimShared,
+    raw: &str,
+    expected_sub: Option<&str>,
+    received_at_ms: u64,
+) -> usize {
     let Ok(val) = serde_json::from_str::<Value>(raw) else {
-        return;
+        return 0;
     };
     let Some(obj) = val.as_object() else {
-        return;
+        return 0;
     };
     let result = if obj.get("method").and_then(Value::as_str) == Some("eth_subscription") {
         let Some(params) = obj.get("params").and_then(Value::as_object) else {
-            return;
+            return 0;
         };
-        if params.get("subscription").and_then(Value::as_str) != Some(expected_sub) {
-            return;
+        if let Some(expected) = expected_sub {
+            if params.get("subscription").and_then(Value::as_str) != Some(expected) {
+                return 0;
+            }
         }
         match params.get("result") {
             Some(r) => r,
-            None => return,
+            None => return 0,
         }
     } else {
         &val
     };
     let Some(res_obj) = result.as_object() else {
-        return;
+        return 0;
     };
 
     let block_number = res_obj
@@ -991,11 +1100,11 @@ fn handle_claim_ws_message(shared: &ClaimShared, raw: &str, expected_sub: &str) 
             log_index,
         });
         let _ = shared.revoke_by_log_or_block_hash(block_hash, log_id, target_block);
-        return;
+        return 0;
     }
 
     let Some(tb) = target_block else {
-        return;
+        return 0;
     };
 
     let mut addrs = Vec::new();
@@ -1015,7 +1124,6 @@ fn handle_claim_ws_message(shared: &ClaimShared, raw: &str, expected_sub: &str) 
             }
         }
     }
-    let now_ms = shared.clock.now_unix_ms();
     let event = ClaimLogTriggerEvent {
         block_number: if block_number > 0 {
             block_number
@@ -1029,7 +1137,7 @@ fn handle_claim_ws_message(shared: &ClaimShared, raw: &str, expected_sub: &str) 
         addresses: addrs,
         removed: false,
     };
-    let _ = shared.trigger_log_event(&event, now_ms);
+    shared.trigger_log_event(&event, received_at_ms)
 }
 
 fn value_to_u64_any(v: &Value) -> Option<u64> {

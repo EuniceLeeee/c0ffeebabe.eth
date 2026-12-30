@@ -3,8 +3,7 @@
 //! Emits exact single anchor block (`BlockEvent::NewHead` + `BlockEvent::EndOfStream`), loaded from:
 //! - Stage 0 `package-a-sealed-acceptance/` metadata (`acceptance/protocol-acceptance-receipt.json`,
 //!   cross-checked against `release.json` / `runtime-input/sql-live-input.json`)
-//! - Standalone header JSON file (e.g. `recent-100b-logs-fixture/parent-header.json`)
-//! - Offline Stage 0 SQLite fixture `headers` table via read-only `rusqlite`
+//! - Standalone header JSON file (e.g. `parent-header.json`)
 //! - Local Reth JSON-RPC (`http://127.0.0.1:8545`, loopback-enforced, **0 Alchemy CU**)
 //!
 //! Hard invariants:
@@ -21,7 +20,6 @@ use alloy_primitives::B256;
 use mev_contracts::{
     BlockEvent, BlockFeed, BlockFeedSource, BlockHeaderSummary, BoxFuture, RuntimeClock,
 };
-use rusqlite::{params, Connection, OpenFlags};
 use serde_json::Value;
 
 use crate::block_feed::header_parse::{
@@ -29,7 +27,6 @@ use crate::block_feed::header_parse::{
     scrub_endpoint_url, BlockFeedError,
 };
 use crate::block_feed::live::build_http_client;
-use crate::block_feed::replay::decode_sqlite_header_row;
 
 const DEFAULT_RETH_RPC_TIMEOUT_MS: u64 = 5_000;
 
@@ -208,123 +205,6 @@ impl AcceptBlockFeed {
         let val: Value = serde_json::from_str(&text)
             .map_err(|e| BlockFeedError::JsonParseError(format!("parse {} failed: {e}", p.display())))?;
         let header = parse_eth_header_value(&val)?;
-        Ok(Self::new(header))
-    }
-
-    /// Loads a specific anchor block header strictly read-only from an offline Stage 0 SQLite fixture.
-    pub fn from_sqlite_block(
-        db_path: impl AsRef<Path>,
-        block_number: u64,
-    ) -> Result<Self, BlockFeedError> {
-        let conn = Connection::open_with_flags(
-            db_path.as_ref(),
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|e| {
-            BlockFeedError::SqliteError(format!(
-                "open {} read-only failed: {e}",
-                db_path.as_ref().display()
-            ))
-        })?;
-
-        let bn_i64 = i64::try_from(block_number).map_err(|_| BlockFeedError::MissingBlock {
-            block_number,
-        })?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT block_number, block_hash, parent_hash, timestamp, base_fee_per_gas, gas_limit, header_json \
-                 FROM headers WHERE block_number = ?1 LIMIT 1",
-            )
-            .map_err(|e| BlockFeedError::SqliteError(format!("prepare sqlite anchor query: {e}")))?;
-
-        let row_opt = stmt
-            .query_row(params![bn_i64], |row| {
-                let bn: i64 = row.get(0)?;
-                let hash: String = row.get(1)?;
-                let parent: String = row.get(2)?;
-                let ts: i64 = row.get(3)?;
-                let base_fee: Option<String> = row.get(4)?;
-                let gas_limit: i64 = row.get(5)?;
-                let json_str: String = row.get(6)?;
-                Ok((bn, hash, parent, ts, base_fee, gas_limit, json_str))
-            });
-
-        let (bn, hash, parent, ts, base_fee, gas_limit, json_str) = match row_opt {
-            Ok(tuple) => tuple,
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
-                return Err(BlockFeedError::MissingBlock { block_number });
-            }
-            Err(e) => {
-                return Err(BlockFeedError::SqliteError(format!(
-                    "query sqlite anchor block {block_number} failed: {e}"
-                )));
-            }
-        };
-
-        let header = decode_sqlite_header_row(
-            bn,
-            &hash,
-            &parent,
-            ts,
-            base_fee.as_deref(),
-            gas_limit,
-            &json_str,
-        )?;
-        Ok(Self::new(header))
-    }
-
-    /// Loads the latest (highest `block_number`) anchor header read-only from an offline Stage 0 SQLite fixture.
-    pub fn from_sqlite_latest(db_path: impl AsRef<Path>) -> Result<Self, BlockFeedError> {
-        let conn = Connection::open_with_flags(
-            db_path.as_ref(),
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(|e| {
-            BlockFeedError::SqliteError(format!(
-                "open {} read-only failed: {e}",
-                db_path.as_ref().display()
-            ))
-        })?;
-
-        let mut stmt = conn
-            .prepare(
-                "SELECT block_number, block_hash, parent_hash, timestamp, base_fee_per_gas, gas_limit, header_json \
-                 FROM headers ORDER BY block_number DESC LIMIT 1",
-            )
-            .map_err(|e| BlockFeedError::SqliteError(format!("prepare latest anchor query: {e}")))?;
-
-        let row_opt = stmt.query_row([], |row| {
-            let bn: i64 = row.get(0)?;
-            let hash: String = row.get(1)?;
-            let parent: String = row.get(2)?;
-            let ts: i64 = row.get(3)?;
-            let base_fee: Option<String> = row.get(4)?;
-            let gas_limit: i64 = row.get(5)?;
-            let json_str: String = row.get(6)?;
-            Ok((bn, hash, parent, ts, base_fee, gas_limit, json_str))
-        });
-
-        let (bn, hash, parent, ts, base_fee, gas_limit, json_str) = match row_opt {
-            Ok(tuple) => tuple,
-            Err(rusqlite::Error::QueryReturnedNoRows) => {
-                return Err(BlockFeedError::MissingBlock { block_number: 0 });
-            }
-            Err(e) => {
-                return Err(BlockFeedError::SqliteError(format!(
-                    "query latest sqlite header failed: {e}"
-                )));
-            }
-        };
-
-        let header = decode_sqlite_header_row(
-            bn,
-            &hash,
-            &parent,
-            ts,
-            base_fee.as_deref(),
-            gas_limit,
-            &json_str,
-        )?;
         Ok(Self::new(header))
     }
 

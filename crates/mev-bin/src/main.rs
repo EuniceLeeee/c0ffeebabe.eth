@@ -23,7 +23,10 @@ use std::sync::Arc;
 
 use alloy_primitives::{B256, U256};
 use clap::Parser;
-use mev_contracts::{BlockFeed, BlockHeaderSummary, EntryMode, TelemetryAndJournal};
+use mev_contracts::{
+    AsyncInputJournalWriter, BlockFeed, BlockHeaderSummary, BoxFuture, EntryMode, OrderflowEvent,
+    OrderflowFeed, OrderflowStreamKind, RuntimeClock,
+};
 use mev_core::accept::{
     evaluate_enforce_active_baseline, run_protocol_acceptance, ProtocolAcceptanceConfig,
 };
@@ -31,14 +34,13 @@ use mev_core::evaluator::ReplayDiscipline;
 use mev_core::searcher_core::SearcherRunOptions;
 use mev_core::SearcherCore;
 use mev_selector_vm::definition::SelectorNativeCatalog;
-use mev_streams::block_feed::{LiveBlockFeedConfig, ReplayBlockFeedOptions};
+use mev_streams::block_feed::{LiveBlockFeedConfig, LiveBlockFeedShutdown, ReplayBlockFeedOptions};
 use mev_streams::{AcceptBlockFeed, LiveBlockFeed, ReplayBlockFeed};
 
 use crate::bootstrap::{
-    aggregate_replay_gap_and_recall_metrics, bootstrap_ready_and_telemetry,
-    build_production_orderflow_feed_with_r2, build_production_runtime_components,
-    finalize_recorded_tape, locate_tape_or_fixture_sqlite_path, resolve_selector_native_root,
-    SealedStage0ReadyProvider, WorkspaceSelectorVmProvider,
+    bootstrap_ready_and_telemetry, build_production_orderflow_feed_with_r2_and_gates,
+    build_production_runtime_components, resolve_selector_native_root, SealedStage0ReadyProvider,
+    WorkspaceSelectorVmProvider,
 };
 use crate::cli::{Cli, Command};
 use crate::env_config::{
@@ -49,6 +51,37 @@ use crate::shutdown::{maybe_hold_for_signal, run_with_ordered_sigterm_shutdown};
 
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// Ensures the live `AsyncInputJournalWriter` (`input-journal.zst`) and `LiveBlockFeed` are
+/// stopped, flushed, and finalized inside `OrderflowFeed::stop_ingress` BEFORE `SearcherCore`
+/// executes `telemetry.execute_ordered_shutdown(...)` (so `run-artifacts-manifest.json` ALWAYS
+/// sees a cleanly closed `input-journal.zst` on both natural `--max-blocks` exit and `SIGTERM`).
+struct InputJournalShutdownOrderflowFeed {
+    inner: Box<dyn OrderflowFeed>,
+    live_block_shutdown: Option<LiveBlockFeedShutdown>,
+    input_journal: Arc<AsyncInputJournalWriter>,
+}
+
+impl OrderflowFeed for InputJournalShutdownOrderflowFeed {
+    fn subscribed_streams(&self) -> Vec<OrderflowStreamKind> {
+        self.inner.subscribed_streams()
+    }
+
+    fn next_event<'a>(
+        &'a mut self,
+        clock: &'a dyn RuntimeClock,
+    ) -> BoxFuture<'a, Option<OrderflowEvent>> {
+        self.inner.next_event(clock)
+    }
+
+    fn stop_ingress(&self) {
+        self.inner.stop_ingress();
+        if let Some(ref h) = self.live_block_shutdown {
+            h.shutdown();
+        }
+        let _ = self.input_journal.flush_and_close();
+    }
+}
 
 /// Resolves the authoritative PRIOR active selector set for `--enforce-active` (matching TS
 /// `protocol-acceptance-test.ts:6678-6691`, NEVER using the current run's post-filter output
@@ -203,8 +236,7 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
                 continuation_dir: continuation_dir.clone(),
                 output_dir: cfg.run_dir.clone(),
                 expected_release_sha256: Some(effective_expected_sha256),
-                package_b_state_fixture_dir: cfg.package_b_state_fixture.clone(),
-                recent_100b_logs_fixture_dir: cfg.recent_100b_logs_fixture.clone(),
+                recent_100b_logs_fixture_dir: cfg.accept_recent_100b_logs_fixture.clone(),
                 exclusions_cache_path: opt_file("tables/prices/exclusions-cache.json")
                     .or_else(|| opt_file("acceptance/exclusions-cache.json")),
                 fallback_exclusions_cache_path: None,
@@ -296,13 +328,30 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
 
     if cfg.verify_ready_only {
         let telemetry = Arc::clone(&boot.telemetry);
+        let input_journal_for_verify = boot.input_journal.clone();
         let hold_ms = cfg.hold_for_signal_ms;
         let (trigger, _, report) = run_with_ordered_sigterm_shutdown(
             Arc::clone(&telemetry),
-            || {},
+            move || {
+                if let Some(ref ij) = input_journal_for_verify {
+                    let _ = ij.flush_and_close();
+                }
+            },
             async move { maybe_hold_for_signal(&telemetry, hold_ms).await },
         )
         .await?;
+
+        let orderflow_clean = report
+            .run_artifacts_manifest
+            .as_ref()
+            .map(|m| m.orderflow_journal.clean)
+            .unwrap_or_else(|| {
+                report
+                    .orderflow_receipt
+                    .as_ref()
+                    .map(|r| r.clean)
+                    .unwrap_or(true)
+            });
 
         if cfg.json_output {
             let summary = serde_json::json!({
@@ -332,7 +381,7 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
                 "exitTrigger": trigger.as_str(),
                 "shutdownPhases": report.phases.len(),
                 "sqliteEventCount": report.sqlite_event_count,
-                "orderflowClean": report.orderflow_receipt.as_ref().map(|r| r.clean).unwrap_or(false),
+                "orderflowClean": orderflow_clean,
                 "hadGap": report.had_gap,
                 "manifestWritten": report.run_artifacts_manifest.is_some(),
             });
@@ -363,11 +412,10 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
     let claim_provider_attached = components.claim_provider_attached;
     let reference_weth_input_wei = components.reference_weth_input_wei;
     let shared_mdbx_active = components.shared_revm_core.state_db().has_mdbx();
-    let shared_offline_sqlite_active = components
+    let shared_historical_rpc_active = components
         .shared_revm_core
         .state_db()
-        .has_offline_sqlite();
-    let tape_recorder = components.tape_recorder.clone();
+        .has_historical_reader();
     if cfg.entry_mode == EntryMode::Live && cfg.fresh_prices && !shared_mdbx_active {
         return Err(
             "live --fresh-prices fail-closed (P0-01): shared REVM core has no active Reth MDBX handle"
@@ -376,9 +424,9 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
     }
     let wired_channels = components.wired_channels.clone();
     let synced_onchain_nonce = components.synced_onchain_nonce;
+    let wall1x_first_block_gate = components.wall1x_first_block_gate.clone();
+    let replay_committed_head_gate = components.replay_committed_head_gate.clone();
     let mut live_shutdown_handle = None;
-    let orderflow_feed =
-        build_production_orderflow_feed_with_r2(&cfg, &boot, Some(Arc::clone(&components.r2_overlay)))?;
     let block_feed: Box<dyn BlockFeed> = match cfg.entry_mode {
         EntryMode::Live => {
             let feed_cfg = LiveBlockFeedConfig {
@@ -386,6 +434,7 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
                     .then(|| cfg.beacon_sse_url.clone()),
                 reth_ws_url: (!cfg.reth_ws_url.trim().is_empty()).then(|| cfg.reth_ws_url.clone()),
                 el_rpc_url: cfg.rpc_url.clone(),
+                input_journal: boot.input_journal.clone(),
                 ..LiveBlockFeedConfig::default()
             };
             let feed = LiveBlockFeed::with_config(feed_cfg, Arc::clone(&boot.clock));
@@ -393,32 +442,37 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
             Box::new(feed)
         }
         EntryMode::Replay => {
-            let opts = ReplayBlockFeedOptions {
+            let replay_opts = ReplayBlockFeedOptions {
                 timing_mode: cfg.replay_timing,
                 from_block: cfg.replay_from_block,
                 to_block: cfg.replay_to_block,
                 ..ReplayBlockFeedOptions::default()
             };
-            let sqlite_source = locate_tape_or_fixture_sqlite_path(&cfg);
-            let header_source = cfg
-                .package_b_state_fixture
-                .as_ref()
-                .or(cfg.tape_dir.as_ref())
-                .or(cfg.corpus_dir.as_ref());
-            let feed = if let Some(ref sqlite_path) = sqlite_source {
-                ReplayBlockFeed::from_sqlite(sqlite_path, opts)
-                    .map_err(|e| format!("load ReplayBlockFeed sqlite '{}': {e}", sqlite_path.display()))?
-            } else if let Some(src_dir) = header_source {
-                let headers_jsonl = src_dir.join("headers.jsonl");
-                if headers_jsonl.is_file() {
-                    ReplayBlockFeed::from_headers_jsonl(&headers_jsonl, opts)
-                        .map_err(|e| format!("load ReplayBlockFeed headers.jsonl failed: {e}"))?
-                } else {
-                    ReplayBlockFeed::from_headers(vec![]).with_timing_mode(cfg.replay_timing)
-                }
+            let mut feed = if let Some(ref jpath) = cfg.input_journal_path {
+                let reth_rpc_url = cfg.rpc_url.as_deref().ok_or_else(|| {
+                    "replay fail-closed: missing local loopback Reth RPC URL (--reth-rpc-url)"
+                        .to_string()
+                })?;
+                ReplayBlockFeed::from_input_journal(jpath, reth_rpc_url, replay_opts)
+                    .await
+                    .map_err(|e| {
+                        format!(
+                            "load ReplayBlockFeed from InputJournal '{}': {e}",
+                            jpath.display()
+                        )
+                    })?
             } else {
                 ReplayBlockFeed::from_headers(vec![]).with_timing_mode(cfg.replay_timing)
             };
+            if let Some(ref vc) = cfg.replay_virtual_clock {
+                feed = feed.with_deterministic_clock(Arc::clone(vc));
+            }
+            if let Some(ref gate) = wall1x_first_block_gate {
+                feed = feed.with_first_block_ready_gate(Arc::clone(gate));
+            }
+            if let Some(ref gate) = replay_committed_head_gate {
+                feed = feed.with_committed_head_gate(Arc::clone(gate));
+            }
             Box::new(feed)
         }
         EntryMode::Accept => {
@@ -450,6 +504,21 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
             };
             Box::new(feed)
         }
+    };
+    let raw_orderflow_feed = build_production_orderflow_feed_with_r2_and_gates(
+        &cfg,
+        &boot,
+        Some(Arc::clone(&components.r2_overlay)),
+        wall1x_first_block_gate,
+        replay_committed_head_gate,
+    )?;
+    let orderflow_feed: Box<dyn OrderflowFeed> = match boot.input_journal.as_ref() {
+        Some(ij) => Box::new(InputJournalShutdownOrderflowFeed {
+            inner: raw_orderflow_feed,
+            live_block_shutdown: live_shutdown_handle.clone(),
+            input_journal: Arc::clone(ij),
+        }),
+        None => raw_orderflow_feed,
     };
 
     let rounded_seed = mev_botvm::round_amount_step(
@@ -484,17 +553,24 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
         || cfg.replay_timing == mev_contracts::ReplayTimingMode::Wall1x;
     let allow_cutover_preemption =
         cfg.entry_mode == EntryMode::Live || is_live_equivalent_replay || async_hot_pool_dispatch;
+    let disable_wall_deadlines = cfg.entry_mode == EntryMode::Replay
+        && cfg.replay_discipline == ReplayDiscipline::DeterministicParity;
     let run_options = SearcherRunOptions {
         async_hot_pool_dispatch,
         allow_cutover_preemption,
         max_blocks: cfg.max_blocks,
+        disable_wall_deadlines,
     };
     let telemetry_hold = Arc::clone(&telemetry);
+    let input_journal_for_shutdown = boot.input_journal.clone();
     let (trigger, core_summary, shutdown_report) = run_with_ordered_sigterm_shutdown(
         Arc::clone(&telemetry),
         move || {
             if let Some(ref h) = live_shutdown_handle {
                 h.shutdown();
+            }
+            if let Some(ref ij) = input_journal_for_shutdown {
+                let _ = ij.flush_and_close();
             }
         },
         async move {
@@ -509,86 +585,17 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
         .as_ref()
         .map(|s| s.block_events_processed)
         .unwrap_or(0);
-    let elapsed_wall_ms = clock_for_metrics
+    let _elapsed_wall_ms = clock_for_metrics
         .now_unix_ms()
         .saturating_sub(run_start_ms);
     let _ = evaluator_for_metrics.metrics().snapshot_records();
 
     let eval_gap_summary = evaluator_for_metrics.metrics().gap_report_summary();
-    let mut local_evaluated_tasks = eval_gap_summary.local_evaluated_tasks;
-    let mut onchain_atomic_denominator = 0u64;
-    let mut dry_run_signed_ready_waves = eval_gap_summary.dry_run_signed_ready_count;
-    let mut verified_onchain_we_won = eval_gap_summary.onchain_we_won_count;
+    let local_evaluated_tasks = eval_gap_summary.local_evaluated_tasks;
+    let onchain_atomic_denominator = 0u64;
+    let dry_run_signed_ready_waves = eval_gap_summary.dry_run_signed_ready_count;
+    let verified_onchain_we_won = eval_gap_summary.onchain_we_won_count;
 
-    // C12.1: If `--record-tape-dir <PATH>` was requested, flush the read-through SQLite state
-    // snapshot, link/copy run artifacts, and write `<tape_dir>/manifest.json` after orderly shutdown!
-    let total_frames_observed = eval_gap_summary.total_tasks.max(local_evaluated_tasks);
-    let recorded_tape_manifest = if let Some(ref record_dir) = cfg.record_tape_dir {
-        let manifest_path = finalize_recorded_tape(
-            record_dir,
-            &cfg,
-            &boot.ready_report,
-            tape_recorder.as_deref(),
-            block_events,
-            total_frames_observed,
-        )?;
-        Some(manifest_path)
-    } else {
-        None
-    };
-    if cfg.entry_mode == EntryMode::Replay && (cfg.emit_gap_report || cfg.emit_wide_cap_recall) {
-        let agg = aggregate_replay_gap_and_recall_metrics(
-            evaluator_for_metrics.metrics(),
-            cfg.replay_from_block,
-            cfg.replay_to_block,
-            boot.ready_report.anchor_block,
-            block_events,
-            elapsed_wall_ms,
-        );
-        local_evaluated_tasks = agg.local_evaluated_tasks;
-        onchain_atomic_denominator = agg.onchain_atomic_denominator;
-        dry_run_signed_ready_waves = agg.dry_run_signed_ready_waves;
-        verified_onchain_we_won = agg.verified_onchain_we_won;
-        let _ = telemetry.emit_live_log_line(&format!(
-            "[searcher/replay-metrics] firstBlock={} lastBlock={} totalBlocks={} scanWallMs={} onchainAtomicDenominator={} localEvaluatedTasks={} liveSubmitted={} dryRunSignedReadyWaves={} verifiedOnchainWeWon={} unwonLocalTasks={}",
-            agg.first_block,
-            agg.last_block,
-            agg.total_blocks,
-            agg.scan_wall_ms,
-            agg.onchain_atomic_denominator,
-            agg.local_evaluated_tasks,
-            agg.live_submitted_total,
-            agg.dry_run_signed_ready_waves,
-            agg.verified_onchain_we_won,
-            agg.missed_or_unwon_local_tasks,
-        ));
-        if cfg.emit_gap_report {
-            // G-01: NEVER pass `agg.local_evaluated_tasks` as `atomic_denominator`! Pass `0`
-            // (`agg.onchain_atomic_denominator`, unmeasured unless an external on-chain atomic
-            // opportunity dataset is explicitly supplied) while reporting `localEvaluatedTasks`
-            // honestly in the CLI JSON summary.
-            let _ = telemetry.write_gap_report_v2(
-                agg.first_block,
-                agg.last_block,
-                agg.scan_wall_ms,
-                agg.onchain_atomic_denominator,
-                agg.live_submitted_total,
-                agg.verified_onchain_we_won,
-            )?;
-        }
-        if cfg.emit_wide_cap_recall {
-            // G-02: Pass ONLY real measured wide-cap-2000 replay records (from
-            // `measure_wide_cap_2000_recall_for_target_route`), otherwise empty `Vec::new()`
-            // (honest unmeasured state, zero synthetic placeholders!).
-            let _ = telemetry.write_wide_cap_2000_recall(
-                boot.ready_report.package_root.as_deref(),
-                agg.first_block,
-                agg.last_block,
-                agg.recall_opportunities,
-                agg.non_adapted_or_unresolved,
-            )?;
-        }
-    }
     if cfg.json_output {
         let out = serde_json::json!({
             "mode": format!("{:?}", boot.entry_mode).to_ascii_lowercase(),
@@ -602,9 +609,8 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
             "claimProviderAttached": claim_provider_attached,
             "referenceWethInputWei": reference_weth_input_wei.to_string(),
             "sharedMdbxActive": shared_mdbx_active,
-            "sharedOfflineSqliteActive": shared_offline_sqlite_active,
+            "sharedHistoricalRpcActive": shared_historical_rpc_active,
             "replayDiscipline": cfg.replay_discipline.as_str(),
-            "recordedTapeManifest": recorded_tape_manifest,
             "wiredChannels": wired_channels.iter().map(|c| format!("{c:?}")).collect::<Vec<_>>(),
             "syncedOnchainNonce": synced_onchain_nonce,
             "localEvaluatedTasks": local_evaluated_tasks,
@@ -615,7 +621,6 @@ async fn run_mode_with_bootstrap(cfg: ResolvedRuntimeConfig) -> Result<(), Strin
             "shutdownPhases": shutdown_report.phases.len(),
             "hadGap": shutdown_report.had_gap,
             "manifestWritten": shutdown_report.run_artifacts_manifest.is_some(),
-            "gapReportWritten": cfg.entry_mode == EntryMode::Replay && cfg.emit_gap_report,
             "l1FamilyFingerprint": boot.selector_report.l1_family_fingerprint,
         });
         println!(
@@ -681,15 +686,11 @@ mod tests {
         let replay = Cli::try_parse_from([
             "mev-searcher",
             "replay",
-            "--run-dir",
+            "--out-dir",
             "/tmp/replay-r1",
             "--mode",
             "wall-1x",
-            "--replay-mode",
-            "production",
-            "--runtime-source",
-            "release",
-            "--release-dir",
+            "--release",
             "/tmp/release",
             "--verify-ready-only",
         ])
@@ -754,58 +755,64 @@ mod tests {
             assert!(resolve_live_config(&args, &env).is_err());
         }
 
-        // 4. Replay --replay-mode=production forbids diagnostic overrides
-        let replay_prod = Cli::try_parse_from([
-            "mev-searcher",
-            "replay",
-            "--run-dir",
-            "/tmp/replay-fc",
+        // 4. Cut 1: Unknown / legacy replay CLI flags MUST fail fast via clap!
+        for legacy_flag in [
+            "--tape-dir",
+            "--replay-frames-dir",
+            "--package-b-state-fixture",
+            "--seed-continuation-dir",
+            "--orderflow-journal-dir",
             "--replay-mode",
-            "production",
             "--disable-selectors",
-            "0x48c89491",
-        ])
-        .expect("parses");
-        if let Command::Replay(args) = replay_prod.command {
-            let err = expect_err_msg(
-                resolve_replay_config(&args, &MapEnv::default()),
-                "production replay with diagnostic override must fail closed",
+            "--strict-cutoff",
+        ] {
+            assert!(
+                Cli::try_parse_from([
+                    "mev-searcher",
+                    "replay",
+                    "--out-dir",
+                    "/tmp/replay-fc",
+                    legacy_flag,
+                    "val",
+                ])
+                .is_err(),
+                "legacy/unwired replay flag {legacy_flag} must be rejected by clap"
             );
-            assert!(err.contains("forbids diagnostic overrides"), "err={err}");
         }
 
-        // 5. Replay --runtime-source=release requires --release-dir
-        let replay_rel = Cli::try_parse_from([
+        // 5. Replay without --input-journal (when not --verify-ready-only / --stage7a-smoke) fails closed
+        let replay_no_j = Cli::try_parse_from([
             "mev-searcher",
             "replay",
-            "--run-dir",
+            "--out-dir",
             "/tmp/replay-fc",
-            "--runtime-source",
-            "release",
+            "--mode",
+            "deterministic",
         ])
         .expect("parses");
-        if let Command::Replay(args) = replay_rel.command {
+        if let Command::Replay(args) = replay_no_j.command {
             let err = expect_err_msg(
                 resolve_replay_config(&args, &MapEnv::default()),
-                "release source without release-dir must fail closed",
+                "replay without --input-journal must fail closed",
             );
-            assert!(err.contains("--release-dir"), "err={err}");
+            assert!(err.contains("--input-journal"), "err={err}");
         }
 
         // 6. Replay rejects SEARCHER_DRY_RUN=0 and SEARCHER_SUBMIT=1
         let replay_ok = Cli::try_parse_from([
             "mev-searcher",
             "replay",
-            "--run-dir",
+            "--out-dir",
             "/tmp/replay-fc",
             "--mode",
             "wall-1x",
+            "--verify-ready-only",
         ])
         .expect("parses");
         if let Command::Replay(args) = replay_ok.command {
             let cfg = resolve_replay_config(&args, &MapEnv::default()).expect("wall-1x valid");
             assert_eq!(cfg.replay_timing, ReplayTimingMode::Wall1x);
-            assert_eq!(cfg.replay_execution_mode, ReplayExecutionMode::Diagnostic);
+            assert_eq!(cfg.replay_execution_mode, ReplayExecutionMode::Production);
             assert_eq!(cfg.runtime_source, RuntimeCodeSourceMode::Workspace);
 
             let bad_env = MapEnv::default().with("SEARCHER_DRY_RUN", "0");
@@ -884,8 +891,6 @@ mod tests {
             "6",
             "--weth-input",
             "0.02",
-            "--orderflow-journal-dir",
-            "/tmp/of",
             "--shadow-log",
             "/tmp/shadow.jsonl",
             "--shared-live-state-dir",
@@ -910,106 +915,29 @@ mod tests {
         let replay_all = Cli::try_parse_from([
             "mev-searcher",
             "replay",
-            "--run-dir",
-            "/tmp/rep-all",
+            "--input-journal",
+            "/tmp/input-journal.zst",
+            "--release",
+            "/tmp/rel",
+            "--mode",
+            "deterministic",
             "--out-dir",
             "/tmp/rep-out",
-            "--target-block",
-            "26708685",
-            "--through-block",
-            "26708787",
+            "--reth-rpc-url",
+            "http://127.0.0.1:8545",
+            "--l0-cache-dir",
+            "/tmp/l0-cache",
             "--from-block",
             "26708685",
             "--to-block",
             "26708787",
-            "--strict-cutoff",
-            "--prefix-through-index",
-            "5",
-            "--prefix-tx-indices",
-            "0,1,2",
-            "--backrun-victim-tx",
-            "0x1111",
-            "--backrun-channel",
-            "builder",
-            "--backrun-eval-budget-ms",
-            "100",
-            "--backrun-ignore-block-prefix",
-            "--replay-observed-victims",
-            "--warm-only",
-            "--no-shared-live-state",
-            "--shared-live-state-dir",
-            "/tmp/sh",
-            "--seed-state-dir",
-            "/tmp/seed",
-            "--refresh-selectors",
-            "0x022c0d9f",
-            "--disable-selectors",
-            "0x48c89491",
-            "--window-file",
-            "/tmp/w.json",
-            "--replay-mode",
-            "diagnostic",
-            "--runtime-source",
-            "workspace",
-            "--state-stream-replay-file",
-            "/tmp/ss.bin",
-            "--state-stream-frames-file",
-            "/tmp/ss.jsonl",
-            "--state-stream-timing",
-            "sequential",
-            "--mev-share-frames-file",
-            "/tmp/ms.jsonl",
-            "--no-state-stream-replay",
-            "--tx",
-            "0xaaaa",
-            "--tx-file",
-            "/tmp/txs.txt",
-            "--address",
-            "0x1111111111111111111111111111111111111111",
-            "--shadow-log",
-            "/tmp/sh.jsonl",
-            "--live-run",
-            "dryrun-100b",
-            "--victim-mode",
-            "all",
-            "--live-runs-root",
-            "/tmp/runs",
-            "--orderflow-journal-dir",
-            "/tmp/of",
-            "--orderflow-window",
-            "/tmp/of.bin",
-            "--expected-run-id",
-            "run-1",
-            "--include-filtered-drops",
-            "--limit",
-            "10",
-            "--address-to-block",
-            "26708685",
-            "--no-replay",
-            "--analyze-only",
-            "--triage-only",
-            "--gap-report",
-            "--strategy-kind",
-            "BACKRUN",
-            "--backrun-source",
-            "state-stream",
-            "--compare-run",
-            "/tmp/prev",
-            "--export-regression-fixture",
-            "/tmp/reg.json",
             "--max-blocks",
             "103",
-            "--ready-pool-dir",
-            "/tmp/rp",
-            "--ready-window-blocks",
-            "7200",
-            "--no-auto-build-ready",
-            "--allow-stale-ready",
-            "--max-replays",
-            "50",
+            "--max-hops",
+            "6",
             "--json",
         ])
-        .expect("all replay flags parse");
+        .expect("all Cut 1 replay flags parse");
         assert!(matches!(replay_all.command, Command::Replay(_)));
 
         let accept_all = Cli::try_parse_from([
@@ -1149,34 +1077,33 @@ mod tests {
         let cli_replay_diag_override = Cli::try_parse_from([
             "mev-searcher",
             "replay",
-            "--run-dir",
+            "--out-dir",
             "/tmp/rep-diag-unpinned",
-            "--ready-dir",
+            "--release",
             "/tmp/pkg",
             "--allow-unpinned-release",
+            "--verify-ready-only",
         ])
         .expect("parses");
         if let Command::Replay(args) = cli_replay_diag_override.command {
             let cfg = resolve_replay_config(&args, &MapEnv::default())
-                .expect("diagnostic replay allows explicit --allow-unpinned-release");
+                .expect("replay allows explicit --allow-unpinned-release");
             assert!(cfg.allow_unpinned_release);
         }
-        let cli_replay_prod_override = Cli::try_parse_from([
+        let cli_replay_unpinned_no_optin = Cli::try_parse_from([
             "mev-searcher",
             "replay",
-            "--run-dir",
-            "/tmp/rep-prod-unpinned",
-            "--replay-mode",
-            "production",
-            "--ready-dir",
+            "--out-dir",
+            "/tmp/rep-unpinned-fail",
+            "--release",
             "/tmp/pkg",
-            "--allow-unpinned-release",
+            "--verify-ready-only",
         ])
         .expect("parses");
-        if let Command::Replay(args) = cli_replay_prod_override.command {
+        if let Command::Replay(args) = cli_replay_unpinned_no_optin.command {
             assert!(
                 resolve_replay_config(&args, &MapEnv::default()).is_err(),
-                "production replay must forbid --allow-unpinned-release"
+                "sealed replay without --expected-release-sha256 or --allow-unpinned-release must fail closed"
             );
         }
 
@@ -1614,54 +1541,96 @@ mod tests {
             assert_eq!(cfg.enabled_channels.len(), 4);
         }
 
-        // 3. `replay` Wave R4 flags (`--mode sequential|event-overlap|wall-1x`, `--replay-frames-dir`,
-        //    `--orderflow-journal-dir`, `--package-b-state-fixture`, `--seed-continuation-dir`,
-        //    `--emit-gap-report`, `--emit-wide-cap-recall`)
-        for (mode_str, expected_mode) in [
-            ("sequential", ReplayTimingMode::Sequential),
-            ("event-overlap", ReplayTimingMode::EventOverlap),
-            ("wall-1x", ReplayTimingMode::Wall1x),
+        // 3. Cut 1 `replay` CLI (`--input-journal`, `--release`, `--mode deterministic|wall-1x`,
+        //    `--out-dir`, `--reth-rpc-url`, `--l0-cache-dir`, `--max-blocks`) derives initial clock
+        //    strictly from the InputJournal's first record `wall_ms` (never hardcoded!).
+        let journal_path = tmp.join("input-journal.zst");
+        let journal_first_wall_ms = 1_765_432_100_000u64;
+        {
+            let header = mev_contracts::InputJournalHeader::new(
+                "test-run-1".to_string(),
+                1,
+                "abc123".to_string(),
+                pinned_sha.to_string(),
+                "cfg-hash".to_string(),
+                "ready-hash".to_string(),
+                journal_first_wall_ms - 100,
+                &[],
+                Vec::new(),
+            );
+            let writer = mev_contracts::AsyncInputJournalWriter::open_default(&journal_path, header)
+                .expect("open input journal writer");
+            assert!(writer.record_head_arrival(
+                journal_first_wall_ms,
+                26_708_685,
+                B256::repeat_byte(0x22),
+                B256::repeat_byte(0x11),
+                1_765_432_100,
+            ));
+            writer.flush_and_close().expect("flush input journal");
+        }
+        for (mode_str, expected_mode, expected_disc) in [
+            (
+                "deterministic",
+                ReplayTimingMode::Sequential,
+                ReplayDiscipline::DeterministicParity,
+            ),
+            (
+                "sequential",
+                ReplayTimingMode::Sequential,
+                ReplayDiscipline::DeterministicParity,
+            ),
+            (
+                "wall-1x",
+                ReplayTimingMode::Wall1x,
+                ReplayDiscipline::LiveEquivalent,
+            ),
         ] {
             let rep = Cli::try_parse_from([
                 "mev-searcher",
                 "replay",
-                "--run-dir",
-                "/tmp/w4-replay",
+                "--input-journal",
+                journal_path.to_str().expect("utf8"),
+                "--release",
+                "/tmp/rel",
+                "--expected-release-sha256",
+                pinned_sha,
                 "--mode",
                 mode_str,
-                "--replay-frames-dir",
-                "/tmp/frames",
-                "--orderflow-journal-dir",
-                "/tmp/orderflow",
-                "--package-b-state-fixture",
-                "/tmp/state-fixture",
-                "--seed-continuation-dir",
-                "/tmp/cont",
-                "--emit-gap-report",
-                "--emit-wide-cap-recall",
+                "--out-dir",
+                "/tmp/w4-replay",
+                "--reth-rpc-url",
+                "http://127.0.0.1:8545",
+                "--l0-cache-dir",
+                "/tmp/l0-cache",
+                "--max-blocks",
+                "25",
             ])
             .expect("replay parses");
             if let Command::Replay(args) = rep.command {
                 let cfg = resolve_replay_config(&args, &MapEnv::default())
                     .expect("replay config resolves");
                 assert_eq!(cfg.replay_timing, expected_mode);
+                assert_eq!(cfg.replay_discipline, expected_disc);
                 assert!(cfg.dry_run);
                 assert!(!cfg.broadcast_enabled);
-                assert!(cfg.emit_gap_report);
-                assert!(cfg.emit_wide_cap_recall);
-                assert_eq!(cfg.replay_frames_dir.as_deref(), Some(Path::new("/tmp/frames")));
+                assert_eq!(cfg.input_journal_path.as_deref(), Some(journal_path.as_path()));
+                assert_eq!(cfg.l0_cache_dir.as_deref(), Some(Path::new("/tmp/l0-cache")));
+                assert_eq!(cfg.max_blocks, Some(25));
+                assert_eq!(cfg.rpc_url.as_deref(), Some("http://127.0.0.1:8545"));
                 assert_eq!(
-                    cfg.orderflow_journal_dir.as_deref(),
-                    Some(Path::new("/tmp/orderflow"))
+                    cfg.input_journal_meta
+                        .as_ref()
+                        .and_then(|m| m.first_record_wall_ms),
+                    Some(journal_first_wall_ms)
                 );
-                assert_eq!(
-                    cfg.package_b_state_fixture.as_deref(),
-                    Some(Path::new("/tmp/state-fixture"))
-                );
-                assert_eq!(
-                    cfg.seed_continuation_dir.as_deref(),
-                    Some(Path::new("/tmp/cont"))
-                );
+                if expected_mode == ReplayTimingMode::Sequential {
+                    assert_eq!(cfg.clock.now_unix_ms(), journal_first_wall_ms);
+                    assert!(cfg.replay_virtual_clock.is_some());
+                } else {
+                    assert!(cfg.clock.now_unix_ms() >= journal_first_wall_ms);
+                    assert!(cfg.replay_virtual_clock.is_none());
+                }
             }
         }
 

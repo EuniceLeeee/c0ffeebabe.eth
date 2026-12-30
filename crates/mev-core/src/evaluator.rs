@@ -2612,6 +2612,7 @@ pub struct ReadyClaimOpportunityProvider {
     configured_bribe_mode: BotVmBribeMode,
     max_exit_candidates: usize,
     simulation_gas_limit: u64,
+    disable_wall_deadlines: bool,
     by_claim_key: HashMap<String, usize>,
     by_action_group: HashMap<String, Vec<usize>>,
     by_target: HashMap<Address, Vec<usize>>,
@@ -2664,6 +2665,7 @@ impl ReadyClaimOpportunityProvider {
             configured_bribe_mode: BotVmBribeMode::CoinbaseTransfer,
             max_exit_candidates: 4,
             simulation_gas_limit: 2_500_000,
+            disable_wall_deadlines: false,
             by_claim_key,
             by_action_group,
             by_target,
@@ -2683,6 +2685,13 @@ impl ReadyClaimOpportunityProvider {
 
     pub fn with_required_code_bundle_ids(mut self, ids: Vec<WireBundleId>) -> Self {
         self.required_code_bundle_ids = ids;
+        self
+    }
+
+    /// Disables wall-clock REVM `deadline_ms_from_now` truncations inside claim surplus/proof
+    /// simulations (used strictly in deterministic replay mode).
+    pub fn with_disable_wall_deadlines(mut self, disable: bool) -> Self {
+        self.disable_wall_deadlines = disable;
         self
     }
 
@@ -2853,7 +2862,7 @@ impl ReadyClaimOpportunityProvider {
                         calls,
                     }],
                     max_threads: Some(1),
-                    deadline_ms_from_now: Some(500),
+                    deadline_ms_from_now: (!self.disable_wall_deadlines).then_some(500),
                 };
                 // C12.2B: Call REVM directly WITHOUT outer `shared_hot_pool().install(...)`
                 // nesting, carrying Tier 2 `ComputePriorityTier::BestEffort` (`Claim` == `PublicMempool`)
@@ -3243,7 +3252,7 @@ impl ReadyClaimOpportunityProvider {
                 calls,
             }],
             max_threads: Some(1),
-            deadline_ms_from_now: Some(500),
+            deadline_ms_from_now: (!self.disable_wall_deadlines).then_some(500),
         };
         // C12.2B: Call REVM directly WITHOUT outer `shared_hot_pool().install(...)` nesting,
         // carrying Tier 2 `ComputePriorityTier::BestEffort` (`Claim` == `PublicMempool`) and
@@ -3621,6 +3630,12 @@ pub struct UnifiedEvaluatorConfig {
     pub retain_eval_records_cap: Option<usize>,
     /// Replay execution discipline (`DeterministicParity` vs `LiveEquivalent`, `C12.1`).
     pub replay_discipline: ReplayDiscipline,
+    /// When `true` (deterministic replay mode), disables ALL wall-clock / budget deadline
+    /// truncations across R1, R2, Enum, R3a, Settlement, Claim, and storage probes so replay
+    /// output is 100% independent of host CPU speed. Ignored in `EntryMode::Live` and `false`
+    /// by default so Live, Wall1x (`LiveEquivalent`), and deadline unit tests keep exact
+    /// existing behavior.
+    pub disable_wall_deadlines: bool,
     /// Central channel-dispatch policy for builder-scoped PropAMM Pass B waves (`Wave 2` Module B-1).
     pub overlay_dispatch_policy: OverlayDispatchPolicy,
     /// Optional shared `MEV-Blocker` A/B landing-rate circuit breaker (`Wave 2` Module B-1).
@@ -3679,6 +3694,7 @@ impl Default for UnifiedEvaluatorConfig {
             max_self_heal_suspected_edges_per_frame: 16,
             retain_eval_records_cap: None,
             replay_discipline: ReplayDiscipline::DeterministicParity,
+            disable_wall_deadlines: false,
             overlay_dispatch_policy: OverlayDispatchPolicy::default(),
             mev_blocker_ab_breaker: None,
             pass_b_overlay_max_age_ms: 1_500,
@@ -4246,7 +4262,11 @@ pub fn measure_wide_cap_2000_recall_for_target_route(
     let ov = table.build_frame_overlay(overlay_input)?;
     let funding_ids = table.funding_token_ids(funding_tokens);
     let funding_empty = funding_ids.is_empty();
-    let deadline_ms = clock.now_unix_ms().saturating_add(budget_ms.max(1));
+    let deadline_at_ms = if budget_ms == 0 {
+        f64::INFINITY
+    } else {
+        clock.now_unix_ms().saturating_add(budget_ms) as f64
+    };
     let required_role_mask = if !overlay_input.active_quotes.is_empty() {
         1
     } else {
@@ -4279,7 +4299,7 @@ pub fn measure_wide_cap_2000_recall_for_target_route(
                     max_results: Some(2_000),
                     threads: threads.max(1),
                     memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
-                    deadline_at_ms: deadline_ms as f64,
+                    deadline_at_ms,
                     cancel_flag: None,
                     clock: Some(clock),
                 },
@@ -5517,7 +5537,7 @@ struct StateStreamMakerProbeHint {
 
 /// 12-byte read-only EVM runtime bytecode: `CALLDATALOAD(0) -> SLOAD -> MSTORE(0) -> RETURN(0, 32)`.
 /// Used strictly as a fallback storage reader when `StateDb` is memory-only (`VerifiedSeedOnly`)
-/// or layered (`MdbxPlusTipDelta` / `MdbxWithUnwind`).
+/// or historical RPC (`HistoricalRpc`).
 const MAKER_RELIABILITY_SLOAD_CODE: [u8; 12] = [
     0x60, 0x00, 0x35, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
 ];
@@ -5865,19 +5885,20 @@ fn candidate_uses_demoted_maker(
     false
 }
 
-/// Local zero-RPC storage slot batch reader for `MakerLandingReliabilityTracker` (`C14.2 R1-P0-4`):
+/// Local storage slot batch reader for `MakerLandingReliabilityTracker` (`C14.2 R1-P0-4`):
 /// 1. Lock-cheap `BlockReadCache` hit when `cache.block_hash() == block_hash`;
-/// 2. Direct `OfflineSqliteStateFixture::read_storage_at_block` in offline replay;
-/// 3. Direct single-txn `MdbxBatchTx::read_storage` on an allowed flat pool worker (`mev-hot-*` /
+/// 2. Direct single-txn `MdbxBatchTx::read_storage` on an allowed flat pool worker (`mev-hot-*` /
 ///    `mev-bulk-*`, honoring `MdbxThreadPolicy::StrictPoolOnly`) in live `DirectMdbxTip` mode;
-/// 4. Universal 12-byte `SLOAD` probe batch via `RevmCoreInner::execute_r2_probes_core_with_hint`
-///    for memory-only seeded `StateDb` (`VerifiedSeedOnly`) or `TipDelta`/`Unwind` modes.
+/// 3. Universal 12-byte `SLOAD` probe batch via `RevmCoreInner::execute_r2_probes_core_with_hint`
+///    for `HistoricalRpc` or memory-only seeded `StateDb` (`VerifiedSeedOnly`) modes so every
+///    `StateAt(N-1)` backend works identically.
 fn read_storage_slots_at_head(
     revm_core: &RevmCoreInner,
     chain_id: u64,
     block_number: u64,
     block_hash: B256,
     slots: &[(Address, U256)],
+    disable_wall_deadlines: bool,
 ) -> Option<HashMap<(Address, U256), U256>> {
     if slots.is_empty() || block_hash.is_zero() {
         return Some(HashMap::new());
@@ -5906,66 +5927,97 @@ fn read_storage_slots_at_head(
         return Some(results);
     }
 
-    // Fast path 1: Offline SQLite replay fixture (zero REVM overhead).
-    if let Some(fixture) = state_db.offline_sqlite_fixture() {
-        let mut all_ok = true;
-        for &(addr, slot) in &missing {
-            match fixture.read_storage_at_block(addr, slot, block_number) {
-                Ok(val) => {
-                    results.insert((addr, slot), val);
-                }
-                Err(_) => {
-                    all_ok = false;
-                    break;
-                }
-            }
-        }
-        if all_ok {
-            return Some(results);
-        }
-    }
-
-    // Fast path 2: Direct live MDBX tip read in a single RO txn on an allowed flat pool thread.
+    // Fast path: Unified StateAt(N-1) direct read (`DirectMdbxTip` on flat pool or `HistoricalRpc`).
     if state_db.has_mdbx() {
         let state_db_arc = Arc::clone(state_db);
         let missing_owned = missing.clone();
-        let read_mdbx = move || -> Option<Vec<((Address, U256), U256)>> {
+        let read_state = move || -> Option<Vec<((Address, U256), U256)>> {
             let (mode, batch_tx_opt) = state_db_arc
                 .open_verified_batch_tx_for_parent(block_hash)
                 .ok()?;
-            if !matches!(mode, VerifiedReadMode::DirectMdbxTip { .. }) {
-                return None;
+            match mode {
+                VerifiedReadMode::DirectMdbxTip { .. } => {
+                    let batch_tx = batch_tx_opt.as_ref()?;
+                    let mut out = Vec::with_capacity(missing_owned.len());
+                    for (addr, slot) in missing_owned {
+                        let val = batch_tx.read_storage(addr, slot).ok()?;
+                        out.push(((addr, slot), val));
+                    }
+                    Some(out)
+                }
+                VerifiedReadMode::HistoricalRpc {
+                    block_number: hist_bn,
+                    block_hash: hist_bh,
+                } => {
+                    let reader = state_db_arc.historical_reader()?;
+                    let cache = state_db_arc.active_block_read_cache();
+                    let mut out = Vec::with_capacity(missing_owned.len());
+                    for (addr, slot) in missing_owned {
+                        let val = reader.read_storage(hist_bn, hist_bh, addr, slot).ok()?;
+                        if let Some(ref c) = cache {
+                            if c.block_hash() == hist_bh {
+                                c.insert_storage(addr, slot, val);
+                            }
+                        }
+                        out.push(((addr, slot), val));
+                    }
+                    Some(out)
+                }
+                VerifiedReadMode::VerifiedSeedOnly => None,
             }
-            let batch_tx = batch_tx_opt.as_ref()?;
-            let mut out = Vec::with_capacity(missing_owned.len());
-            for (addr, slot) in missing_owned {
-                let val = batch_tx.read_storage(addr, slot).ok()?;
-                out.push(((addr, slot), val));
-            }
-            Some(out)
         };
-        let mdbx_vals = if is_current_thread_in_any_flat_pool() {
-            read_mdbx()
+        let state_vals = if is_current_thread_in_any_flat_pool() {
+            read_state()
         } else {
             let spec = FlatJobSpec::new(
-                "maker-reliability-mdbx-sload",
+                "maker-reliability-state-sload",
                 ComputePriorityTier::BackgroundBulk,
                 ComputeStage::R2,
             );
             shared_flat_bulk_pool()
-                .run_single(spec, Arc::new(AtomicBool::new(false)), read_mdbx)
+                .run_single(spec, Arc::new(AtomicBool::new(false)), read_state)
                 .ok()
                 .flatten()
         };
-        if let Some(pairs) = mdbx_vals {
+        if let Some(pairs) = state_vals {
             for (k, v) in pairs {
                 results.insert(k, v);
             }
             return Some(results);
         }
+    } else if state_db.has_historical_reader() {
+        if let Ok(VerifiedReadMode::HistoricalRpc {
+            block_number: hist_bn,
+            block_hash: hist_bh,
+        }) = state_db.verify_tip_for_parent(block_hash)
+        {
+            if let Some(reader) = state_db.historical_reader() {
+                let cache = state_db.active_block_read_cache();
+                let mut all_ok = true;
+                for &(addr, slot) in &missing {
+                    match reader.read_storage(hist_bn, hist_bh, addr, slot) {
+                        Ok(val) => {
+                            if let Some(ref c) = cache {
+                                if c.block_hash() == hist_bh {
+                                    c.insert_storage(addr, slot, val);
+                                }
+                            }
+                            results.insert((addr, slot), val);
+                        }
+                        Err(_) => {
+                            all_ok = false;
+                            break;
+                        }
+                    }
+                }
+                if all_ok {
+                    return Some(results);
+                }
+            }
+        }
     }
 
-    // Fallback 3: Memory-only (`VerifiedSeedOnly`) / `TipDelta` / `Unwind` via 12-byte SLOAD batch.
+    // Fallback: Memory-only (`VerifiedSeedOnly`) via universal 12-byte SLOAD batch.
     let mut unique_addrs: BTreeSet<Address> = BTreeSet::new();
     for &(addr, _) in &missing {
         unique_addrs.insert(addr);
@@ -6031,7 +6083,7 @@ fn read_storage_slots_at_head(
             calls,
         }],
         max_threads: Some(1),
-        deadline_ms_from_now: Some(50),
+        deadline_ms_from_now: (!disable_wall_deadlines).then_some(50),
     };
     let hint = FlatExecHint::r2().with_tier(ComputePriorityTier::BackgroundBulk);
     let (resp, _) = revm_core
@@ -6772,6 +6824,7 @@ impl UnifiedOpportunityEvaluator {
             head_block,
             head_hash,
             &unique_slots,
+            self.config.disable_wall_deadlines,
         ) else {
             return;
         };
@@ -7082,6 +7135,7 @@ impl UnifiedOpportunityEvaluator {
             snapshot.block_number,
             snapshot.block_hash,
             &unique_slots,
+            self.config.disable_wall_deadlines,
         ) else {
             return;
         };
@@ -7993,10 +8047,13 @@ impl UnifiedOpportunityEvaluator {
             .parse::<B256>()
             .unwrap_or(B256::ZERO);
         let is_det_parity = ctx.entry_mode != EntryMode::Live
-            && self.config.replay_discipline == ReplayDiscipline::DeterministicParity;
-        let remaining_ms = deadline_ms
-            .saturating_sub(ctx.clock.now_unix_ms())
-            .max(1);
+            && (self.config.disable_wall_deadlines
+                || self.config.replay_discipline == ReplayDiscipline::DeterministicParity);
+        let remaining_ms = if deadline_ms == 0 {
+            0
+        } else {
+            deadline_ms.saturating_sub(ctx.clock.now_unix_ms()).max(1)
+        };
         let req = R2ProbeBatchRequest {
             chain_id: self.config.chain_id,
             parent_hash: bundle.snapshot.block_hash,
@@ -8016,7 +8073,7 @@ impl UnifiedOpportunityEvaluator {
             required_code_bundle_ids: &self.config.required_code_bundle_ids,
             default_recorder_code_bundle_id: self.config.default_recorder_code_bundle_id.clone(),
             harness_addresses: &self.config.forbidden_r2_harness_addresses,
-            deadline_ms_from_now: (!is_det_parity).then_some(remaining_ms),
+            deadline_ms_from_now: (!is_det_parity && remaining_ms > 0).then_some(remaining_ms),
             is_replay: ctx.entry_mode != EntryMode::Live,
         };
         let (r2_priority_tier, r2_stream_weight) = Self::resolve_stage_compute_context(
@@ -8173,7 +8230,8 @@ impl UnifiedOpportunityEvaluator {
             .with_tier(r1_priority_tier)
             .with_stream_weight(r1_stream_weight);
         let is_det_parity_victim = ctx.entry_mode != EntryMode::Live
-            && self.config.replay_discipline == ReplayDiscipline::DeterministicParity;
+            && (self.config.disable_wall_deadlines
+                || self.config.replay_discipline == ReplayDiscipline::DeterministicParity);
         let r1 = match mev_revm::with_flat_exec_hint(r1_hint, || {
             self.victim_tx_simulator.simulate_victim_r1(&VictimTxR1Request {
                 source: task.source,
@@ -8185,7 +8243,8 @@ impl UnifiedOpportunityEvaluator {
                 base_overrides: &self.config.base_r3a_overrides,
                 hot_pool_tier: effective_tier,
                 permit_already_held: true,
-                deadline_ms_from_now: (!is_det_parity_victim).then_some(remaining_ms),
+                deadline_ms_from_now: (!is_det_parity_victim && deadline_ms > 0)
+                    .then_some(remaining_ms),
                 cancel_flag: &task.cancel_token,
             })
         }) {
@@ -8680,7 +8739,8 @@ impl UnifiedOpportunityEvaluator {
                     })
                     .collect(),
                 max_threads: Some(hot_pool_threads()),
-                deadline_ms_from_now: (!is_det_parity_victim).then_some(rem_r2_ms),
+                deadline_ms_from_now: (!is_det_parity_victim && deadline_ms > 0)
+                    .then_some(rem_r2_ms),
                 // `skip_witness: false` is required so `mev-revm` routes this batch strictly onto
                 // `flat_hot_pool()` (`mev-hot-*`), honors `FlatExecHint::r2()` priority/weight,
                 // preserves R-29, avoids `flat_bulk_pool()`'s 25 ms self-yield while
@@ -8979,7 +9039,8 @@ impl UnifiedOpportunityEvaluator {
                         .default_recorder_code_bundle_id
                         .clone(),
                     harness_addresses: &self.config.forbidden_r2_harness_addresses,
-                    deadline_ms_from_now: (!is_det_parity_victim).then_some(rem_r2_ms),
+                    deadline_ms_from_now: (!is_det_parity_victim && deadline_ms > 0)
+                        .then_some(rem_r2_ms),
                     is_replay: ctx.entry_mode != EntryMode::Live,
                 };
                 let (sched_priority_tier, r2_stream_weight) =
@@ -9166,6 +9227,16 @@ impl UnifiedOpportunityEvaluator {
         } else {
             raw_frame_deadline_ms
         };
+
+        // Deterministic replay (`disable_wall_deadlines && entry_mode != Live`): preserve exact
+        // wire-arrival `quote_expiry_ms` validation while setting `frame_deadline_ms = 0` so no
+        // host-CPU wall-clock or per-stage budget truncation can ever fire during evaluation!
+        if entry_mode != EntryMode::Live && self.config.disable_wall_deadlines {
+            if raw_quote_expiry_ms <= eval_started_at_ms {
+                return Err("quote_expired");
+            }
+            return Ok((received_at_ms, eval_started_at_ms, raw_quote_expiry_ms, 0));
+        }
 
         // Original `earliest_expires_at_ms` may ONLY be tightened (min with frame deadline), NEVER extended!
         let frame_deadline_ms = raw_frame_deadline_ms.min(raw_quote_expiry_ms);
@@ -11124,11 +11195,14 @@ impl UnifiedOpportunityEvaluator {
                 p.self_heal_disabled_set,
                 true,
             )?;
-            let enum_deadline_b = ctx
-                .clock
-                .now_unix_ms()
-                .saturating_add(p.profile.enum_budget_ms)
-                .min(p.frame_deadline_ms);
+            let enum_deadline_b_f64 = if p.frame_deadline_ms == 0 {
+                f64::INFINITY
+            } else {
+                ctx.clock
+                    .now_unix_ms()
+                    .saturating_add(p.profile.enum_budget_ms)
+                    .min(p.frame_deadline_ms) as f64
+            };
             let enum_hint_b = FlatExecHint::enum_stage()
                 .with_tier(p.task_priority_tier)
                 .with_stream_weight(p.task_stream_weight)
@@ -11153,7 +11227,7 @@ impl UnifiedOpportunityEvaluator {
                             max_results: Some(self.config.raw_search_cap),
                             threads: self.config.enum_threads,
                             memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
-                            deadline_at_ms: enum_deadline_b as f64,
+                            deadline_at_ms: enum_deadline_b_f64,
                             cancel_flag: Some(&p.task.cancel_token),
                             clock: Some(ctx.clock),
                         },
@@ -11180,7 +11254,7 @@ impl UnifiedOpportunityEvaluator {
                             max_results: Some(self.config.raw_search_cap),
                             threads: self.config.enum_threads,
                             memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
-                            deadline_at_ms: enum_deadline_b as f64,
+                            deadline_at_ms: enum_deadline_b_f64,
                             cancel_flag: Some(&p.task.cancel_token),
                             clock: Some(ctx.clock),
                         },
@@ -11319,11 +11393,14 @@ impl UnifiedOpportunityEvaluator {
                 )
                 .map_err(|e| format!("revm_infra_error:open_r3a_session_pass_b:{e}"))?;
 
-            let r3a_deadline_b = ctx
-                .clock
-                .now_unix_ms()
-                .saturating_add(p.profile.r3a_budget_ms)
-                .min(p.frame_deadline_ms);
+            let r3a_deadline_b = if p.frame_deadline_ms == 0 {
+                0
+            } else {
+                ctx.clock
+                    .now_unix_ms()
+                    .saturating_add(p.profile.r3a_budget_ms)
+                    .min(p.frame_deadline_ms)
+            };
             let sizing_req_b = SizingRequest {
                 source: p.task.source,
                 chain_id: self.config.chain_id,
@@ -13227,11 +13304,12 @@ impl UnifiedOpportunityEvaluator {
         // Pre-flight R-21 cancellation check.
         if task.cancel_token.load(Ordering::Acquire) {
             self.metrics.cancelled_tasks.fetch_add(1, Ordering::Relaxed);
-            let cancel_ss_outcome = if ctx.clock.now_unix_ms() < frame_deadline_ms {
-                StateStreamEvalOutcome::Preempted
-            } else {
-                StateStreamEvalOutcome::DeadlineOrAborted
-            };
+            let cancel_ss_outcome =
+                if frame_deadline_ms == 0 || ctx.clock.now_unix_ms() < frame_deadline_ms {
+                    StateStreamEvalOutcome::Preempted
+                } else {
+                    StateStreamEvalOutcome::DeadlineOrAborted
+                };
             if is_state_stream {
                 let fin = finalize_causal(&causal, received_at_ms, cancel_ss_outcome);
                 self.emit_non_profitable_state_stream_completion(
@@ -13361,7 +13439,9 @@ impl UnifiedOpportunityEvaluator {
                 Some(tbl) => tbl,
                 None => {
                     self.metrics.cancelled_tasks.fetch_add(1, Ordering::Relaxed);
-                    let cancel_ss_outcome = if ctx.clock.now_unix_ms() < frame_deadline_ms {
+                    let cancel_ss_outcome = if frame_deadline_ms == 0
+                        || ctx.clock.now_unix_ms() < frame_deadline_ms
+                    {
                         StateStreamEvalOutcome::Preempted
                     } else {
                         StateStreamEvalOutcome::DeadlineOrAborted
@@ -13530,7 +13610,9 @@ impl UnifiedOpportunityEvaluator {
         //   (NEVER falling back to cold BlockScan when victim reverts or touches 0 known edges!);
         // - BlockScan: full base-table scan.
         let r2_t0 = ctx.clock.now_unix_ms();
-        let r2_deadline_ms = if profile.r2_budget_ms > 0 {
+        let r2_deadline_ms = if frame_deadline_ms == 0 {
+            0
+        } else if profile.r2_budget_ms > 0 {
             r2_t0
                 .saturating_add(profile.r2_budget_ms)
                 .min(frame_deadline_ms)
@@ -13882,9 +13964,18 @@ impl UnifiedOpportunityEvaluator {
         let enum_t0 = ctx.clock.now_unix_ms();
         let enum_mono_t0 = Instant::now();
         let enum_start_ns = Some(stage_now_ns());
-        let enum_deadline_ms = enum_t0
-            .saturating_add(profile.enum_budget_ms)
-            .min(frame_deadline_ms);
+        let enum_deadline_ms = if frame_deadline_ms == 0 {
+            0
+        } else {
+            enum_t0
+                .saturating_add(profile.enum_budget_ms)
+                .min(frame_deadline_ms)
+        };
+        let enum_deadline_f64 = if enum_deadline_ms == 0 {
+            f64::INFINITY
+        } else {
+            enum_deadline_ms as f64
+        };
         let funding_ids = table.funding_token_ids(&self.config.funding_tokens);
         let funding_empty = funding_ids.is_empty();
         let has_overlay = !is_block_scan
@@ -14599,9 +14690,13 @@ impl UnifiedOpportunityEvaluator {
                             return true;
                         };
                         let hop_r3a_t0 = ctx.clock.now_unix_ms();
-                        let hop_r3a_deadline_ms = hop_r3a_t0
-                            .saturating_add(profile.r3a_budget_ms)
-                            .min(frame_deadline_ms);
+                        let hop_r3a_deadline_ms = if frame_deadline_ms == 0 {
+                            0
+                        } else {
+                            hop_r3a_t0
+                                .saturating_add(profile.r3a_budget_ms)
+                                .min(frame_deadline_ms)
+                        };
                         let hop_sizing_req = SizingRequest {
                             source: task.source,
                             chain_id: self.config.chain_id,
@@ -14821,7 +14916,7 @@ impl UnifiedOpportunityEvaluator {
                             max_results: Some(self.config.raw_search_cap),
                             threads: self.config.enum_threads,
                             memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
-                            deadline_at_ms: enum_deadline_ms as f64,
+                            deadline_at_ms: enum_deadline_f64,
                             cancel_flag: Some(&task.cancel_token),
                             clock: Some(ctx.clock),
                         },
@@ -14849,7 +14944,7 @@ impl UnifiedOpportunityEvaluator {
                             max_results: Some(self.config.raw_search_cap),
                             threads: self.config.enum_threads,
                             memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
-                            deadline_at_ms: enum_deadline_ms as f64,
+                            deadline_at_ms: enum_deadline_f64,
                             cancel_flag: Some(&task.cancel_token),
                             clock: Some(ctx.clock),
                         },
@@ -14873,7 +14968,7 @@ impl UnifiedOpportunityEvaluator {
                             max_results: Some(self.config.raw_search_cap),
                             threads: self.config.enum_threads,
                             memory_limit_bytes: 256.0 * 1024.0 * 1024.0,
-                            deadline_at_ms: enum_deadline_ms as f64,
+                            deadline_at_ms: enum_deadline_f64,
                             cancel_flag: Some(&task.cancel_token),
                             clock: Some(ctx.clock),
                         },
@@ -14898,7 +14993,7 @@ impl UnifiedOpportunityEvaluator {
         let enum_base_deep_wait_us = mev_graph_enum::closure::last_base_deep_wait_us();
         let enum_worker_wait_us = mev_graph_enum::closure::last_enum_worker_wait_us();
         let enum_timed_out = (enum_res.cancelled && !task.cancel_token.load(Ordering::Acquire))
-            || ctx.clock.now_unix_ms() >= enum_deadline_ms;
+            || (enum_deadline_ms > 0 && ctx.clock.now_unix_ms() >= enum_deadline_ms);
         causal.enum_start_ns = enum_start_ns;
         causal.enum_end_ns = enum_end_ns;
         causal.enum_overlay_us = enum_overlay_us;
@@ -15608,8 +15703,10 @@ impl UnifiedOpportunityEvaluator {
                 populate_r3a_and_streaming_causal(&mut causal, &per_hop_state, &reports, true);
             }
             let empty_enum_ss_outcome = if was_cancelled {
-                if now_ms < frame_deadline_ms
-                    && (per_hop_state.cancelled_in_callback_sizing || now_ms < enum_deadline_ms)
+                if (frame_deadline_ms == 0 || now_ms < frame_deadline_ms)
+                    && (per_hop_state.cancelled_in_callback_sizing
+                        || enum_deadline_ms == 0
+                        || now_ms < enum_deadline_ms)
                 {
                     StateStreamEvalOutcome::Preempted
                 } else {
@@ -15927,11 +16024,12 @@ impl UnifiedOpportunityEvaluator {
             causal.r3a_end_ns = Some(stage_now_ns());
             if task.cancel_token.load(Ordering::Acquire) {
                 self.metrics.cancelled_tasks.fetch_add(1, Ordering::Relaxed);
-                let cancel_ss_outcome = if ctx.clock.now_unix_ms() < frame_deadline_ms {
-                    StateStreamEvalOutcome::Preempted
-                } else {
-                    StateStreamEvalOutcome::DeadlineOrAborted
-                };
+                let cancel_ss_outcome =
+                    if frame_deadline_ms == 0 || ctx.clock.now_unix_ms() < frame_deadline_ms {
+                        StateStreamEvalOutcome::Preempted
+                    } else {
+                        StateStreamEvalOutcome::DeadlineOrAborted
+                    };
                 if is_state_stream {
                     let fin = finalize_causal(&causal, received_at_ms, cancel_ss_outcome);
                     self.emit_non_profitable_state_stream_completion(
@@ -16085,9 +16183,13 @@ impl UnifiedOpportunityEvaluator {
         let r3a_t0 = ctx.clock.now_unix_ms();
         let r3a_spent_ms = per_hop_state.r3a_wall_us / 1_000;
         let r3a_rem_budget_ms = profile.r3a_budget_ms.saturating_sub(r3a_spent_ms).max(1);
-        let r3a_deadline_ms = r3a_t0
-            .saturating_add(r3a_rem_budget_ms)
-            .min(frame_deadline_ms);
+        let r3a_deadline_ms = if frame_deadline_ms == 0 {
+            0
+        } else {
+            r3a_t0
+                .saturating_add(r3a_rem_budget_ms)
+                .min(frame_deadline_ms)
+        };
         let sizing_req = SizingRequest {
             source: task.source,
             chain_id: self.config.chain_id,
@@ -16679,8 +16781,8 @@ impl UnifiedOpportunityEvaluator {
             self.metrics.cancelled_tasks.fetch_add(1, Ordering::Relaxed);
             let now_ms = ctx.clock.now_unix_ms();
             let sizing_cancel_ss_outcome = if task.cancel_token.load(Ordering::Acquire)
-                && now_ms < frame_deadline_ms
-                && now_ms < r3a_deadline_ms
+                && (frame_deadline_ms == 0 || now_ms < frame_deadline_ms)
+                && (r3a_deadline_ms == 0 || now_ms < r3a_deadline_ms)
             {
                 StateStreamEvalOutcome::Preempted
             } else {
@@ -16935,10 +17037,11 @@ mod tests {
     };
     use secp256k1::{Message, Secp256k1, SecretKey};
 
+    use crate::pricing::LoopbackRethHistoricalStateReader;
     use crate::r2_overlay::{
         build_batch_probe_owner_code, build_batch_recorder_code,
-        compile_startup_prefix_batch_probe, CommitSnapshotMeta, OfflineSqliteStateFixture,
-        R2OverlayCoordinator, StartupPrefixLegSpec,
+        compile_startup_prefix_batch_probe, CommitSnapshotMeta, R2OverlayCoordinator,
+        StartupPrefixLegSpec,
     };
     use crate::ready::{ActivationDocument, ReadyTopologyBundle, SelectorFamilyCatalog};
     use crate::telemetry::{GapReportV2, UnifiedTelemetryConfig, WideCap2000RecallReport};
@@ -16951,8 +17054,6 @@ mod tests {
         PoolLegBinding, PoolLegRefreshIndex, ScopedPoolLegDispatcher, ScopedPoolLegSlice,
     };
 
-    const STAGE0_SQLITE_FIXTURE: &str =
-        "/mnt/reth/golden-stage0-state/r20261225-729c7db1/package-b-state-fixture/state-snapshot-26708683-26708787.sqlite";
     const BOTVM_EXECUTOR: Address = address!("c02fc3e648d963f146f60bceb3c5a5488eb333e9");
     const BOTVM_OWNER: Address = address!("b8578b6de173c8554ff0390db5a7effa567dda3c");
     const SYNTH_PARENT_HASH: B256 =
@@ -17456,26 +17557,32 @@ mod tests {
     }
 
     fn load_botvm_and_weth_from_sqlite() -> Result<SqliteBotVmState, String> {
-        let sqlite = OfflineSqliteStateFixture::open_readonly(STAGE0_SQLITE_FIXTURE, 26_708_683)?;
-        let (_, botvm_opt) = sqlite
-            .read_account_and_code(BOTVM_EXECUTOR, 26_708_683)?
-            .ok_or_else(|| "missing BotVM v5 in sqlite".to_string())?;
-        let botvm_code = botvm_opt.ok_or_else(|| "missing BotVM v5 code".to_string())?;
-        let (_, weth_opt) = sqlite
-            .read_account_and_code(WETH_ADDRESS, 26_708_683)?
-            .ok_or_else(|| "missing WETH in sqlite".to_string())?;
-        let weth_code = weth_opt.ok_or_else(|| "missing WETH code".to_string())?;
-        let mut slots = Vec::new();
-        for i in 0u64..8u64 {
-            let s = U256::from(i);
-            let v = sqlite
-                .inner()
-                .read_storage_at_block(BOTVM_EXECUTOR, s, 26_708_683)?;
-            if !v.is_zero() {
-                slots.push((s, v));
-            }
-        }
-        Ok((botvm_code, weth_code, slots))
+        static CACHED: std::sync::OnceLock<Result<SqliteBotVmState, String>> =
+            std::sync::OnceLock::new();
+        CACHED
+            .get_or_init(|| {
+                use mev_revm::HistoricalStateReader;
+                let reader = LoopbackRethHistoricalStateReader::default_loopback()?;
+                let (bn, bh) = reader.fetch_latest_block_number_and_hash()?;
+                let botvm_code = reader.read_code_at_address(bn, bh, BOTVM_EXECUTOR)?.to_vec();
+                if botvm_code.is_empty() {
+                    return Err("missing BotVM v5 bytecode on local Reth".to_string());
+                }
+                let weth_code = reader.read_code_at_address(bn, bh, WETH_ADDRESS)?.to_vec();
+                if weth_code.is_empty() {
+                    return Err("missing WETH bytecode on local Reth".to_string());
+                }
+                let mut slots = Vec::new();
+                for i in 0u64..8u64 {
+                    let s = U256::from(i);
+                    let v = reader.read_storage(bn, bh, BOTVM_EXECUTOR, s)?;
+                    if !v.is_zero() {
+                        slots.push((s, v));
+                    }
+                }
+                Ok((botvm_code, weth_code, slots))
+            })
+            .clone()
     }
 
     struct MockVictimSim {
@@ -17983,7 +18090,11 @@ mod tests {
         let pool_broken = address!("5000000000000000000000000000000000000001");
         let pool_good = address!("5000000000000000000000000000000000000002");
 
-        let revert_only_code = [0x60, 0x00, 0x60, 0x00, 0xfd]; // PUSH1 0; PUSH1 0; REVERT
+        // 4-byte custom-error revert (`0xdeadbeef`) so C12.0 prefix-interference guard cleanly
+        // isolates this as a genuine pool revert rather than an empty-bytes funding/prefix revert.
+        let revert_only_code = [
+            0x63, 0xde, 0xad, 0xbe, 0xef, 0x60, 0x00, 0x52, 0x60, 0x04, 0x60, 0x1c, 0xfd,
+        ];
         let erc20_code = build_test_erc20_code();
         let good_payout_code =
             build_test_erc20_payout_code(WETH_ADDRESS, U256::from(50_000_000_000_000_000u128));
@@ -24529,7 +24640,11 @@ mod tests {
         );
 
         // --- End-to-end reverting State-Stream cycle: standby PropAMM active R2 leg + reverting static public leg ---
-        let revert_only_code = [0x60, 0x00, 0x60, 0x00, 0xfd];
+        // 4-byte custom-error revert (`0xdeadbeef`) so C12.0 prefix-interference guard cleanly
+        // isolates the pool revert as ConfirmedSelfRevert.
+        let revert_only_code = [
+            0x63, 0xde, 0xad, 0xbe, 0xef, 0x60, 0x00, 0x52, 0x60, 0x04, 0x60, 0x1c, 0xfd,
+        ];
         let erc20_code = build_test_erc20_code();
         let prefix_payout_code =
             build_test_erc20_payout_code(tok_mid, U256::from(20_000_000_000_000_000u128));
@@ -27107,20 +27222,8 @@ mod tests {
     #[test]
     fn c12_1_live_equivalent_replay_enforces_real_deadlines_and_preemption() -> Result<(), String> {
         let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
-        use alloy_primitives::KECCAK256_EMPTY;
-        use mev_contracts::{BlockHeaderSummary, ShardedQuoteMap};
-        use mev_revm::sqlite_fixture::{
-            write_recorded_sqlite_fixture, RecordedTapeAccountState, RecordedTapeHeader,
-            RecordedTapeStateDump,
-        };
-
-        let dir = std::env::temp_dir().join(format!(
-            "mev_c12_1_live_equiv_{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).map_err(|e| format!("mkdir: {e}"))?;
-        let sqlite_path = dir.join("tape-state.sqlite");
+        use mev_contracts::ShardedQuoteMap;
+        use mev_revm::{HistoricalAccountState, HistoricalStateReader, StateDbConfig};
 
         let bh = B256::repeat_byte(0x88);
         let blk_num = 26_800_500u64;
@@ -27128,60 +27231,82 @@ mod tests {
         let weth = WETH_ADDRESS;
         let usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
 
-        // 1. Write a minimal self-contained SQLite state fixture via `write_recorded_sqlite_fixture`
-        //    and open `StateDb::open_offline_sqlite` directly on `RevmCoreInner` (ZERO
-        //    `PreSizingStateSeeder`!).
-        let exec_code = vec![0x60, 0x00, 0x60, 0x00, 0xf3];
-        let exec_hash = alloy_primitives::keccak256(&exec_code);
-        let mut dump = RecordedTapeStateDump {
-            base_block: blk_num,
-            headers: vec![RecordedTapeHeader {
-                header: BlockHeaderSummary {
-                    number: blk_num,
-                    hash: bh,
-                    parent_hash: B256::repeat_byte(0x87),
-                    timestamp_sec: 1_798_500_000,
-                    base_fee_per_gas_wei: 1_000_000_000,
-                    gas_limit: 36_000_000,
-                    gas_used: 15_000_000,
-                    slot: None,
-                },
-                coinbase: Address::ZERO,
-                prevrandao: B256::ZERO,
-            }],
-            ..RecordedTapeStateDump::default()
-        };
-        dump.bytecodes.insert(exec_hash, exec_code);
-        dump.base_accounts.insert(
-            BOTVM_EXECUTOR,
-            RecordedTapeAccountState {
-                exists: true,
-                nonce: 1,
-                balance: U256::ZERO,
-                code_hash: exec_hash,
-            },
-        );
-        dump.base_accounts.insert(
-            BOTVM_OWNER,
-            RecordedTapeAccountState {
-                exists: true,
-                nonce: 5,
-                balance: U256::from(10_000_000_000_000_000_000u128),
-                code_hash: KECCAK256_EMPTY,
-            },
-        );
-        write_recorded_sqlite_fixture(&sqlite_path, &dump)
-            .map_err(|e| format!("write_recorded_sqlite_fixture: {e}"))?;
+        // 1. Construct a self-contained mock `HistoricalStateReader` and open
+        //    `StateDb::open_historical_rpc` directly on `RevmCoreInner` (ZERO SQLite!).
+        struct MockHistReader {
+            blk_num: u64,
+            bh: B256,
+            exec_code: Bytes,
+        }
+        impl HistoricalStateReader for MockHistReader {
+            fn resolve_block_number(&self, block_hash: B256) -> Result<Option<u64>, String> {
+                Ok((block_hash == self.bh).then_some(self.blk_num))
+            }
+            fn read_account(
+                &self,
+                _block_number: u64,
+                block_hash: B256,
+                address: Address,
+            ) -> Result<Option<HistoricalAccountState>, String> {
+                if block_hash != self.bh {
+                    return Ok(None);
+                }
+                if address == BOTVM_EXECUTOR {
+                    Ok(Some(HistoricalAccountState::from_parts(
+                        1,
+                        U256::ZERO,
+                        self.exec_code.clone(),
+                    )))
+                } else if address == BOTVM_OWNER {
+                    Ok(Some(HistoricalAccountState::from_parts(
+                        5,
+                        U256::from(10_000_000_000_000_000_000u128),
+                        Bytes::new(),
+                    )))
+                } else {
+                    Ok(None)
+                }
+            }
+            fn read_storage(
+                &self,
+                _block_number: u64,
+                _block_hash: B256,
+                _address: Address,
+                _slot: U256,
+            ) -> Result<U256, String> {
+                Ok(U256::ZERO)
+            }
+            fn read_code_at_address(
+                &self,
+                _block_number: u64,
+                _block_hash: B256,
+                address: Address,
+            ) -> Result<Bytes, String> {
+                if address == BOTVM_EXECUTOR {
+                    Ok(self.exec_code.clone())
+                } else {
+                    Ok(Bytes::new())
+                }
+            }
+            fn read_block_hash(&self, block_number: u64) -> Result<B256, String> {
+                if block_number == self.blk_num {
+                    Ok(self.bh)
+                } else {
+                    Ok(B256::repeat_byte(0x87))
+                }
+            }
+        }
 
-        let fixture = Arc::new(
-            mev_revm::OfflineSqliteStateFixture::open_readonly(&sqlite_path)
-                .map_err(|e| format!("open fixture: {e}"))?,
-        );
-        let state_db = Arc::new(
-            mev_revm::StateDb::open_offline_sqlite(Arc::clone(&fixture))
-                .map_err(|e| format!("open_offline_sqlite: {e}"))?,
-        );
-        assert!(state_db.has_offline_sqlite());
+        let reader: Arc<dyn HistoricalStateReader> = Arc::new(MockHistReader {
+            blk_num,
+            bh,
+            exec_code: Bytes::from_static(&[0x60, 0x00, 0x60, 0x00, 0xf3]),
+        });
+        let state_db = Arc::new(mev_revm::StateDb::open_historical_rpc(
+            reader,
+            StateDbConfig::production_strict(),
+        ));
+        assert!(state_db.has_historical_reader());
         assert!(!state_db.has_mdbx());
         let revm = Arc::new(RevmCoreInner::new_inproc(Arc::clone(&state_db), 2)?);
 
@@ -27404,7 +27529,7 @@ mod tests {
             .expect_err("LiveEquivalent MUST hard-reject warmup_evaluator shared cache");
         assert!(err_warm.contains("live_equivalent_replay_forbidden"), "err={err_warm}");
 
-        // 3. Clean `LiveEquivalent` evaluator backed natively by `StateDb::open_offline_sqlite`:
+        // 3. Clean `LiveEquivalent` evaluator backed natively by `StateDb::open_historical_rpc`:
         let clean_eval = UnifiedOpportunityEvaluator::new(
             live_equiv_cfg,
             Arc::clone(&revm),
@@ -27429,21 +27554,20 @@ mod tests {
         assert!(preempt_rec.cancelled);
         assert_eq!(preempt_rec.outcome_label, "cancelled_before_eval");
 
-        //    (c) Live frame evaluates end-to-end through offline SQLite `StateDb` (no seeder!)
-        //        and confirms `StateDb` serves owner balance cleanly via native SQLite backend.
+        //    (c) Live frame evaluates end-to-end through `HistoricalRpc` `StateDb`
+        //        and confirms `StateDb` serves owner balance cleanly via native `HistoricalRpc`.
         let (ok_out, ok_rec) = clean_eval
             .evaluate_opportunity_task_detailed(&mk_ss_task(12, now, now + 2_000, false), &ctx)?;
         assert!(ok_out.evaluated);
         assert!(!ok_rec.cancelled);
         let owner_bal = revm
             .read_owner_eth_balance_inproc(bh, BOTVM_OWNER)
-            .map_err(|e| format!("read owner balance from offline sqlite StateDb: {e}"))?;
+            .map_err(|e| format!("read owner balance from HistoricalRpc StateDb: {e}"))?;
         assert_eq!(
             owner_bal,
             Some(U256::from(10_000_000_000_000_000_000u128))
         );
 
-        let _ = std::fs::remove_dir_all(&dir);
         Ok(())
     }
 
@@ -41435,6 +41559,91 @@ mod tests {
         );
         let newest_cd = (RECENT_MEMPOOL_SENDERS_MAX_ENTRIES as u64 + 1).to_be_bytes();
         assert!(cache.lookup_by_call(to_addr, &newest_cd).is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn cut1_deterministic_disable_wall_deadlines_gates_eval_budgets_only_in_replay() -> Result<(), String> {
+        let clock = VirtualClock::new(1_798_500_000_000);
+        let now_ms = clock.now_unix_ms();
+        let revm = Arc::new(RevmCoreInner::new_memory_only_inproc(1)?);
+        let det_eval = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                eval_budget_ms: 280,
+                disable_wall_deadlines: true,
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&revm),
+            None,
+            None,
+            None,
+        );
+        let wall1x_eval = UnifiedOpportunityEvaluator::new(
+            UnifiedEvaluatorConfig {
+                eval_budget_ms: 280,
+                disable_wall_deadlines: false,
+                ..UnifiedEvaluatorConfig::default()
+            },
+            Arc::clone(&revm),
+            None,
+            None,
+            None,
+        );
+
+        let mk_frame = |rec_ms: u64, exp_ms: f64| StreamFrameSnapshot {
+            stream_name: "bombora".into(),
+            ws_url: "wss://example.invalid".into(),
+            connection_epoch: 1,
+            seq: 1,
+            target_block: Some(26_740_001),
+            target_slot: None,
+            fee_recipient: None,
+            has_trusted_metadata: true,
+            received_at_ms: rec_ms as f64,
+            earliest_expires_at_ms: exp_ms,
+            active_venue_count: 1,
+            venues: Vec::new(),
+            priced_addresses: Vec::new(),
+            state_diff_addresses: Vec::new(),
+            withdrawn_addresses: Vec::new(),
+            conflicting_addresses: Vec::new(),
+            merged_state_diff: BTreeMap::new(),
+            state_diff_digest: format!("{:#x}", B256::repeat_byte(0x01)),
+            slot_count: 0,
+            venue_input_digests: None,
+        };
+
+        let fr = mk_frame(now_ms, (now_ms + 5_000) as f64);
+
+        // 1. Deterministic replay (`disable_wall_deadlines: true`, `EntryMode::Replay`):
+        //    `frame_deadline_ms == 0` (unlimited eval budget), while `quote_expiry_ms` preserves wire TTL!
+        let (_, _, exp_det, dl_det) = det_eval
+            .effective_timestamps(now_ms, Some(&fr), EntryMode::Replay, &clock)
+            .map_err(|e| format!("det replay unexpected reject: {e}"))?;
+        assert_eq!(dl_det, 0, "deterministic replay must disable frame_deadline_ms");
+        assert_eq!(exp_det, now_ms + 5_000);
+
+        // Already-expired frame at wire arrival time is still deterministically rejected!
+        let fr_expired = mk_frame(now_ms - 500, (now_ms - 1) as f64);
+        assert_eq!(
+            det_eval.effective_timestamps(now_ms - 500, Some(&fr_expired), EntryMode::Replay, &clock),
+            Err("quote_expired")
+        );
+
+        // 2. Live (`EntryMode::Live`): ignores `disable_wall_deadlines: true` and keeps exact live budget!
+        let (_, _, exp_live, dl_live) = det_eval
+            .effective_timestamps(now_ms, Some(&fr), EntryMode::Live, &clock)
+            .map_err(|e| format!("live unexpected reject: {e}"))?;
+        assert_eq!(dl_live, now_ms + 280);
+        assert_eq!(exp_live, now_ms + 280);
+
+        // 3. Wall1x (`disable_wall_deadlines: false`, `EntryMode::Replay`): keeps exact live budget!
+        let (_, _, exp_w1x, dl_w1x) = wall1x_eval
+            .effective_timestamps(now_ms, Some(&fr), EntryMode::Replay, &clock)
+            .map_err(|e| format!("wall1x unexpected reject: {e}"))?;
+        assert_eq!(dl_w1x, now_ms + 280);
+        assert_eq!(exp_w1x, now_ms + 280);
+
         Ok(())
     }
 }
