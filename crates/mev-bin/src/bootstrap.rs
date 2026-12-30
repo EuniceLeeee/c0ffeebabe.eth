@@ -5910,6 +5910,22 @@ fn apply_verified_tip_to_target_env(target_env: &mut WireTargetEnv, tip: &Verifi
     }
 }
 
+/// Advances `wire_req.parent_hash` and `wire_req.target_env` to `tip`, and clamps any explicit
+/// per-edge `gas_price` up to `wire_req.target_env.base_fee_per_gas` so `tip_following` retries
+/// across a rising mainnet `baseFeePerGas` never trigger REVM `GasPriceLessThanBasefee` (`C15`).
+fn apply_verified_tip_to_wire_req(wire_req: &mut WireMdbxDirtyEdgeReq, tip: &VerifiedMdbxTip) {
+    wire_req.parent_hash = tip.block_hash;
+    apply_verified_tip_to_target_env(&mut wire_req.target_env, tip);
+    let min_gas_price = wire_req.target_env.base_fee_per_gas;
+    for edge in &mut wire_req.edges {
+        if let Some(gp) = edge.gas_price.as_mut() {
+            if *gp < min_gas_price {
+                *gp = min_gas_price;
+            }
+        }
+    }
+}
+
 struct EnvSensitiveCandidate {
     req_idx: usize,
     base_amount_in: U256,
@@ -5953,6 +5969,8 @@ pub struct ProductionL0EdgeQuoter {
     readset_collector: Option<Arc<L0ReadSetCollector>>,
     #[cfg(test)]
     recorded_dirty_batch_sizes: Mutex<Vec<usize>>,
+    #[cfg(test)]
+    test_mdbx_tip_override: Mutex<VecDeque<VerifiedMdbxTip>>,
 }
 
 impl ProductionL0EdgeQuoter {
@@ -6006,6 +6024,8 @@ impl ProductionL0EdgeQuoter {
             readset_collector: None,
             #[cfg(test)]
             recorded_dirty_batch_sizes: Mutex::new(Vec::new()),
+            #[cfg(test)]
+            test_mdbx_tip_override: Mutex::new(VecDeque::new()),
         }
     }
 
@@ -6029,6 +6049,15 @@ impl ProductionL0EdgeQuoter {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         std::mem::take(&mut *guard)
+    }
+
+    #[cfg(test)]
+    fn set_test_mdbx_tip_override(&self, tips: Vec<VerifiedMdbxTip>) {
+        let mut guard = self
+            .test_mdbx_tip_override
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *guard = tips.into_iter().collect();
     }
 
     fn set_active_header(&self, header: &BlockHeaderSummary) {
@@ -6194,6 +6223,19 @@ impl ProductionL0EdgeQuoter {
     }
 
     fn resolve_latest_mdbx_tip(&self) -> Result<Option<VerifiedMdbxTip>, L0ProbeError> {
+        #[cfg(test)]
+        {
+            let mut guard = self
+                .test_mdbx_tip_override
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if guard.len() > 1 {
+                return Ok(guard.pop_front());
+            }
+            if let Some(&tip) = guard.front() {
+                return Ok(Some(tip));
+            }
+        }
         let state_db = Arc::clone(self.revm_core.state_db());
         let tip_res = run_on_flat_bulk_cutover("l0-cold-start-tip-hash", move || {
             state_db.tip_status()
@@ -6307,11 +6349,7 @@ impl ProductionL0EdgeQuoter {
                                         if tip_following && self.has_mdbx {
                                             if let Ok(Some(latest)) = self.resolve_latest_mdbx_tip()
                                             {
-                                                wire_req.parent_hash = latest.block_hash;
-                                                apply_verified_tip_to_target_env(
-                                                    &mut wire_req.target_env,
-                                                    &latest,
-                                                );
+                                                apply_verified_tip_to_wire_req(wire_req, &latest);
                                             }
                                         }
                                         Self::wait_delayed_retry_backoff(Duration::from_millis(
@@ -6335,8 +6373,7 @@ impl ProductionL0EdgeQuoter {
                     if resp.state_masking_active {
                         if tip_following && self.has_mdbx && attempt + 1 < max_attempts {
                             if let Ok(Some(latest)) = self.resolve_latest_mdbx_tip() {
-                                wire_req.parent_hash = latest.block_hash;
-                                apply_verified_tip_to_target_env(&mut wire_req.target_env, &latest);
+                                apply_verified_tip_to_wire_req(wire_req, &latest);
                             }
                             Self::wait_delayed_retry_backoff(Duration::from_millis(
                                 L0_DIRTY_EVM_SEQLOCK_BASE_DELAY_MS
@@ -6357,11 +6394,7 @@ impl ProductionL0EdgeQuoter {
                         if attempt + 1 < max_attempts {
                             if tip_following && self.has_mdbx {
                                 if let Ok(Some(latest)) = self.resolve_latest_mdbx_tip() {
-                                    wire_req.parent_hash = latest.block_hash;
-                                    apply_verified_tip_to_target_env(
-                                        &mut wire_req.target_env,
-                                        &latest,
-                                    );
+                                    apply_verified_tip_to_wire_req(wire_req, &latest);
                                 }
                             }
                             Self::wait_delayed_retry_backoff(Duration::from_millis(
@@ -6378,11 +6411,7 @@ impl ProductionL0EdgeQuoter {
                         if tip_following && self.has_mdbx && attempt + 1 < max_attempts {
                             match self.resolve_latest_mdbx_tip() {
                                 Ok(Some(latest)) => {
-                                    wire_req.parent_hash = latest.block_hash;
-                                    apply_verified_tip_to_target_env(
-                                        &mut wire_req.target_env,
-                                        &latest,
-                                    );
+                                    apply_verified_tip_to_wire_req(wire_req, &latest);
                                 }
                                 Ok(None) | Err(L0ProbeError::RetryableInfra(_)) => {}
                                 Err(err) => return Err(err),
@@ -6413,8 +6442,7 @@ impl ProductionL0EdgeQuoter {
                     if is_seqlock && attempt + 1 < max_attempts {
                         if tip_following && self.has_mdbx {
                             if let Ok(Some(latest)) = self.resolve_latest_mdbx_tip() {
-                                wire_req.parent_hash = latest.block_hash;
-                                apply_verified_tip_to_target_env(&mut wire_req.target_env, &latest);
+                                apply_verified_tip_to_wire_req(wire_req, &latest);
                             }
                         }
                         Self::wait_delayed_retry_backoff(Duration::from_millis(
@@ -6477,12 +6505,6 @@ impl ProductionL0EdgeQuoter {
             let mut merged_balances: HashMap<Address, U256> = HashMap::with_capacity(tokens.len());
             let mut merged_discovered: HashMap<Address, (Address, U256)> = HashMap::new();
             for tok_chunk in tokens.chunks(L0_COLD_START_TIP_FOLLOWING_CHUNK_SIZE) {
-                if self.has_mdbx {
-                    if let Some(latest) = self.resolve_latest_mdbx_tip_with_retry()? {
-                        *effective_parent_hash = latest.block_hash;
-                        apply_verified_tip_to_target_env(target_env, &latest);
-                    }
-                }
                 let (bals, disc) = self.read_balances_and_discover_slots_via_dirty_evm(
                     tok_chunk,
                     discover_slots,
@@ -6496,6 +6518,12 @@ impl ProductionL0EdgeQuoter {
                 merged_discovered.extend(disc);
             }
             return Ok((merged_balances, merged_discovered));
+        }
+        if tip_following && self.has_mdbx {
+            if let Some(latest) = self.resolve_latest_mdbx_tip_with_retry()? {
+                *effective_parent_hash = latest.block_hash;
+                apply_verified_tip_to_target_env(target_env, &latest);
+            }
         }
         let bal_cd = hex_to_bytes_strict(
             &fast_balance_of_calldata(&format!("{:#x}", self.executor))
@@ -6530,7 +6558,7 @@ impl ProductionL0EdgeQuoter {
                     data: bal_bytes.clone(),
                     value: U256::ZERO,
                     gas_limit: 250_000,
-                    gas_price: Some(target_env.base_fee_per_gas),
+                    gas_price: None,
                     recorder: None,
                     recorder_code_bundle_id: None,
                     extra_overrides: Vec::new(),
@@ -6620,7 +6648,7 @@ impl ProductionL0EdgeQuoter {
                         data: bal_bytes.clone(),
                         value: U256::ZERO,
                         gas_limit: 250_000,
-                        gas_price: Some(target_env.base_fee_per_gas),
+                        gas_price: None,
                         recorder: None,
                         recorder_code_bundle_id: None,
                         extra_overrides: vec![WireMdbxAccountOverride {
@@ -6753,7 +6781,7 @@ impl ProductionL0EdgeQuoter {
                     data: Bytes::from(cd.clone()),
                     value: U256::ZERO,
                     gas_limit: L0_PROBE_TX_GAS_LIMIT.min(gas_cap.saturating_add(500_000)),
-                    gas_price: Some(target_env.base_fee_per_gas.max(1)),
+                    gas_price: None,
                     recorder: Some(self.recorder),
                     recorder_code_bundle_id: None,
                     extra_overrides: extra_ov.clone(),
@@ -6894,6 +6922,20 @@ impl ProductionL0EdgeQuoter {
                     })
                 })
                 .collect();
+        }
+
+        // Step 1 compilation over large cold-start batches can span multiple mainnet blocks;
+        // refresh the verified MDBX tip right before Step 2 balance/slot discovery (and Step 3
+        // for native-ETH-only batches) so `effective_parent_hash` and `target_env` stay fresh.
+        if tip_following && self.has_mdbx {
+            match self.resolve_latest_mdbx_tip_with_retry() {
+                Ok(Some(latest)) => {
+                    effective_parent_hash = latest.block_hash;
+                    apply_verified_tip_to_target_env(&mut target_env, &latest);
+                }
+                Ok(None) => {}
+                Err(err) => return vec![Err(err); reqs.len()],
+            }
         }
 
         // 2. Resolve ERC-20 `token_in` live balances & discover uncached balance slots strictly
@@ -7367,7 +7409,7 @@ impl ProductionL0EdgeQuoter {
                                         value: U256::ZERO,
                                         gas_limit: L0_PROBE_TX_GAS_LIMIT
                                             .min(gas_cap.saturating_add(500_000)),
-                                        gas_price: Some(target_env.base_fee_per_gas.max(1)),
+                                        gas_price: None,
                                         recorder: Some(self.recorder),
                                         recorder_code_bundle_id: None,
                                         extra_overrides: vec![ov.clone()],
@@ -27541,5 +27583,456 @@ mod tests {
             "with advanced tip timestamp, staleness check MUST pass!"
         );
         assert_eq!(res_live.amount_out_raw, Some(expected_out));
+    }
+
+    #[test]
+    fn c15_apply_verified_tip_to_wire_req_clamps_stale_gas_price_and_preserves_none_or_higher() {
+        let old_hash = B256::repeat_byte(0x29);
+        let new_hash = B256::repeat_byte(0x32);
+        let old_basefee = 61_538_110u64;
+        let new_basefee = 66_859_672u64;
+        let higher_gas_price = 100_000_000u64;
+        let owner = Address::repeat_byte(0x01);
+        let target = Address::repeat_byte(0x02);
+
+        let make_edge = |id: &str, gas_price: Option<u64>| WireMdbxDirtyEdgeInput {
+            id: Some(id.to_string()),
+            from: owner,
+            to: target,
+            data: Bytes::new(),
+            value: U256::ZERO,
+            gas_limit: 250_000,
+            gas_price,
+            recorder: None,
+            recorder_code_bundle_id: None,
+            extra_overrides: Vec::new(),
+        };
+
+        let mut wire_req = WireMdbxDirtyEdgeReq {
+            chain_id: 1,
+            parent_hash: old_hash,
+            target_env: WireTargetEnv {
+                number: 26_740_829,
+                timestamp: 1_798_500_000,
+                gas_limit: 36_000_000,
+                base_fee_per_gas: old_basefee,
+                fee_recipient: Address::ZERO,
+                prevrandao: Some(B256::repeat_byte(0x11)),
+                excess_blob_gas: 0,
+            },
+            blob_base_fee: None,
+            required_code_bundle_ids: Vec::new(),
+            shared_state_overrides: Vec::new(),
+            default_recorder_code_bundle_id: None,
+            harness_addresses: vec![owner],
+            edges: vec![
+                make_edge("edge-none", None),
+                make_edge("edge-stale", Some(old_basefee)),
+                make_edge("edge-higher", Some(higher_gas_price)),
+            ],
+            max_threads: Some(1),
+            deadline_ms_from_now: None,
+            skip_witness: false,
+            touched_accounts_aware: false,
+        };
+
+        let rising_tip = VerifiedMdbxTip {
+            block_number: 26_740_832,
+            block_hash: new_hash,
+            timestamp_sec: Some(1_798_500_036),
+            base_fee_per_gas_wei: Some(new_basefee),
+            gas_limit: Some(36_000_000),
+        };
+        apply_verified_tip_to_wire_req(&mut wire_req, &rising_tip);
+
+        assert_eq!(wire_req.parent_hash, new_hash);
+        assert_eq!(wire_req.target_env.number, 26_740_832);
+        assert_eq!(wire_req.target_env.timestamp, 1_798_500_036);
+        assert_eq!(wire_req.target_env.base_fee_per_gas, new_basefee);
+        assert_eq!(wire_req.edges[0].gas_price, None);
+        assert_eq!(
+            wire_req.edges[1].gas_price,
+            Some(new_basefee),
+            "stale explicit gas_price MUST be raised to new base_fee_per_gas"
+        );
+        assert_eq!(
+            wire_req.edges[2].gas_price,
+            Some(higher_gas_price),
+            "explicit gas_price above new base_fee_per_gas MUST be preserved"
+        );
+
+        // Falling baseFee must leave `None` as `None` and higher explicit gas prices untouched.
+        let falling_hash = B256::repeat_byte(0x33);
+        let falling_tip = VerifiedMdbxTip {
+            block_number: 26_740_833,
+            block_hash: falling_hash,
+            timestamp_sec: Some(1_798_500_048),
+            base_fee_per_gas_wei: Some(65_220_050),
+            gas_limit: Some(36_000_000),
+        };
+        apply_verified_tip_to_wire_req(&mut wire_req, &falling_tip);
+        assert_eq!(wire_req.parent_hash, falling_hash);
+        assert_eq!(wire_req.target_env.base_fee_per_gas, 65_220_050);
+        assert_eq!(wire_req.edges[0].gas_price, None);
+        assert_eq!(wire_req.edges[1].gas_price, Some(new_basefee));
+        assert_eq!(wire_req.edges[2].gas_price, Some(higher_gas_price));
+    }
+
+    #[test]
+    fn c15_stale_tip_retry_with_rising_basefee_succeeds_without_gas_price_less_than_basefee() {
+        use alloy_primitives::KECCAK256_EMPTY;
+        use mev_revm::state_db::{
+            decode_compact_bytecode, encode_compact_bytecode, RethAccount, StateDbConfig,
+        };
+
+        let old_block = 26_740_829u64;
+        let new_block = 26_740_832u64;
+        let old_ts = 1_798_500_000u64;
+        let new_ts = old_ts + 36;
+        let old_hash = B256::repeat_byte(0x29);
+        let new_hash = B256::repeat_byte(0x32);
+        let old_basefee = 61_538_110u64;
+        let new_basefee = 66_859_672u64;
+        let higher_gas_price = 100_000_000u64;
+
+        let owner = Address::repeat_byte(0x01);
+        let exec = Address::repeat_byte(0xe1);
+        let recorder = l0_single_leg_recorder_address(exec);
+        let gasprice_echo = Address::repeat_byte(0x55);
+        let weth = WETH_ADDRESS;
+        let expected_weth_bal = U256::from(987_654_321u64);
+        let expected_weth_slot = U256::from_be_slice(exec.into_word().as_slice());
+
+        // 7-byte contract returning `GASPRICE` (32-byte big-endian):
+        // GASPRICE (0x3a); PUSH0 (0x5f); MSTORE (0x52); PUSH1 0x20; PUSH0; RETURN (0xf3)
+        let gasprice_echo_code: Vec<u8> = vec![0x3a, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3];
+        // Minimal ERC-20 `balanceOf(address)` returning `SLOAD(holder)`.
+        let erc20_code: Vec<u8> = vec![
+            0x60, 0x00, 0x35, 0x60, 0xe0, 0x1c, 0x63, 0x70, 0xa0, 0x82, 0x31, 0x14, 0x60, 0x1a,
+            0x57, 0x60, 0x24, 0x35, 0x60, 0x04, 0x35, 0x55, 0x00, 0x00, 0x00, 0x00, 0x5b, 0x60,
+            0x04, 0x35, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        // Minimal BotVM executor for native-ETH probe: accepts ETH transfer or calls
+        // `recorder.record(100, 0, 0, expected_out)`.
+        let expected_out = U256::from(42_000_000u64);
+        let rec_sel = keccak256(b"record(uint256,uint256,uint256,uint256)");
+        let mut exec_code: Vec<u8> = Vec::new();
+        exec_code.extend_from_slice(&[0x36, 0x60, 0x05, 0x57, 0x00, 0x5b]);
+        exec_code.push(0x63);
+        exec_code.extend_from_slice(&rec_sel.as_slice()[0..4]);
+        exec_code.extend_from_slice(&[0x60, 0xe0, 0x1b, 0x61, 0x01, 0x00, 0x52]);
+        exec_code.extend_from_slice(&[0x60, 0x64, 0x61, 0x01, 0x04, 0x52]);
+        exec_code.extend_from_slice(&[0x5f, 0x61, 0x01, 0x24, 0x52]);
+        exec_code.extend_from_slice(&[0x5f, 0x61, 0x01, 0x44, 0x52]);
+        exec_code.push(0x7f);
+        exec_code.extend_from_slice(&expected_out.to_be_bytes::<32>());
+        exec_code.extend_from_slice(&[0x61, 0x01, 0x64, 0x52]);
+        exec_code.extend_from_slice(&[0x5f, 0x5f, 0x60, 0x84, 0x61, 0x01, 0x00, 0x5f, 0x73]);
+        exec_code.extend_from_slice(recorder.as_slice());
+        exec_code.extend_from_slice(&[0x5a, 0xf1, 0x50, 0x00]);
+
+        let gasprice_hash = keccak256(&gasprice_echo_code);
+        let erc20_hash = keccak256(&erc20_code);
+        let exec_hash = keccak256(&exec_code);
+        let gasprice_bc =
+            decode_compact_bytecode(&encode_compact_bytecode(&gasprice_echo_code)).expect("bc");
+        let erc20_bc = decode_compact_bytecode(&encode_compact_bytecode(&erc20_code)).expect("bc");
+        let exec_bc = decode_compact_bytecode(&encode_compact_bytecode(&exec_code)).expect("bc");
+
+        let mk_acct = |code_hash: B256| {
+            Some(
+                RethAccount {
+                    nonce: 1,
+                    balance: U256::ZERO,
+                    code_hash,
+                }
+                .to_account_info(),
+            )
+        };
+
+        // Seed ONLY `new_block` / `new_hash` so Attempt 0 against `old_hash` triggers a genuine
+        // `StateDb::verify_tip_for_parent -> stale_tip: true`!
+        let state_db = Arc::new(StateDb::new_memory_only(StateDbConfig::default()));
+        state_db.seed_verified_block_state(
+            new_block,
+            new_hash,
+            vec![
+                (owner, mk_acct(KECCAK256_EMPTY)),
+                (exec, mk_acct(exec_hash)),
+                (gasprice_echo, mk_acct(gasprice_hash)),
+                (weth, mk_acct(erc20_hash)),
+            ],
+            vec![((weth, expected_weth_slot), expected_weth_bal)],
+            vec![
+                (gasprice_hash, gasprice_bc),
+                (erc20_hash, erc20_bc),
+                (exec_hash, exec_bc),
+            ],
+            &[],
+        );
+
+        let revm_core = Arc::new(RevmCoreInner::new_inproc(Arc::clone(&state_db), 2).expect("revm"));
+        let venues_dir = selector_native_venues_dir();
+        let ready_rt = build_synthetic_ready_runtime_with_propamm_and_claims(&venues_dir);
+        let catalog = Arc::new(SelectorNativeCatalog::load_from_dir(&venues_dir).expect("catalog"));
+        let (_, leg_session) =
+            build_backrun_route_compiler_from_ready(exec, owner, None, catalog, &ready_rt, 64);
+
+        let old_block_ctx = RevmBlockContext {
+            number: old_block,
+            timestamp: old_ts,
+            basefee: old_basefee,
+            gas_limit: 36_000_000,
+            coinbase: Address::ZERO,
+            prevrandao: B256::repeat_byte(0x11),
+            spec_id: RevmBlockContext::mainnet_spec_for_timestamp(old_ts),
+        };
+        let quoter = ProductionL0EdgeQuoter::new(
+            Arc::clone(&revm_core),
+            true,
+            &BTreeMap::new(),
+            Some(Arc::clone(&leg_session)),
+            exec,
+            owner,
+            old_block_ctx.clone(),
+            Arc::new(RwLock::new(HashMap::new())),
+        );
+        let old_tip = VerifiedMdbxTip {
+            block_number: old_block,
+            block_hash: old_hash,
+            timestamp_sec: Some(old_ts),
+            base_fee_per_gas_wei: Some(old_basefee),
+            gas_limit: Some(36_000_000),
+        };
+        let new_tip = VerifiedMdbxTip {
+            block_number: new_block,
+            block_hash: new_hash,
+            timestamp_sec: Some(new_ts),
+            base_fee_per_gas_wei: Some(new_basefee),
+            gas_limit: Some(36_000_000),
+        };
+
+        // 1. Negative control: prove REVM itself rejects `edge.gas_price < block_env.basefee`
+        //    with `GasPriceLessThanBasefee` when the bug is present!
+        let neg_req = WireMdbxDirtyEdgeReq {
+            chain_id: 1,
+            parent_hash: new_hash,
+            target_env: WireTargetEnv {
+                number: new_block,
+                timestamp: new_ts,
+                gas_limit: 36_000_000,
+                base_fee_per_gas: new_basefee,
+                fee_recipient: Address::ZERO,
+                prevrandao: Some(B256::repeat_byte(0x22)),
+                excess_blob_gas: 0,
+            },
+            blob_base_fee: None,
+            required_code_bundle_ids: Vec::new(),
+            shared_state_overrides: vec![quoter.owner_gas_cushion_override(U256::ZERO, false)],
+            default_recorder_code_bundle_id: None,
+            harness_addresses: vec![owner],
+            edges: vec![WireMdbxDirtyEdgeInput {
+                id: Some("neg-stale-gp".to_string()),
+                from: owner,
+                to: gasprice_echo,
+                data: Bytes::new(),
+                value: U256::ZERO,
+                gas_limit: 250_000,
+                gas_price: Some(old_basefee),
+                recorder: None,
+                recorder_code_bundle_id: None,
+                extra_overrides: Vec::new(),
+            }],
+            max_threads: Some(1),
+            deadline_ms_from_now: None,
+            skip_witness: false,
+            touched_accounts_aware: false,
+        };
+        let neg_resp = revm_core
+            .run_dirty_edges_inproc_with_hint(&neg_req, None, None, FlatExecHint::cutover())
+            .expect("neg control revm call ok");
+        assert!(neg_resp.ok);
+        assert!(
+            !neg_resp.results[0].wire.ok,
+            "REVM MUST reject stale edge.gas_price < target_env.base_fee_per_gas"
+        );
+        let neg_err = neg_resp.results[0]
+            .wire
+            .error
+            .as_deref()
+            .unwrap_or_default();
+        assert!(
+            neg_err.contains("GasPriceLessThanBasefee")
+                || neg_err.to_ascii_lowercase().contains("gas price"),
+            "expected GasPriceLessThanBasefee error, got: {neg_err}"
+        );
+
+        // 2. End-to-end `run_dirty_edges_batch_typed` retry: Attempt 0 hits `stale_tip: true` on
+        //    `old_hash` (`baseFee = 61_538_110`); retry resolves `new_tip` (`66_859_672`), syncs
+        //    `wire_req`, and Attempt 1 executes all 3 edges (`None`, stale `Some(61_538_110)`,
+        //    higher `Some(100_000_000)`) with ZERO `GasPriceLessThanBasefee`!
+        quoter.set_test_mdbx_tip_override(vec![new_tip]);
+        let _ = quoter.take_recorded_dirty_batch_sizes();
+        let mut retry_req = WireMdbxDirtyEdgeReq {
+            chain_id: 1,
+            parent_hash: old_hash,
+            target_env: build_l0_real_target_env(old_block, &old_block_ctx),
+            blob_base_fee: None,
+            required_code_bundle_ids: Vec::new(),
+            shared_state_overrides: vec![quoter.owner_gas_cushion_override(U256::ZERO, false)],
+            default_recorder_code_bundle_id: None,
+            harness_addresses: vec![owner],
+            edges: vec![
+                WireMdbxDirtyEdgeInput {
+                    id: Some("edge-none".to_string()),
+                    from: owner,
+                    to: gasprice_echo,
+                    data: Bytes::new(),
+                    value: U256::ZERO,
+                    gas_limit: 250_000,
+                    gas_price: None,
+                    recorder: None,
+                    recorder_code_bundle_id: None,
+                    extra_overrides: Vec::new(),
+                },
+                WireMdbxDirtyEdgeInput {
+                    id: Some("edge-stale".to_string()),
+                    from: owner,
+                    to: gasprice_echo,
+                    data: Bytes::new(),
+                    value: U256::ZERO,
+                    gas_limit: 250_000,
+                    gas_price: Some(old_basefee),
+                    recorder: None,
+                    recorder_code_bundle_id: None,
+                    extra_overrides: Vec::new(),
+                },
+                WireMdbxDirtyEdgeInput {
+                    id: Some("edge-higher".to_string()),
+                    from: owner,
+                    to: gasprice_echo,
+                    data: Bytes::new(),
+                    value: U256::ZERO,
+                    gas_limit: 250_000,
+                    gas_price: Some(higher_gas_price),
+                    recorder: None,
+                    recorder_code_bundle_id: None,
+                    extra_overrides: Vec::new(),
+                },
+            ],
+            max_threads: Some(1),
+            deadline_ms_from_now: None,
+            skip_witness: false,
+            touched_accounts_aware: false,
+        };
+
+        let retry_resp = quoter
+            .run_dirty_edges_batch_typed(
+                &mut retry_req,
+                old_block,
+                old_hash,
+                true,
+                FlatExecHint::cutover(),
+            )
+            .expect("stale_tip retry with rising baseFee MUST succeed");
+        assert!(retry_resp.ok);
+        assert_eq!(retry_resp.results.len(), 3);
+        assert_eq!(
+            quoter.take_recorded_dirty_batch_sizes(),
+            vec![3, 3],
+            "Attempt 0 MUST hit stale_tip and Attempt 1 MUST retry on new_tip"
+        );
+        assert_eq!(retry_req.parent_hash, new_hash);
+        assert_eq!(retry_req.target_env.base_fee_per_gas, new_basefee);
+        assert_eq!(retry_req.edges[0].gas_price, None);
+        assert_eq!(retry_req.edges[1].gas_price, Some(new_basefee));
+        assert_eq!(retry_req.edges[2].gas_price, Some(higher_gas_price));
+
+        let expected_gas_prices = [new_basefee, new_basefee, higher_gas_price];
+        for (idx, (det, expected_gp)) in retry_resp
+            .results
+            .iter()
+            .zip(expected_gas_prices.iter())
+            .enumerate()
+        {
+            assert!(
+                det.wire.ok && det.wire.status_ok,
+                "edge {idx} MUST succeed with zero GasPriceLessThanBasefee; err={:?}",
+                det.wire.error
+            );
+            assert!(det.wire.return_data.len() >= 32);
+            let observed_gp = U256::from_be_slice(&det.wire.return_data[..32]);
+            assert_eq!(
+                observed_gp,
+                U256::from(*expected_gp),
+                "edge {idx} executed GASPRICE must match expected >= new_basefee"
+            );
+            assert!(
+                retry_req.edges[idx].gas_price.unwrap_or(new_basefee) >= new_basefee,
+                "effective edge gas_price MUST be >= new_basefee"
+            );
+        }
+
+        // 3. Unconditional tip refresh at start of `read_balances_and_discover_slots_via_dirty_evm`
+        //    for `tokens.len() == 1` (`&[WETH]`, <= 512): refreshes BEFORE Attempt 0 so WETH slot
+        //    discovery succeeds in `[1, 1]` with ZERO wasted stale_tip retry & ZERO GasPriceLessThanBasefee!
+        let mut eff_parent = old_hash;
+        let mut target_env = build_l0_real_target_env(old_block, &old_block_ctx);
+        let _ = quoter.take_recorded_dirty_batch_sizes();
+        let (balances, discovered) = quoter
+            .read_balances_and_discover_slots_via_dirty_evm(
+                &[weth],
+                true,
+                old_block,
+                old_hash,
+                &mut eff_parent,
+                &mut target_env,
+                true,
+            )
+            .expect("single-token WETH slot discovery with rising baseFee MUST succeed");
+        assert_eq!(eff_parent, new_hash);
+        assert_eq!(target_env.base_fee_per_gas, new_basefee);
+        assert_eq!(balances.get(&weth), Some(&expected_weth_bal));
+        assert_eq!(discovered.get(&weth), Some(&(weth, expected_weth_slot)));
+        assert_eq!(
+            quoter.take_recorded_dirty_batch_sizes(),
+            vec![1, 1],
+            "unconditional tip refresh on tokens.len()==1 MUST avoid stale_tip Attempt 0"
+        );
+
+        // 4. Post-Step-1 compile-loop tip refresh in `probe_block_group_via_dirty_evm`:
+        //    first tip resolve (pre-Step-1) returns `old_tip`, second resolve (post-Step-1,
+        //    simulating block advance during Step-1 compilation) returns `new_tip` -> native-ETH
+        //    edge executes immediately on `new_tip` in `[1]` with ZERO stale_tip Attempt 0!
+        quoter.set_test_mdbx_tip_override(vec![old_tip, new_tip]);
+        let _ = quoter.take_recorded_dirty_batch_sizes();
+        let target_meta = &ready_rt.topology.edge_meta[0];
+        let native_req = EdgeProbeRequest {
+            edge_id: target_meta.edge_id.clone(),
+            instance_key: target_meta.edge_id.clone(),
+            pool_address: target_meta.pool_address,
+            token_in: Address::ZERO,
+            token_out: weth,
+            amount_in_raw: U256::from(100u64),
+            block_number: old_block,
+            block_hash: old_hash,
+        };
+        let outcomes = quoter.probe_block_group_via_dirty_evm(
+            old_block,
+            old_hash,
+            &[native_req],
+            &old_block_ctx,
+            true,
+        );
+        let outcome = outcomes[0]
+            .as_ref()
+            .expect("post-Step-1 refreshed probe MUST succeed");
+        assert!(!outcome.evm_revert_observed);
+        assert_eq!(outcome.amount_out_raw, Some(expected_out));
+        assert_eq!(
+            quoter.take_recorded_dirty_batch_sizes(),
+            vec![1],
+            "post-Step-1 tip refresh MUST advance effective_parent_hash before Step 3 (0 stale_tip retries)"
+        );
     }
 }
