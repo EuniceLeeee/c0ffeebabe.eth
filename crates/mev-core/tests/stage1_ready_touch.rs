@@ -62,8 +62,10 @@ const EXPECTED_RUNTIME_INPUT_EDGE_SHA256: &str =
     "0xf6cc3ed070b7b8de72e09330cc8ebc63b5e09c03a2b62ec80fab5ff7e7914930";
 const EXPECTED_READY24_INPUT_SHA256: &str =
     "024496356be8a9ac757d3492cbbd60eade6af7d62d71940d3b1b9c1efd6778cf";
+// C15.0 unified 178,051-edge digest (ETH 0x0/0xeee ≡ WETH at root, 10 ETH<->WETH self-loops dropped;
+// supersedes pre-unification 178,061-edge digest 4eb23508ad129a4458ae09cbe4687b8cedd4d447b90706cb64db7ce0407e448c).
 const EXPECTED_EDGES_DIGEST: &str =
-    "4eb23508ad129a4458ae09cbe4687b8cedd4d447b90706cb64db7ce0407e448c";
+    "5d9c498cd9bcc5ce6efb2efe96851c63e4e18fdde21838ac8949ccf4e32d31bc";
 const EXPECTED_STANDBY_DIGEST: &str =
     "ad40edbbe0de0f76ff47368f81e0fd22c10b417546918844aea91facde40bfe1";
 const EXPECTED_VCT_DIGEST: &str =
@@ -260,10 +262,11 @@ fn stage1_1_and_1_5_full_178k_ready_topology_exact_parity_and_perf() -> Result<(
     );
     assert_eq!(topo.ready24_input_sha256, EXPECTED_READY24_INPUT_SHA256);
 
-    // Exact edge & disposition counts vs frozen TS 729c7db1
+    // Exact edge & disposition counts under C15.0 root ETH ≡ WETH unification
+    // (178,495 SQL edges -> 434 disabled + 10 ETH<->WETH self-loops dropped = 178,051 admitted)
     assert_eq!(topo.total_sql_edges, 178_495);
-    assert_eq!(topo.static_topology.edge_count(), 178_061);
-    assert_eq!(topo.edge_meta.len(), 178_061);
+    assert_eq!(topo.static_topology.edge_count(), 178_051);
+    assert_eq!(topo.edge_meta.len(), 178_051);
     assert_eq!(topo.disabled_edge_count, 434);
     assert_eq!(topo.not_conversion_edge_count, 0);
     assert_eq!(topo.standby_edge_keys.len(), 1_273);
@@ -378,7 +381,7 @@ fn stage1_1_and_1_5_full_178k_ready_topology_exact_parity_and_perf() -> Result<(
         .map_err(|e| format!("encode edge parity line: {e}"))?;
         edge_lines.push(line);
     }
-    assert_eq!(lp_refined, 5_347, "LP-refined conflictResources edge count mismatch");
+    assert_eq!(lp_refined, 5_380, "LP-refined conflictResources edge count mismatch");
     assert_eq!(multi_res, 26_038, "multi-resource edge count mismatch");
     assert!(protocol_edges_count > 0, "expected real protocol edges in StaticTopology");
     assert!(swap_edges_count > 0, "expected real swap edges in StaticTopology");
@@ -388,7 +391,25 @@ fn stage1_1_and_1_5_full_178k_ready_topology_exact_parity_and_perf() -> Result<(
     let actual_edges_digest = hash_sorted_lines(&edge_lines);
     assert_eq!(
         actual_edges_digest, EXPECTED_EDGES_DIGEST,
-        "178,061-edge Stage 1.1 exact content digest mismatch vs frozen TS 729c7db1"
+        "178,051-edge C15.0 unified Stage 1.1 exact content digest mismatch"
+    );
+    // C15.0 invariant: zero split Address::ZERO vertices on non-credit edges; physical wire preserved.
+    let split_zero_non_credit = topo
+        .edge_meta
+        .iter()
+        .filter(|m| m.edge_kind != "credit" && (m.token_in.is_zero() || m.token_out.is_zero()))
+        .count();
+    assert_eq!(split_zero_non_credit, 0, "zero split Address::ZERO non-credit edges");
+    let native_wire_preserved = topo
+        .edge_meta
+        .iter()
+        .filter(|m| {
+            m.edge_kind != "credit" && (m.wire_token_in.is_zero() || m.wire_token_out.is_zero())
+        })
+        .count();
+    assert!(
+        native_wire_preserved > 18_000,
+        "physical wire_token_in/out must remain preserved ({native_wire_preserved})"
     );
 
     // Exact standbyEdgeKeys digest

@@ -540,10 +540,18 @@ fn build_stage0_compiler(
 // Frozen 729c7db1 Golden Byte-for-Byte Digests (1:1 verified vs TS 729c7db1
 // prior to Stage 2 physical deletion of online TS — zero Node.js dependency!)
 // ---------------------------------------------------------------------------
+// C15.0 compact UniV4 compile digest (all 10 non-UniV4 routes remain 100% byte-identical to
+// frozen TS 729c7db1; the 3 UniV4 routes now compile to lean BotVM v5 `UniV4Unlock` opcodes with
+// zero-Morpho Hop-0 flash-accounting; supersedes pre-C15.0 digest
+// 0x95cb8290da1f254e973bc4daab7260083aeb87b83a6364de1936f1402559d974).
 const GOLDEN_729C7DB1_COMPILE_78_KECCAK256: &str =
-    "0x95cb8290da1f254e973bc4daab7260083aeb87b83a6364de1936f1402559d974";
+    "0xe952c81881a1e5359bb8df36d1181b679dadacd72acec96ecd2b191b583ef55a";
+// C15.0 compact 0x16 TRY_SUBSCRIPT digest (`try_3_cycles` & `try_4_cycles` include the compact
+// UniV4 routes at sample indices 5 and 8; `try_2_cycles` and all 5 `0x17` sweeps remain 100%
+// byte-identical to frozen TS 729c7db1; supersedes pre-C15.0 digest
+// 0x3407571de4f51263fc2294ef052a87c4a770d33d6004c89c944a9f4e05452efc).
 const GOLDEN_729C7DB1_TRY_3_KECCAK256: &str =
-    "0x3407571de4f51263fc2294ef052a87c4a770d33d6004c89c944a9f4e05452efc";
+    "0x61f2f1346b2f29efe8ad40e2c753aeb7a733a6dfdb540964c9e7987ae5dcb141";
 const GOLDEN_729C7DB1_SWEEP_5_KECCAK256: &str =
     "0x96cfae658a72808e39709b0d6c074614ca6335ffb7e438c5d79f3d564eee82e0";
 

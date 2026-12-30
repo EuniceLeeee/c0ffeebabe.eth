@@ -132,7 +132,7 @@ fn all_three_entrypoints_boot_stage0_sealed_acceptance_and_emit_unified_telemetr
         assert_eq!(summary["mode"], mode);
         assert_eq!(summary["verifyReadyOnly"], true);
         assert_eq!(summary["expectedEdgeRows"], 178_495);
-        assert_eq!(summary["admittedEdgeCount"], 178_061);
+        assert_eq!(summary["admittedEdgeCount"], 178_051);
         assert_eq!(summary["standbyEdgeCount"], 1_273);
         assert_eq!(summary["verifiedCallTargetCount"], 426);
         assert_eq!(summary["fundingTokenCount"], 229);
@@ -161,7 +161,7 @@ fn all_three_entrypoints_boot_stage0_sealed_acceptance_and_emit_unified_telemetr
         let live_log = fs::read_to_string(dir.join("live.log")).expect("read live.log");
         assert!(live_log.contains("SEARCHER_DRY_RUN=1 dryRun=true"));
         assert!(live_log.contains("[searcher/ready-bootstrap]"));
-        assert!(live_log.contains("admittedEdges=178061"));
+        assert!(live_log.contains("admittedEdges=178051"));
         assert!(live_log.contains("publication-observer"));
         assert!(live_log.contains("endpoint-prewarm"));
 

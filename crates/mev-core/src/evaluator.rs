@@ -119,7 +119,8 @@ use crate::r2_overlay::{
     DEFAULT_SELF_HEAL_DRIFT_BPS, L0_PROBE_TX_GAS_LIMIT,
 };
 use crate::ready::{
-    ClaimInstanceRow, LoadedReadyRuntime, ProgramBindingEntry, ReadyEdgeMeta, WETH_ADDRESS,
+    ClaimInstanceRow, LoadedReadyRuntime, ProgramBindingEntry, ReadyEdgeMeta, NATIVE_ETH_SENTINEL,
+    WETH_ADDRESS,
 };
 use crate::searcher_core::{
     OpportunityEvalContext, OpportunityEvalOutcome, OpportunityEvaluator,
@@ -339,6 +340,58 @@ fn order_preferred_execution_programs<'a>(
     ordered
 }
 
+/// Wraps a compiled native-ETH `RuntimeAmountProgram` (`inner_bytes`) with an inline physical
+/// `WETH.withdraw` (when `wrap_native_in == true`) or `WETH.deposit` (when `wrap_native_out == true`)
+/// boundary so the exposed leg cleanly consumes `WETH` / produces `WETH` with 0-wei residual native
+/// ETH balance change on `executor` (`C15.0`).
+fn wrap_runtime_program_with_weth_boundary(
+    inner_bytes: &[u8],
+    wrap_native_in: bool,
+    wrap_native_out: bool,
+) -> Result<Vec<u8>, String> {
+    if !wrap_native_in && !wrap_native_out {
+        return Ok(inner_bytes.to_vec());
+    }
+    if wrap_native_in && wrap_native_out {
+        return Err("cannot wrap both input and output as native ETH on one leg".to_string());
+    }
+    let weth_hex = format!("{WETH_ADDRESS:#x}");
+    let mut wrapper = RuntimeAmountProgram::new();
+    if wrap_native_in {
+        // r[0] = WETH input amount -> unwrap exact r[0] to native ETH, run inner leg, and assert
+        // 0 wei native ETH dust remains (fail-closed on partial native fills).
+        wrapper.native_balance(1)?;
+        let mut withdraw_cd = [0u8; 36];
+        withdraw_cd[0..4].copy_from_slice(&[0x2e, 0x1a, 0x7d, 0x4d]);
+        wrapper.call(
+            &weth_hex,
+            &withdraw_cd,
+            &RuntimeCallOptions {
+                patches: vec![(4, 0)],
+                ..RuntimeCallOptions::default()
+            },
+        )?;
+        wrapper.run(inner_bytes, 0, 2, false)?;
+        wrapper.native_balance(3)?;
+        wrapper.equal(3, 1)?;
+    } else {
+        // Measure native ETH delta produced by inner leg and wrap exact delta into WETH.
+        wrapper.native_balance(1)?;
+        wrapper.run(inner_bytes, 0, 2, false)?;
+        wrapper.native_balance(3)?;
+        wrapper.math(RuntimeMathOp::Sub, 4, 3, 1)?;
+        wrapper.call(
+            &weth_hex,
+            &[0xd0, 0xe3, 0x0d, 0xb0],
+            &RuntimeCallOptions {
+                value_reg: Some(4),
+                ..RuntimeCallOptions::default()
+            },
+        )?;
+    }
+    wrapper.bytes()
+}
+
 /// Compiles a single declarative selector-native execution leg for any Ready edge using
 /// `SelectorNativeCatalog`, `ReadyEdgeMeta` (`observed_params`, `pool_id`, `hook_data`), and
 /// learned `program_bindings`.
@@ -362,9 +415,35 @@ pub fn compile_ready_edge_runtime_program(
         return Err(format!("selector {sel_lower} has no execution programs"));
     }
 
+    // C15.0: Sole physical EVM execution boundary.
+    // Unified graph edges carry `token_in/token_out == WETH_ADDRESS` while preserving the raw
+    // on-chain wire asset in `wire_token_in/wire_token_out`. For non-legacy native-ETH families
+    // (`!meta.has_legacy_execution_assets`), compile the inner selector program against the
+    // physical wire asset (`0x0` / `0xeee...eee`) and splice an inline `WETH.withdraw` /
+    // `WETH.deposit` boundary around it. Legacy `executionAssets` families already emit internal
+    // native boundaries and MUST NOT be double-wrapped.
+    let wire_in_native =
+        meta.wire_token_in.is_zero() || meta.wire_token_in == NATIVE_ETH_SENTINEL;
+    let wire_out_native =
+        meta.wire_token_out.is_zero() || meta.wire_token_out == NATIVE_ETH_SENTINEL;
+    let wrap_native_in =
+        !meta.has_legacy_execution_assets && wire_in_native && meta.token_in == WETH_ADDRESS;
+    let wrap_native_out =
+        !meta.has_legacy_execution_assets && wire_out_native && meta.token_out == WETH_ADDRESS;
+    let compile_token_in = if wrap_native_in {
+        meta.wire_token_in
+    } else {
+        meta.token_in
+    };
+    let compile_token_out = if wrap_native_out {
+        meta.wire_token_out
+    } else {
+        meta.token_out
+    };
+
     let pool_str = format!("{:#x}", meta.pool_address);
-    let tin_str = format!("{:#x}", meta.token_in);
-    let tout_str = format!("{:#x}", meta.token_out);
+    let tin_str = format!("{compile_token_in:#x}");
+    let tout_str = format!("{compile_token_out:#x}");
     let exec_str = format!("{executor:#x}");
     let weth_str = format!("{WETH_ADDRESS:#x}");
     let zero_str = format!("{:#x}", Address::ZERO);
@@ -395,7 +474,7 @@ pub fn compile_ready_edge_runtime_program(
             "one-for-zero"
         };
         (t0, t1, dir)
-    } else if meta.token_in < meta.token_out {
+    } else if compile_token_in < compile_token_out {
         (tin_str.clone(), tout_str.clone(), "zero-for-one")
     } else {
         (tout_str.clone(), tin_str.clone(), "one-for-zero")
@@ -493,7 +572,12 @@ pub fn compile_ready_edge_runtime_program(
             .and_then(|p| p.bytes())
         {
             Ok(bytes) if !bytes.is_empty() => {
-                return Ok((bytes, Some(prog.program_id.clone())));
+                let wrapped = wrap_runtime_program_with_weth_boundary(
+                    &bytes,
+                    wrap_native_in,
+                    wrap_native_out,
+                )?;
+                return Ok((wrapped, Some(prog.program_id.clone())));
             }
             Ok(_) => last_err = format!("program {} produced empty bytes", prog.program_id),
             Err(e) => last_err = format!("program {}: {e}", prog.program_id),
@@ -17792,6 +17876,9 @@ mod tests {
             pool_namespace: None,
             token_in: claim_token,
             token_out: WETH_ADDRESS,
+            wire_token_in: claim_token,
+            wire_token_out: WETH_ADDRESS,
+            has_legacy_execution_assets: false,
             slot_kind: "swap".to_string(),
             protocol_action: None,
             edge_kind: "swap".to_string(),
@@ -32340,6 +32427,9 @@ mod tests {
                     pool_namespace: None,
                     token_in: tin,
                     token_out: tout,
+                    wire_token_in: tin,
+                    wire_token_out: tout,
+                    has_legacy_execution_assets: false,
                     slot_kind: "swap".to_string(),
                     protocol_action: None,
                     edge_kind: "swap".to_string(),
@@ -34010,6 +34100,9 @@ mod tests {
                 pool_namespace: None,
                 token_in: WETH_ADDRESS,
                 token_out: usdc,
+                wire_token_in: WETH_ADDRESS,
+                wire_token_out: usdc,
+                has_legacy_execution_assets: false,
                 slot_kind: "swap".to_string(),
                 protocol_action: None,
                 edge_kind: "swap".to_string(),

@@ -880,7 +880,7 @@ fn stage2b_1_edge_expansion_standby_wake_fallback_exclusion_and_r13() -> Result<
         },
         &clock,
     )?;
-    assert_eq!(ready_rt.topology.static_topology.edge_count(), 178_061);
+    assert_eq!(ready_rt.topology.static_topology.edge_count(), 178_051);
     let prod_index = StateStreamAddressIndex::from_ready_bundle(
         &ready_rt.topology,
         Some(&ready_rt.touch_index),

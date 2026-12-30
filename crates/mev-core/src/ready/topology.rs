@@ -55,6 +55,13 @@ pub struct ReadyEdgeMeta {
     pub pool_namespace: Option<String>,
     pub token_in: Address,
     pub token_out: Address,
+    /// Raw physical on-chain input asset from SQL catalog (`Address::ZERO` for native ETH legs).
+    pub wire_token_in: Address,
+    /// Raw physical on-chain output asset from SQL catalog (`Address::ZERO` for native ETH legs).
+    pub wire_token_out: Address,
+    /// Whether the family's execution program declares legacy `executionAssets` native wrapping
+    /// internally (`IrOp::NativeOpen`/`NativeBoundary` — MUST NOT be double-wrapped).
+    pub has_legacy_execution_assets: bool,
     pub slot_kind: String,
     pub protocol_action: Option<String>,
     pub edge_kind: String,
@@ -504,6 +511,7 @@ pub fn build_verified_call_target_index(
 struct NominatedEdgeGraph {
     token_in: Address,
     token_out: Address,
+    has_legacy_execution_assets: bool,
     slot_kind: String,
     protocol_action: Option<String>,
     state_resource_key: String,
@@ -557,6 +565,7 @@ fn nominate_edge_graph(edge: &SqlPriceEdge, def: &SelectorFamilyDef) -> Result<N
         return Ok(NominatedEdgeGraph {
             token_in: edge.token_in,
             token_out: edge.token_out,
+            has_legacy_execution_assets: false,
             slot_kind: "lend".to_string(),
             protocol_action: None,
             state_resource_key,
@@ -582,15 +591,16 @@ fn nominate_edge_graph(edge: &SqlPriceEdge, def: &SelectorFamilyDef) -> Result<N
     }
 
     let map_asset = |addr: Address| -> Result<Address, String> {
-        if addr == Address::ZERO {
+        if addr == Address::ZERO || addr == NATIVE_ETH_SENTINEL {
             if !nom.allows_native_assets {
                 return Err("zero token address requires declared native execution support".into());
             }
-            Ok(if nom.has_legacy_execution_assets {
-                WETH_ADDRESS
-            } else {
-                Address::ZERO
-            })
+            // C15.0: Unify native ETH (0x0000...0000 / 0xeee...eee) ≡ WETH at the single root
+            // topology boundary for ALL native-capable families. Every downstream engine layer
+            // sees ONE unified WETH vertex and all ETH <-> WETH self-loops automatically collapse
+            // and drop below (`token_in == token_out`), while physical `wire_token_in`/`out` stay
+            // on `ReadyEdgeMeta` for the sole EVM leg compiler boundary.
+            Ok(WETH_ADDRESS)
         } else {
             Ok(addr)
         }
@@ -619,6 +629,7 @@ fn nominate_edge_graph(edge: &SqlPriceEdge, def: &SelectorFamilyDef) -> Result<N
     Ok(NominatedEdgeGraph {
         token_in,
         token_out,
+        has_legacy_execution_assets: nom.has_legacy_execution_assets,
         slot_kind: nom.slot_kind.clone(),
         protocol_action: nom.protocol_action.clone(),
         state_resource_key,
@@ -891,6 +902,9 @@ pub fn build_ready_topology_bundle(
                 pool_namespace: edge.pool_namespace.clone(),
                 token_in: nominated.token_in,
                 token_out: nominated.token_out,
+                wire_token_in: edge.token_in,
+                wire_token_out: edge.token_out,
+                has_legacy_execution_assets: nominated.has_legacy_execution_assets,
                 slot_kind: nominated.slot_kind,
                 protocol_action: nominated.protocol_action,
                 edge_kind: edge_kind.to_string(),

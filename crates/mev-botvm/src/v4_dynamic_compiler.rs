@@ -461,12 +461,16 @@ fn splice_trailing_abi_bytes(
 enum SymVal {
     Const(BigInt),
     InAmt,
+    NegInAmt,
     RetWord { call_idx: usize, ret_off: usize },
     OnesCompRet { call_idx: usize, ret_off: usize },
     NegRetWord { call_idx: usize, ret_off: usize },
     OutBalBefore,
     OutBalAfter,
     OutBalDelta,
+    NativeBalBefore,
+    NativeBalAfter,
+    NativeBalDelta,
     CbWord { cd_off: usize },
     OnesCompCb { cd_off: usize },
     NegCbWord { cd_off: usize },
@@ -779,6 +783,21 @@ fn analyze_callback_inner_program(
 enum CallEthValue {
     Const(BigInt),
     InAmt,
+    FirstHopAmt,
+}
+
+#[derive(Debug, Clone)]
+struct UniV4UnlockSummary {
+    manager: String,
+    incoming_offset: usize,
+    swap_payload: Vec<u8>,
+    swap_amount_offset: usize,
+    zero_for_one: bool,
+    take_currency: String,
+    settle_currency: String,
+    callback_return_op: Vec<u8>,
+    wraps_native_in: bool,
+    wraps_native_out: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -804,6 +823,7 @@ enum AnalyzedActionStep {
         outer_patched_calldata: Vec<u8>,
         cb_summary: CallbackInnerSummary,
     },
+    UniV4Unlock(UniV4UnlockSummary),
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -811,6 +831,324 @@ enum ReturnCapture {
     Uint { step_idx: usize, ret_off: usize },
     NegInt { step_idx: usize, ret_off: usize },
     DeltaBal,
+    NativeWrapOut,
+}
+
+fn analyze_univ4_unlock_inner_program(
+    manager: &str,
+    incoming_offset: usize,
+    inner_prog: &[u8],
+    trailing_ret: &[u8],
+    seeded_regs: &BTreeMap<usize, SymVal>,
+    executor_lower: &str,
+) -> Option<UniV4UnlockSummary> {
+    if inner_prog.len() < 2 || inner_prog[0] != 1 {
+        return None;
+    }
+    if trailing_ret.len() < 4 || trailing_ret[0] != 0x03 {
+        return None;
+    }
+    let ret_len = read_u24(trailing_ret, 1)?;
+    if ret_len == 0 || 4 + ret_len != trailing_ret.len() {
+        return None;
+    }
+    if seeded_regs.len() != 1
+        || !matches!(seeded_regs.get(&0), Some(SymVal::InAmt | SymVal::Const(_)))
+    {
+        return None;
+    }
+
+    let zero = BigInt::from(0u8);
+    let one = BigInt::from(1u8);
+    let mut regs: Vec<SymVal> = vec![SymVal::Const(zero.clone()); 16];
+    regs[0] = SymVal::InAmt;
+
+    struct V4InnerCall {
+        target: String,
+        value_reg: u8,
+        patches: Vec<(usize, usize)>,
+        data: Vec<u8>,
+    }
+    let mut calls: Vec<V4InnerCall> = Vec::with_capacity(5);
+    let mut swap_neg_ok = false;
+
+    let mut p = 1usize;
+    let mut steps = 0usize;
+    while p < inner_prog.len() {
+        steps += 1;
+        if steps > 128 {
+            return None;
+        }
+        let op = inner_prog[p];
+        p += 1;
+        match op {
+            0 => {
+                if p + 33 > inner_prog.len() {
+                    return None;
+                }
+                let dst = inner_prog[p] as usize;
+                let v = read_u256(inner_prog, p + 1)?;
+                p += 33;
+                if dst > 15 {
+                    return None;
+                }
+                regs[dst] = SymVal::Const(v);
+            }
+            2 => {
+                if p + 4 > inner_prog.len() {
+                    return None;
+                }
+                let kind = inner_prog[p];
+                let dst = inner_prog[p + 1] as usize;
+                let a = inner_prog[p + 2] as usize;
+                let b = inner_prog[p + 3] as usize;
+                p += 4;
+                if dst > 15 || a > 15 || b > 15 {
+                    return None;
+                }
+                let va = regs[a].clone();
+                let vb = regs[b].clone();
+                regs[dst] = match (kind, &va, &vb) {
+                    (_, SymVal::Const(ca), SymVal::Const(cb)) => {
+                        eval_const_math(kind, ca, cb).map_or(SymVal::Unknown, SymVal::Const)
+                    }
+                    (6, SymVal::InAmt, _) => SymVal::NegInAmt,
+                    (0, SymVal::InAmt, SymVal::Const(cb)) if *cb == zero => SymVal::InAmt,
+                    (0, SymVal::Const(ca), SymVal::InAmt) if *ca == zero => SymVal::InAmt,
+                    _ => SymVal::Unknown,
+                };
+            }
+            3 => {
+                if p + 2 > inner_prog.len() {
+                    return None;
+                }
+                p += 2;
+            }
+            5 => {
+                if p + 1 > inner_prog.len() {
+                    return None;
+                }
+                let dst = inner_prog[p] as usize;
+                p += 1;
+                if dst > 15 {
+                    return None;
+                }
+                regs[dst] = SymVal::Unknown;
+            }
+            6 | 7 => {
+                if p + 4 > inner_prog.len() {
+                    return None;
+                }
+                let dst = inner_prog[p] as usize;
+                p += 4;
+                if dst > 15 {
+                    return None;
+                }
+                regs[dst] = SymVal::Unknown;
+            }
+            9 => {
+                if p + 33 > inner_prog.len() {
+                    return None;
+                }
+                p += 33;
+            }
+            11 => {
+                if p + 36 > inner_prog.len() {
+                    return None;
+                }
+                p += 36;
+            }
+            10 => {
+                if p + 23 > inner_prog.len() {
+                    return None;
+                }
+                let target = read_address_hex(inner_prog, p)?;
+                let len = read_u24(inner_prog, p + 20)?;
+                p += 23;
+                if p + len > inner_prog.len() {
+                    return None;
+                }
+                let data = inner_prog[p..p + len].to_vec();
+                p += len;
+                calls.push(V4InnerCall {
+                    target,
+                    value_reg: 255,
+                    patches: Vec::new(),
+                    data,
+                });
+            }
+            1 => {
+                if p + 29 > inner_prog.len() {
+                    return None;
+                }
+                let target = read_address_hex(inner_prog, p)?;
+                let mode = inner_prog[p + 20];
+                let value_reg = inner_prog[p + 21];
+                let incoming = read_u24(inner_prog, p + 22)?;
+                let patch_count = inner_prog[p + 28] as usize;
+                p += 29;
+                if mode == 2 || incoming != 0 || p + patch_count * 4 + 3 > inner_prog.len() {
+                    return None;
+                }
+                let mut patches = Vec::with_capacity(patch_count);
+                for _ in 0..patch_count {
+                    let off = read_u24(inner_prog, p)?;
+                    let reg = inner_prog[p + 3] as usize;
+                    p += 4;
+                    if reg > 15 {
+                        return None;
+                    }
+                    patches.push((off, reg));
+                }
+                let len = read_u24(inner_prog, p)?;
+                p += 3;
+                if p + len > inner_prog.len() {
+                    return None;
+                }
+                let data = inner_prog[p..p + len].to_vec();
+                p += len;
+                if mode == 1 {
+                    continue;
+                }
+                if calls.is_empty()
+                    && patches.len() == 1
+                    && patches[0].0 == 196
+                    && matches!(regs[patches[0].1], SymVal::NegInAmt)
+                {
+                    swap_neg_ok = true;
+                }
+                calls.push(V4InnerCall {
+                    target,
+                    value_reg,
+                    patches,
+                    data,
+                });
+            }
+            _ => return None,
+        }
+    }
+
+    if !swap_neg_ok || (calls.len() != 4 && calls.len() != 5) {
+        return None;
+    }
+
+    // Call 0: PoolManager.swap(PoolKey, SwapParams, bytes) = 0xf3cd914c
+    let c0 = &calls[0];
+    if c0.target != manager
+        || c0.value_reg != 255
+        || c0.data.len() < 324
+        || selector_bytes(&c0.data) != Some([0xf3, 0xcd, 0x91, 0x4c])
+        || c0.patches.len() != 1
+        || c0.patches[0].0 != 196
+    {
+        return None;
+    }
+    let currency0 = read_address_hex(&c0.data, 16)?;
+    let currency1 = read_address_hex(&c0.data, 48)?;
+    let zfo_word = read_u256(&c0.data, 164)?;
+    let zero_for_one = if zfo_word == one {
+        true
+    } else if zfo_word == zero {
+        false
+    } else {
+        return None;
+    };
+    let mut swap_payload = c0.data.clone();
+    swap_payload[196..228].fill(0);
+
+    // Call 1: PoolManager.take(address currency, address recipient, uint256 amount) = 0x0b0d9c09
+    let c1 = &calls[1];
+    if c1.target != manager
+        || c1.value_reg != 255
+        || c1.data.len() != 100
+        || selector_bytes(&c1.data) != Some([0x0b, 0x0d, 0x9c, 0x09])
+        || c1.patches.len() != 1
+        || c1.patches[0].0 != 68
+    {
+        return None;
+    }
+    let take_currency = read_address_hex(&c1.data, 16)?;
+    let take_recipient = read_address_hex(&c1.data, 48)?;
+    if take_recipient != executor_lower {
+        return None;
+    }
+
+    // Call 2: PoolManager.sync(address currency) = 0xa5841194
+    let c2 = &calls[2];
+    if c2.target != manager
+        || c2.value_reg != 255
+        || c2.data.len() != 36
+        || selector_bytes(&c2.data) != Some([0xa5, 0x84, 0x11, 0x94])
+        || !c2.patches.is_empty()
+    {
+        return None;
+    }
+    let settle_currency = read_address_hex(&c2.data, 16)?;
+    if settle_currency == take_currency {
+        return None;
+    }
+    if zero_for_one {
+        if settle_currency != currency0 || take_currency != currency1 {
+            return None;
+        }
+    } else if settle_currency != currency1 || take_currency != currency0 {
+        return None;
+    }
+
+    if settle_currency == ZERO_ADDR_LOWER {
+        // Call 3: PoolManager.settle{value: settleDebt}() = 0x11da60b4
+        if calls.len() != 4 {
+            return None;
+        }
+        let c3 = &calls[3];
+        if c3.target != manager
+            || c3.value_reg > 15
+            || c3.data.len() != 4
+            || selector_bytes(&c3.data) != Some([0x11, 0xda, 0x60, 0xb4])
+            || !c3.patches.is_empty()
+        {
+            return None;
+        }
+    } else {
+        // Call 3: settleCurrency.transfer(manager, settleDebt) = 0xa9059cbb
+        // Call 4: PoolManager.settle() = 0x11da60b4
+        if calls.len() != 5 {
+            return None;
+        }
+        let c3 = &calls[3];
+        let c4 = &calls[4];
+        if c3.target != settle_currency
+            || c3.value_reg != 255
+            || c3.data.len() != 68
+            || selector_bytes(&c3.data) != Some([0xa9, 0x05, 0x9c, 0xbb])
+            || read_address_hex(&c3.data, 16)?.as_str() != manager
+            || c3.patches.len() != 1
+            || c3.patches[0].0 != 36
+        {
+            return None;
+        }
+        if c4.target != manager
+            || c4.value_reg != 255
+            || c4.data.len() != 4
+            || selector_bytes(&c4.data) != Some([0x11, 0xda, 0x60, 0xb4])
+            || !c4.patches.is_empty()
+        {
+            return None;
+        }
+    }
+
+    Some(UniV4UnlockSummary {
+        manager: manager.to_string(),
+        incoming_offset,
+        swap_payload,
+        swap_amount_offset: 196,
+        zero_for_one,
+        take_currency,
+        settle_currency,
+        callback_return_op: trailing_ret.to_vec(),
+        wraps_native_in: false,
+        wraps_native_out: false,
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -868,6 +1206,7 @@ struct LegAnalyzer<'a> {
     action_call_count: usize,
     last_call_was_out_bal_static: bool,
     last_action_step_idx: Option<usize>,
+    wraps_native_out: bool,
 }
 
 impl<'a> LegAnalyzer<'a> {
@@ -961,6 +1300,9 @@ impl<'a> LegAnalyzer<'a> {
                             ret_off: *ret_off,
                         },
                         (1, SymVal::OutBalAfter, SymVal::OutBalBefore) => SymVal::OutBalDelta,
+                        (1, SymVal::NativeBalAfter, SymVal::NativeBalBefore) => {
+                            SymVal::NativeBalDelta
+                        }
                         _ => {
                             if kind == 1 {
                                 if let (
@@ -1059,8 +1401,10 @@ impl<'a> LegAnalyzer<'a> {
                         } else {
                             SymVal::OutBalAfter
                         }
+                    } else if self.action_call_count == 0 {
+                        SymVal::NativeBalBefore
                     } else {
-                        SymVal::Unknown
+                        SymVal::NativeBalAfter
                     };
                 }
                 6 => {
@@ -1241,11 +1585,35 @@ impl<'a> LegAnalyzer<'a> {
                     }
 
                     self.last_call_was_out_bal_static = false;
+                    // C15.0: Recognize trailing inline `WETH.deposit{value: native_delta}()`
+                    // emitted by `wrap_runtime_program_with_weth_boundary` for native-ETH-out legs.
+                    if incoming == 0
+                        && target == WETH_MAINNET_LOWER
+                        && self.token_out_lower == WETH_MAINNET_LOWER
+                        && len == 4
+                        && selector_bytes(raw_calldata) == Some([0xd0, 0xe3, 0x0d, 0xb0])
+                        && patches.is_empty()
+                        && (value_reg as usize) <= 15
+                        && matches!(self.regs[value_reg as usize], SymVal::NativeBalDelta)
+                    {
+                        self.wraps_native_out = true;
+                        continue;
+                    }
                     let call_val = if value_reg == 255 {
                         CallEthValue::Const(zero.clone())
                     } else if (value_reg as usize) <= 15 {
                         match &self.regs[value_reg as usize] {
-                            SymVal::Const(v) => CallEthValue::Const(v.clone()),
+                            SymVal::Const(v) => {
+                                if self.is_first_hop
+                                    && *v == self.fixed_first_hop_amount
+                                    && *v > zero
+                                    && *v <= max_u128
+                                {
+                                    CallEthValue::FirstHopAmt
+                                } else {
+                                    CallEthValue::Const(v.clone())
+                                }
+                            }
                             SymVal::InAmt => CallEthValue::InAmt,
                             _ => return false,
                         }
@@ -1400,34 +1768,57 @@ impl<'a> LegAnalyzer<'a> {
                         let Some(inner_prog_len) = read_u24(nested_script, 33) else {
                             return false;
                         };
-                        if 36 + inner_prog_len != nested_script.len() {
-                            return false;
-                        }
-                        let inner_prog = &nested_script[36..36 + inner_prog_len];
-                        let Some(cb_summary) = analyze_callback_inner_program(
-                            inner_prog,
-                            &self.token_in_lower,
-                            &seeded_inner_regs,
-                        ) else {
-                            return false;
-                        };
-                        if self.input_mode == Some(LegInputMode::Maximum)
-                            && cb_summary.debt_cd_off.is_none()
-                        {
-                            return false;
-                        }
+                        if 36 + inner_prog_len == nested_script.len() {
+                            let inner_prog = &nested_script[36..36 + inner_prog_len];
+                            let Some(cb_summary) = analyze_callback_inner_program(
+                                inner_prog,
+                                &self.token_in_lower,
+                                &seeded_inner_regs,
+                            ) else {
+                                return false;
+                            };
+                            if self.input_mode == Some(LegInputMode::Maximum)
+                                && cb_summary.debt_cd_off.is_none()
+                            {
+                                return false;
+                            }
 
-                        let step_idx = self.steps.len();
-                        self.steps.push(AnalyzedActionStep::CallbackCall {
-                            target,
-                            incoming_offset: incoming,
-                            outgoing_offset: outgoing,
-                            outer_dyn_patches,
-                            outer_patched_calldata: patched,
-                            cb_summary,
-                        });
-                        self.action_call_count += 1;
-                        self.last_action_step_idx = Some(step_idx);
+                            let step_idx = self.steps.len();
+                            self.steps.push(AnalyzedActionStep::CallbackCall {
+                                target,
+                                incoming_offset: incoming,
+                                outgoing_offset: outgoing,
+                                outer_dyn_patches,
+                                outer_patched_calldata: patched,
+                                cb_summary,
+                            });
+                            self.action_call_count += 1;
+                            self.last_action_step_idx = Some(step_idx);
+                        } else if 36 + inner_prog_len < nested_script.len()
+                            && outer_dyn_patches.is_empty()
+                            && incoming == 68
+                            && selector_bytes(&patched) == Some([0x48, 0xc8, 0x94, 0x91])
+                            && self.input_mode.is_none()
+                        {
+                            let inner_prog = &nested_script[36..36 + inner_prog_len];
+                            let trailing_ret = &nested_script[36 + inner_prog_len..];
+                            let Some(v4_summary) = analyze_univ4_unlock_inner_program(
+                                &target,
+                                incoming,
+                                inner_prog,
+                                trailing_ret,
+                                &seeded_inner_regs,
+                                self.executor_lower,
+                            ) else {
+                                return false;
+                            };
+                            let step_idx = self.steps.len();
+                            self.steps.push(AnalyzedActionStep::UniV4Unlock(v4_summary));
+                            self.action_call_count += 1;
+                            self.last_action_step_idx = Some(step_idx);
+                        } else {
+                            return false;
+                        }
                     }
                 }
                 _ => return false,
@@ -1471,53 +1862,99 @@ fn analyze_leg_for_botvm_v4(
         action_call_count: 0,
         last_call_was_out_bal_static: false,
         last_action_step_idx: None,
+        wraps_native_out: false,
     };
     if !analyzer.run_sub(&leg.program, 0) || analyzer.action_call_count == 0 {
         return None;
     }
+
+    // C15.0: Fold leading `WETH.withdraw(in_amt)` directly into `UniV4Unlock` so `WETH.withdraw`
+    // executes inside `unlockCallback` right before `PoolManager.settle{value: ...}()`, enabling
+    // zero-Morpho Hop-0 V4 flash-accounting and 0-wei residual native ETH conservation!
+    if analyzer.steps.len() == 2 {
+        let is_matching_withdraw = matches!(
+            (&analyzer.steps[0], &analyzer.steps[1]),
+            (
+                AnalyzedActionStep::DirectCall {
+                    target,
+                    value: CallEthValue::Const(v),
+                    dyn_patches,
+                    payload,
+                    ..
+                },
+                AnalyzedActionStep::UniV4Unlock(u),
+            ) if target == WETH_MAINNET_LOWER
+                && v.sign() == Sign::NoSign
+                && payload.len() == 36
+                && selector_bytes(payload) == Some([0x2e, 0x1a, 0x7d, 0x4d])
+                && u.settle_currency == ZERO_ADDR_LOWER
+                && if is_first_hop {
+                    dyn_patches.is_empty()
+                        && read_u256(payload, 4).as_ref() == Some(fixed_first_hop_amount)
+                } else {
+                    dyn_patches.len() == 1 && dyn_patches[0] == 4
+                }
+        );
+        if is_matching_withdraw {
+            analyzer.steps.remove(0);
+            if let Some(AnalyzedActionStep::UniV4Unlock(u)) = analyzer.steps.first_mut() {
+                u.wraps_native_in = true;
+            }
+        }
+    }
+    if analyzer.wraps_native_out && analyzer.steps.len() == 1 {
+        if let Some(AnalyzedActionStep::UniV4Unlock(u)) = analyzer.steps.first_mut() {
+            if u.take_currency == ZERO_ADDR_LOWER {
+                u.wraps_native_out = true;
+                analyzer.wraps_native_out = false;
+            }
+        }
+    }
+
     let last_call_step_idx = analyzer
         .steps
         .iter()
         .rposition(|s| !matches!(s, AnalyzedActionStep::Allowance { .. }))?;
 
-    let return_capture =
-        if let Some(&ret_off) = analyzer.verified_uint_returns.get(&last_call_step_idx) {
-            ReturnCapture::Uint {
-                step_idx: last_call_step_idx,
-                ret_off,
-            }
-        } else if let Some(&ret_off) = analyzer.verified_neg_int_returns.get(&last_call_step_idx) {
+    let return_capture = if analyzer.wraps_native_out {
+        ReturnCapture::NativeWrapOut
+    } else if let Some(&ret_off) = analyzer.verified_uint_returns.get(&last_call_step_idx) {
+        ReturnCapture::Uint {
+            step_idx: last_call_step_idx,
+            ret_off,
+        }
+    } else if let Some(&ret_off) = analyzer.verified_neg_int_returns.get(&last_call_step_idx) {
+        ReturnCapture::NegInt {
+            step_idx: last_call_step_idx,
+            ret_off,
+        }
+    } else if analyzer.action_call_count == 1 {
+        if let Some(&ret_off) = analyzer.hint_neg_int_returns.get(&last_call_step_idx) {
             ReturnCapture::NegInt {
                 step_idx: last_call_step_idx,
                 ret_off,
             }
-        } else if analyzer.action_call_count == 1 {
-            if let Some(&ret_off) = analyzer.hint_neg_int_returns.get(&last_call_step_idx) {
-                ReturnCapture::NegInt {
+        } else if let Some(&ret_off) = analyzer.hint_uint_returns.get(&last_call_step_idx) {
+            if matches!(
+                &analyzer.steps[last_call_step_idx],
+                AnalyzedActionStep::DirectCall {
+                    is_push_transfer_to: None,
+                    ..
+                }
+            ) {
+                ReturnCapture::Uint {
                     step_idx: last_call_step_idx,
                     ret_off,
-                }
-            } else if let Some(&ret_off) = analyzer.hint_uint_returns.get(&last_call_step_idx) {
-                if matches!(
-                    &analyzer.steps[last_call_step_idx],
-                    AnalyzedActionStep::DirectCall {
-                        is_push_transfer_to: None,
-                        ..
-                    }
-                ) {
-                    ReturnCapture::Uint {
-                        step_idx: last_call_step_idx,
-                        ret_off,
-                    }
-                } else {
-                    ReturnCapture::DeltaBal
                 }
             } else {
                 ReturnCapture::DeltaBal
             }
         } else {
             ReturnCapture::DeltaBal
-        };
+        }
+    } else {
+        ReturnCapture::DeltaBal
+    };
 
     let can_act_as_hop0_flash_swap = analyzer.steps.len() == 1
         && match &analyzer.steps[0] {
@@ -1528,6 +1965,13 @@ fn analyze_leg_for_botvm_v4(
                     && analyzer.token_in_lower != ZERO_ADDR_LOWER
                     && analyzer.token_out_lower != ZERO_ADDR_LOWER
                     && cb_summary.credit_cb_capture.is_some()
+            }
+            AnalyzedActionStep::UniV4Unlock(u) => {
+                leg.input_mode.is_none()
+                    && analyzer.token_in_lower != ZERO_ADDR_LOWER
+                    && analyzer.token_out_lower != ZERO_ADDR_LOWER
+                    && (u.settle_currency != ZERO_ADDR_LOWER || u.wraps_native_in)
+                    && (u.take_currency != ZERO_ADDR_LOWER || u.wraps_native_out)
             }
             _ => false,
         };
@@ -1545,6 +1989,173 @@ fn analyze_leg_for_botvm_v4(
     })
 }
 
+fn scan_probe_tokens_for_hop0_check(
+    program: &[u8],
+    depth: usize,
+    probe_token_in: &mut String,
+    probe_token_out: &mut String,
+) {
+    if depth > 2 || program.len() < 2 {
+        return;
+    }
+    let mut p = 1usize;
+    while p < program.len() {
+        let op = program[p];
+        p += 1;
+        match op {
+            0 | 9 => p += 33,
+            2 | 6 | 7 => p += 4,
+            3 => p += 2,
+            4 => p += 73,
+            5 => p += 1,
+            8 => {
+                let Some(l) = read_u24(program, p + 3) else {
+                    break;
+                };
+                if p + 6 + l > program.len() {
+                    break;
+                }
+                scan_probe_tokens_for_hop0_check(
+                    &program[p + 6..p + 6 + l],
+                    depth + 1,
+                    probe_token_in,
+                    probe_token_out,
+                );
+                p += 6 + l;
+            }
+            10 => {
+                let Some(l) = read_u24(program, p + 20) else {
+                    break;
+                };
+                p += 23 + l;
+            }
+            11 => p += 36,
+            1 => {
+                if p + 29 > program.len() {
+                    break;
+                }
+                let Some(target) = read_address_hex(program, p) else {
+                    break;
+                };
+                let mode = program[p + 20];
+                let Some(inc) = read_u24(program, p + 22) else {
+                    break;
+                };
+                let Some(out) = read_u24(program, p + 25) else {
+                    break;
+                };
+                let pc = program[p + 28] as usize;
+                p += 29 + if mode == 2 { 3 } else { 0 } + pc * 4;
+                let Some(len) = read_u24(program, p) else {
+                    break;
+                };
+                p += 3;
+                let Some(cd) = program.get(p..p + len) else {
+                    break;
+                };
+                if mode == 0 && inc == 0 && target == WETH_MAINNET_LOWER {
+                    if selector_bytes(cd) == Some([0x2e, 0x1a, 0x7d, 0x4d]) {
+                        *probe_token_in = WETH_MAINNET_LOWER.to_string();
+                    } else if selector_bytes(cd) == Some([0xd0, 0xe3, 0x0d, 0xb0]) {
+                        *probe_token_out = WETH_MAINNET_LOWER.to_string();
+                    }
+                } else if mode == 0 && inc > 0 && out >= 36 && out <= len {
+                    if let Some(s_len) = read_u256_as_usize(cd, out - 32) {
+                        if s_len >= 38 && out + s_len <= cd.len() && cd.get(out) == Some(&0x0e) {
+                            let inner_len = read_u24(cd, out + 33).unwrap_or(0);
+                            if 36 + inner_len <= s_len {
+                                let inner = &cd[out + 36..out + 36 + inner_len];
+                                let mut ip = 1usize;
+                                while ip < inner.len() {
+                                    let iop = inner[ip];
+                                    ip += 1;
+                                    match iop {
+                                        0 | 9 => ip += 33,
+                                        2 | 6 | 7 => ip += 4,
+                                        3 => ip += 2,
+                                        4 => ip += 73,
+                                        5 => ip += 1,
+                                        8 => {
+                                            let Some(l) = read_u24(inner, ip + 3) else {
+                                                break;
+                                            };
+                                            ip += 6 + l;
+                                        }
+                                        10 => {
+                                            let Some(l) = read_u24(inner, ip + 20) else {
+                                                break;
+                                            };
+                                            if ip + 23 + l <= inner.len() {
+                                                let idata = &inner[ip + 23..ip + 23 + l];
+                                                if selector_bytes(idata)
+                                                    == Some([0xa5, 0x84, 0x11, 0x94])
+                                                    && idata.len() == 36
+                                                {
+                                                    if let Some(cur) = read_address_hex(idata, 16) {
+                                                        if cur != ZERO_ADDR_LOWER
+                                                            && *probe_token_in
+                                                                != WETH_MAINNET_LOWER
+                                                        {
+                                                            *probe_token_in = cur;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            ip += 23 + l;
+                                        }
+                                        11 => ip += 36,
+                                        1 => {
+                                            if ip + 29 > inner.len() {
+                                                break;
+                                            }
+                                            let imode = inner[ip + 20];
+                                            let ipc = inner[ip + 28] as usize;
+                                            let Some(itarget) = read_address_hex(inner, ip) else {
+                                                break;
+                                            };
+                                            ip += 29 + if imode == 2 { 3 } else { 0 } + ipc * 4;
+                                            let Some(ilen) = read_u24(inner, ip) else {
+                                                break;
+                                            };
+                                            ip += 3;
+                                            if imode == 0 && ip + ilen <= inner.len() {
+                                                let idata = &inner[ip..ip + ilen];
+                                                if selector_bytes(idata)
+                                                    == Some([0xa9, 0x05, 0x9c, 0xbb])
+                                                {
+                                                    if *probe_token_in != WETH_MAINNET_LOWER {
+                                                        *probe_token_in = itarget;
+                                                    }
+                                                } else if selector_bytes(idata)
+                                                    == Some([0x0b, 0x0d, 0x9c, 0x09])
+                                                    && idata.len() == 100
+                                                {
+                                                    if let Some(cur) = read_address_hex(idata, 16) {
+                                                        if cur != ZERO_ADDR_LOWER
+                                                            && *probe_token_out
+                                                                != WETH_MAINNET_LOWER
+                                                        {
+                                                            *probe_token_out = cur;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            ip += ilen;
+                                        }
+                                        _ => break,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                p += len;
+            }
+            _ => break,
+        }
+    }
+}
+
 pub fn is_hop0_exact_in_flash_capable_program(
     program: &[u8],
     executor: &str,
@@ -1552,114 +2163,15 @@ pub fn is_hop0_exact_in_flash_capable_program(
 ) -> bool {
     let exec_lower = executor.to_lowercase();
     let mut probe_token_in = "0x00000000000000000000000000000000000000aa".to_string();
-
-    if program.len() >= 2 {
-        let mut p = 1usize;
-        while p < program.len() {
-            let op = program[p];
-            p += 1;
-            match op {
-                0 | 9 => p += 33,
-                2 | 6 | 7 => p += 4,
-                3 => p += 2,
-                4 => p += 73,
-                5 => p += 1,
-                8 => {
-                    let Some(l) = read_u24(program, p + 3) else {
-                        break;
-                    };
-                    p += 6 + l;
-                }
-                10 => {
-                    let Some(l) = read_u24(program, p + 20) else {
-                        break;
-                    };
-                    p += 23 + l;
-                }
-                11 => p += 36,
-                1 => {
-                    if p + 29 > program.len() {
-                        break;
-                    }
-                    let mode = program[p + 20];
-                    let Some(inc) = read_u24(program, p + 22) else {
-                        break;
-                    };
-                    let Some(out) = read_u24(program, p + 25) else {
-                        break;
-                    };
-                    let pc = program[p + 28] as usize;
-                    p += 29 + if mode == 2 { 3 } else { 0 } + pc * 4;
-                    let Some(len) = read_u24(program, p) else {
-                        break;
-                    };
-                    p += 3;
-                    if mode == 0 && inc > 0 && out >= 36 && out <= len {
-                        let Some(cd) = program.get(p..p + len) else {
-                            return false;
-                        };
-                        let Some(s_len) = read_u256_as_usize(cd, out - 32) else {
-                            return false;
-                        };
-                        if s_len >= 38 && out + s_len <= cd.len() && cd.get(out) == Some(&0x0e) {
-                            let inner = &cd[out + 36..out + s_len];
-                            let mut ip = 1usize;
-                            while ip < inner.len() {
-                                let iop = inner[ip];
-                                ip += 1;
-                                match iop {
-                                    0 | 9 => ip += 33,
-                                    2 | 6 | 7 => ip += 4,
-                                    3 => ip += 2,
-                                    4 => ip += 73,
-                                    5 => ip += 1,
-                                    8 => {
-                                        let Some(l) = read_u24(inner, ip + 3) else {
-                                            break;
-                                        };
-                                        ip += 6 + l;
-                                    }
-                                    10 => {
-                                        let Some(l) = read_u24(inner, ip + 20) else {
-                                            break;
-                                        };
-                                        ip += 23 + l;
-                                    }
-                                    11 => ip += 36,
-                                    1 => {
-                                        if ip + 29 > inner.len() {
-                                            break;
-                                        }
-                                        let imode = inner[ip + 20];
-                                        let ipc = inner[ip + 28] as usize;
-                                        let Some(itarget) = read_address_hex(inner, ip) else {
-                                            break;
-                                        };
-                                        ip += 29 + if imode == 2 { 3 } else { 0 } + ipc * 4;
-                                        let Some(ilen) = read_u24(inner, ip) else {
-                                            break;
-                                        };
-                                        ip += 3 + ilen;
-                                        if imode == 0 {
-                                            probe_token_in = itarget;
-                                            break;
-                                        }
-                                    }
-                                    _ => break,
-                                }
-                            }
-                        }
-                    }
-                    p += len;
-                }
-                _ => break,
-            }
-        }
+    let mut probe_token_out = "0x00000000000000000000000000000000000000bb".to_string();
+    scan_probe_tokens_for_hop0_check(program, 0, &mut probe_token_in, &mut probe_token_out);
+    if probe_token_in == probe_token_out {
+        probe_token_out = "0x00000000000000000000000000000000000000bb".to_string();
     }
 
     let leg = V4FlowLeg {
         token_in: probe_token_in,
-        token_out: "0x00000000000000000000000000000000000000bb".to_string(),
+        token_out: probe_token_out,
         program: program.to_vec(),
         input_mode,
     };
@@ -1667,16 +2179,344 @@ pub fn is_hop0_exact_in_flash_capable_program(
         .is_some_and(|a| a.can_act_as_hop0_flash_swap)
 }
 
-fn emit_analyzed_leg(analyzed: &AnalyzedLegPlan, capture_output: bool) -> Option<Vec<u8>> {
+fn build_weth_withdraw_calldata(amount: &BigInt) -> Option<Vec<u8>> {
+    let amt = uint256_to_bytes(amount)?;
+    let mut out = Vec::with_capacity(36);
+    out.extend_from_slice(&[0x2e, 0x1a, 0x7d, 0x4d]);
+    out.extend_from_slice(&amt);
+    Some(out)
+}
+
+fn build_v4_take_calldata(currency: &str, recipient: &str) -> Option<Vec<u8>> {
+    let cur = address_to_bytes(currency)?;
+    let rec = address_to_bytes(recipient)?;
+    let mut out = vec![0u8; 100];
+    out[0..4].copy_from_slice(&[0x0b, 0x0d, 0x9c, 0x09]);
+    out[16..36].copy_from_slice(&cur);
+    out[48..68].copy_from_slice(&rec);
+    Some(out)
+}
+
+fn build_v4_sync_calldata(currency: &str) -> Option<Vec<u8>> {
+    let cur = address_to_bytes(currency)?;
+    let mut out = vec![0u8; 36];
+    out[0..4].copy_from_slice(&[0xa5, 0x84, 0x11, 0x94]);
+    out[16..36].copy_from_slice(&cur);
+    Some(out)
+}
+
+fn build_v4_unlock_calldata(cb_script: &[u8]) -> Option<Vec<u8>> {
+    let padded_len = (cb_script.len() + 31) & !31;
+    let total = 4 + 32 + 32 + padded_len;
+    if total > 0xffff {
+        return None;
+    }
+    let mut out = vec![0u8; total];
+    out[0..4].copy_from_slice(&[0x48, 0xc8, 0x94, 0x91]);
+    out[35] = 0x20;
+    let len_bytes = uint256_to_bytes(&BigInt::from(cb_script.len()))?;
+    out[36..68].copy_from_slice(&len_bytes);
+    out[68..68 + cb_script.len()].copy_from_slice(cb_script);
+    Some(out)
+}
+
+fn rap_push_const(prog: &mut Vec<u8>, dst: u8, val: &BigInt) -> Option<()> {
+    let w = uint256_to_bytes(val)?;
+    prog.push(0);
+    prog.push(dst);
+    prog.extend_from_slice(&w);
+    Some(())
+}
+
+fn rap_push_math(prog: &mut Vec<u8>, kind: u8, dst: u8, a: u8, b: u8) {
+    prog.extend_from_slice(&[2, kind, dst, a, b]);
+}
+
+fn rap_push_load(prog: &mut Vec<u8>, dst: u8, off: usize) {
+    prog.push(6);
+    prog.push(dst);
+    push_u24(prog, off);
+}
+
+fn rap_push_allowance(
+    prog: &mut Vec<u8>,
+    token: &str,
+    spender: &str,
+    min_reg: u8,
+    grant: &BigInt,
+) -> Option<()> {
+    let tok = address_to_bytes(token)?;
+    let sp = address_to_bytes(spender)?;
+    let gr = uint256_to_bytes(grant)?;
+    prog.push(4);
+    prog.extend_from_slice(&tok);
+    prog.extend_from_slice(&sp);
+    prog.push(min_reg);
+    prog.extend_from_slice(&gr);
+    Some(())
+}
+
+fn rap_push_call(
+    prog: &mut Vec<u8>,
+    target: &str,
+    value_reg: u8,
+    patches: &[(usize, u8)],
+    data: &[u8],
+) -> Option<()> {
+    if patches.len() > 255 || data.len() > 0x00ff_ffff {
+        return None;
+    }
+    let addr = address_to_bytes(target)?;
+    prog.push(1);
+    prog.extend_from_slice(&addr);
+    prog.push(0); // mode = call
+    prog.push(value_reg);
+    push_u24(prog, 0);
+    push_u24(prog, 0);
+    prog.push(patches.len() as u8);
+    for &(off, reg) in patches {
+        push_u24(prog, off);
+        prog.push(reg);
+    }
+    push_u24(prog, data.len());
+    prog.extend_from_slice(data);
+    Some(())
+}
+
+/// Emits `RuntimeAmountProgram` v1 instructions unpacking UniV4 `BalanceDelta` in `r[2]`:
+/// - `r[4]` = `takeAmount` (positive output)
+/// - `r[8]` = `settleDebt` (positive input owed) when `need_debt == true`.
+fn emit_v4_delta_unpack(prog: &mut Vec<u8>, zero_for_one: bool, need_debt: bool) -> Option<()> {
+    let mask128 = BigInt::from(u128::MAX);
+    let two128 = BigInt::from(1u8) << 128usize;
+    let shift128 = BigInt::from(128u16);
+    rap_push_const(prog, 3, &mask128)?;
+    if zero_for_one {
+        // takeAmount = swapDelta & MASK128
+        rap_push_math(prog, 5, 4, 2, 3);
+        if need_debt {
+            // settleDebt = ((1<<128) - ((swapDelta >> 128) & MASK128)) & MASK128
+            rap_push_const(prog, 5, &shift128)?;
+            rap_push_math(prog, 4, 6, 2, 5);
+            rap_push_math(prog, 5, 6, 6, 3);
+            rap_push_const(prog, 7, &two128)?;
+            rap_push_math(prog, 1, 7, 7, 6);
+            rap_push_math(prog, 5, 8, 7, 3);
+        }
+    } else {
+        // takeAmount = (swapDelta >> 128) & MASK128
+        rap_push_const(prog, 5, &shift128)?;
+        rap_push_math(prog, 4, 6, 2, 5);
+        rap_push_math(prog, 5, 4, 6, 3);
+        if need_debt {
+            // settleDebt = ((1<<128) - (swapDelta & MASK128)) & MASK128
+            rap_push_math(prog, 5, 6, 2, 3);
+            rap_push_const(prog, 7, &two128)?;
+            rap_push_math(prog, 1, 7, 7, 6);
+            rap_push_math(prog, 5, 8, 7, 3);
+        }
+    }
+    Some(())
+}
+
+/// Emits zero-frame `fastDirectLoop` repayment ops for `V4_PM` reading exact `flash_amount`
+/// from `DYN_AMT_SLOT` (`0x13` WETH.withdraw + `0x13` V4.settle for native ETH in, OR
+/// `0x00` sync + `0x13` transfer + `0x00` settle for ERC-20 in).
+fn emit_v4_fast_repay_ops(u: &UniV4UnlockSummary) -> Option<Vec<u8>> {
+    let zero = BigInt::from(0u8);
+    let mut out = Vec::new();
+    if u.wraps_native_in {
+        let w_cd = build_weth_withdraw_calldata(&zero)?;
+        out.extend_from_slice(&encode_dyn_call_v4(
+            V4_DYN_PATCH_1,
+            0,
+            WETH_MAINNET_LOWER,
+            4,
+            0,
+            0,
+            &w_cd,
+        )?);
+        out.extend_from_slice(&encode_dyn_call_v4(
+            V4_DYN_USE_VALUE,
+            0,
+            &u.manager,
+            0,
+            0,
+            0,
+            &[0x11, 0xda, 0x60, 0xb4],
+        )?);
+    } else {
+        let sync_cd = build_v4_sync_calldata(&u.settle_currency)?;
+        out.extend_from_slice(&encode_call(&u.manager, &sync_cd)?);
+        let xfer_cd = build_erc20_transfer_calldata(&u.manager, &zero)?;
+        out.extend_from_slice(&encode_dyn_call_v4(
+            V4_DYN_PATCH_1,
+            0,
+            &u.settle_currency,
+            36,
+            0,
+            0,
+            &xfer_cd,
+        )?);
+        out.extend_from_slice(&encode_call(&u.manager, &[0x11, 0xda, 0x60, 0xb4])?);
+    }
+    Some(out)
+}
+
+/// Emits a lean standalone `0x11 CALL_CB(68, V4_PM, unlock(cb))` step for any UniV4 leg
+/// (native ETH in/out OR ERC-20, zero outer `0x0e` wrapper, inline `WETH.withdraw`/`WETH.deposit`).
+fn emit_univ4_standalone_step(
+    u: &UniV4UnlockSummary,
+    executor_lower: &str,
+    seed_amt: &BigInt,
+) -> Option<Vec<u8>> {
+    let zero = BigInt::from(0u8);
+    let mut rap = vec![1u8];
+    rap_push_math(&mut rap, 6, 1, 0, 0); // r[1] = -r[0]
+    rap_push_call(
+        &mut rap,
+        &u.manager,
+        255,
+        &[(u.swap_amount_offset, 1)],
+        &u.swap_payload,
+    )?;
+    rap_push_load(&mut rap, 2, 0);
+    emit_v4_delta_unpack(&mut rap, u.zero_for_one, true)?;
+    let take_cd = build_v4_take_calldata(&u.take_currency, executor_lower)?;
+    rap_push_call(&mut rap, &u.manager, 255, &[(68, 4)], &take_cd)?;
+    if u.wraps_native_in {
+        let w_cd = build_weth_withdraw_calldata(&zero)?;
+        rap_push_call(&mut rap, WETH_MAINNET_LOWER, 255, &[(4, 8)], &w_cd)?;
+        rap_push_call(&mut rap, &u.manager, 8, &[], &[0x11, 0xda, 0x60, 0xb4])?;
+    } else {
+        let sync_cd = build_v4_sync_calldata(&u.settle_currency)?;
+        rap_push_call(&mut rap, &u.manager, 255, &[], &sync_cd)?;
+        let xfer_cd = build_erc20_transfer_calldata(&u.manager, &zero)?;
+        rap_push_call(&mut rap, &u.settle_currency, 255, &[(36, 8)], &xfer_cd)?;
+        rap_push_call(&mut rap, &u.manager, 255, &[], &[0x11, 0xda, 0x60, 0xb4])?;
+    }
+    if u.wraps_native_out {
+        rap_push_call(&mut rap, WETH_MAINNET_LOWER, 4, &[], &[0xd0, 0xe3, 0x0d, 0xb0])?;
+    }
+    let mut cb = runtime_program_script(&rap, seed_amt)?;
+    cb.extend_from_slice(&u.callback_return_op);
+    let unlock_cd = build_v4_unlock_calldata(&cb)?;
+    encode_call_cb(u.incoming_offset, &u.manager, &unlock_cd)
+}
+
+/// Fused 2-hop UniV4 Hop-0 Flash-Swap (`WETH -> V4(ETH->Token) -> DirectHop1(Token->WETH)`):
+/// pipes `V4.take` directly to Hop-1's pool when Hop-1 starts with a push-transfer (eliminating
+/// `transfer` + `balanceOf` + Morpho flash loan) and repays `V4_PM` via zero-frame `0x13` using a
+/// SINGLE 16-byte `0x14 0x04` parametric amount slot!
+fn emit_univ4_hop0_fused_2hop(
+    u: &UniV4UnlockSummary,
+    hop0_token_in_lower: &str,
+    hop0_token_out_lower: &str,
+    hop1: &AnalyzedLegPlan,
+    executor_lower: &str,
+    flash_amount: &BigInt,
+) -> Option<Vec<u8>> {
+    if u.wraps_native_out
+        || u.take_currency == ZERO_ADDR_LOWER
+        || matches!(hop1.return_capture, ReturnCapture::NativeWrapOut)
+        || hop1.steps.is_empty()
+    {
+        return None;
+    }
+    let max_u128 = max_u128_bi();
+    for step in &hop1.steps {
+        match step {
+            AnalyzedActionStep::Allowance { grant, .. } if grant >= &max_u128 => {}
+            AnalyzedActionStep::DirectCall {
+                value: CallEthValue::Const(v),
+                ..
+            } if v.sign() == Sign::NoSign => {}
+            _ => return None,
+        }
+    }
+
+    let (take_recipient, start_idx) = match hop1.steps.first() {
+        Some(AnalyzedActionStep::DirectCall {
+            is_push_transfer_to: Some(push_rec),
+            ..
+        }) if hop1.steps.len() >= 2 => {
+            let pr = push_rec.to_lowercase();
+            if pr != u.manager
+                && pr != ZERO_ADDR_LOWER
+                && pr != hop0_token_in_lower
+                && pr != hop0_token_out_lower
+            {
+                (pr, 1usize)
+            } else {
+                (executor_lower.to_string(), 0usize)
+            }
+        }
+        _ => (executor_lower.to_string(), 0usize),
+    };
+
+    let mut rap = vec![1u8];
+    rap_push_math(&mut rap, 6, 1, 0, 0); // r[1] = -r[0]
+    rap_push_call(
+        &mut rap,
+        &u.manager,
+        255,
+        &[(u.swap_amount_offset, 1)],
+        &u.swap_payload,
+    )?;
+    rap_push_load(&mut rap, 2, 0);
+    emit_v4_delta_unpack(&mut rap, u.zero_for_one, false)?; // r[4] = takeAmount
+    let take_cd = build_v4_take_calldata(&u.take_currency, &take_recipient)?;
+    rap_push_call(&mut rap, &u.manager, 255, &[(68, 4)], &take_cd)?;
+
+    for step in &hop1.steps[start_idx..] {
+        match step {
+            AnalyzedActionStep::Allowance {
+                token,
+                spender,
+                grant,
+                ..
+            } => {
+                rap_push_allowance(&mut rap, token, spender, 4, grant)?;
+            }
+            AnalyzedActionStep::DirectCall {
+                target,
+                dyn_patches,
+                payload,
+                ..
+            } => {
+                let patches: Vec<(usize, u8)> = dyn_patches.iter().map(|&off| (off, 4u8)).collect();
+                rap_push_call(&mut rap, target, 255, &patches, payload)?;
+            }
+            _ => return None,
+        }
+    }
+
+    let mut cb = encode_dyn_const_v4(flash_amount)?;
+    cb.extend_from_slice(&runtime_program_script(&rap, &max_u256())?);
+    cb.extend_from_slice(&emit_v4_fast_repay_ops(u)?);
+    cb.extend_from_slice(&u.callback_return_op);
+    let unlock_cd = build_v4_unlock_calldata(&cb)?;
+    encode_call_cb(u.incoming_offset, &u.manager, &unlock_cd)
+}
+
+fn emit_analyzed_leg(
+    analyzed: &AnalyzedLegPlan,
+    executor_lower: &str,
+    capture_output: bool,
+) -> Option<Vec<u8>> {
     let mut out = Vec::<u8>::new();
+    let is_native_wrap_out = matches!(analyzed.return_capture, ReturnCapture::NativeWrapOut);
     let need_delta_bal =
-        capture_output && matches!(analyzed.return_capture, ReturnCapture::DeltaBal);
-    if need_delta_bal {
+        !is_native_wrap_out && capture_output && matches!(analyzed.return_capture, ReturnCapture::DeltaBal);
+    if is_native_wrap_out {
+        out.extend_from_slice(&encode_dyn_snap_bal_v4(ZERO_ADDR_LOWER)?);
+    } else if need_delta_bal {
         out.extend_from_slice(&encode_dyn_snap_bal_v4(&analyzed.token_out_lower)?);
     }
 
     let zero = BigInt::from(0u8);
     let max_u128 = max_u128_bi();
+    let max_u256_val = max_u256();
 
     for (s_idx, step) in analyzed.steps.iter().enumerate() {
         if s_idx == 0
@@ -1709,7 +2549,7 @@ fn emit_analyzed_leg(analyzed: &AnalyzedLegPlan, capture_output: bool) -> Option
                 payload,
                 ..
             } => {
-                let attach_cap = if capture_output {
+                let attach_cap = if capture_output && !is_native_wrap_out {
                     match analyzed.return_capture {
                         ReturnCapture::Uint { step_idx, ret_off } if step_idx == s_idx => {
                             Some((V4_DYN_CAP_RET_UINT, ret_off))
@@ -1724,7 +2564,12 @@ fn emit_analyzed_leg(analyzed: &AnalyzedLegPlan, capture_output: bool) -> Option
                 };
                 let cap_flag = attach_cap.map_or(0u8, |(f, _)| f);
                 let ret_off = attach_cap.map_or(0usize, |(_, o)| o);
-                let use_dyn_val = matches!(value, CallEthValue::InAmt);
+                let use_first_hop_val = matches!(value, CallEthValue::FirstHopAmt);
+                let use_dyn_val = matches!(value, CallEthValue::InAmt) || use_first_hop_val;
+
+                if use_first_hop_val {
+                    out.extend_from_slice(&encode_dyn_const_v4(&analyzed.fixed_first_hop_amount)?);
+                }
 
                 if !use_dyn_val && dyn_patches.is_empty() && cap_flag == 0 {
                     if let CallEthValue::Const(v) = value {
@@ -1806,7 +2651,7 @@ fn emit_analyzed_leg(analyzed: &AnalyzedLegPlan, capture_output: bool) -> Option
                     return None;
                 }
 
-                let attach_cap = if capture_output {
+                let attach_cap = if capture_output && !is_native_wrap_out {
                     match analyzed.return_capture {
                         ReturnCapture::Uint { step_idx, ret_off } if step_idx == s_idx => {
                             Some((V4_DYN_CAP_RET_UINT, ret_off))
@@ -1848,10 +2693,29 @@ fn emit_analyzed_leg(analyzed: &AnalyzedLegPlan, capture_output: bool) -> Option
                     )?);
                 }
             }
+            AnalyzedActionStep::UniV4Unlock(u) => {
+                let seed_amt = if analyzed.is_first_hop {
+                    &analyzed.fixed_first_hop_amount
+                } else {
+                    &max_u256_val
+                };
+                out.extend_from_slice(&emit_univ4_standalone_step(u, executor_lower, seed_amt)?);
+            }
         }
     }
 
-    if need_delta_bal {
+    if is_native_wrap_out {
+        out.extend_from_slice(&encode_dyn_delta_bal_v4(ZERO_ADDR_LOWER)?);
+        out.extend_from_slice(&encode_dyn_call_v4(
+            V4_DYN_USE_VALUE,
+            0,
+            WETH_MAINNET_LOWER,
+            0,
+            0,
+            0,
+            &[0xd0, 0xe3, 0x0d, 0xb0],
+        )?);
+    } else if need_delta_bal {
         out.extend_from_slice(&encode_dyn_delta_bal_v4(&analyzed.token_out_lower)?);
     }
     Some(out)
@@ -1877,7 +2741,7 @@ fn apply_pool_to_pool_direct_piping(
             ReturnCapture::Uint { step_idx, .. } | ReturnCapture::NegInt { step_idx, .. } => {
                 step_idx
             }
-            ReturnCapture::DeltaBal => continue,
+            ReturnCapture::DeltaBal | ReturnCapture::NativeWrapOut => continue,
         };
         if cur.token_out_lower == ZERO_ADDR_LOWER || cur.token_out_lower != next.token_in_lower {
             continue;
@@ -1900,7 +2764,7 @@ fn apply_pool_to_pool_direct_piping(
             continue;
         }
         match &mut cur.steps[step_idx] {
-            AnalyzedActionStep::Allowance { .. } => continue,
+            AnalyzedActionStep::Allowance { .. } | AnalyzedActionStep::UniV4Unlock(_) => continue,
             AnalyzedActionStep::DirectCall {
                 target,
                 dyn_patches,
@@ -1968,6 +2832,13 @@ fn leg_mentions_address(
                 AnalyzedActionStep::CallbackCall {
                     target, cb_summary, ..
                 } if target == addr_lower || cb_summary.pay_recipient == addr_lower => {
+                    return true;
+                }
+                AnalyzedActionStep::UniV4Unlock(u)
+                    if u.manager == addr_lower
+                        || u.take_currency == addr_lower
+                        || u.settle_currency == addr_lower =>
+                {
                     return true;
                 }
                 _ => {}
@@ -2427,6 +3298,7 @@ where
         .filter(|h0| h0.can_act_as_hop0_flash_swap)
         .and_then(|h0| match h0.steps.first() {
             Some(AnalyzedActionStep::CallbackCall { target, .. }) => Some(target.clone()),
+            Some(AnalyzedActionStep::UniV4Unlock(u)) => Some(u.manager.clone()),
             _ => None,
         });
 
@@ -2449,8 +3321,10 @@ where
         let leg = &legs[idx];
         let is_last = idx == legs.len() - 1;
         if let Some(ref analyzed) = analyzed_legs[idx] {
-            if let Some(emitted) = emit_analyzed_leg(analyzed, !is_last) {
-                if !is_last && matches!(analyzed.return_capture, ReturnCapture::DeltaBal) {
+            if let Some(emitted) = emit_analyzed_leg(analyzed, &executor_lower, !is_last) {
+                if matches!(analyzed.return_capture, ReturnCapture::NativeWrapOut)
+                    || (!is_last && matches!(analyzed.return_capture, ReturnCapture::DeltaBal))
+                {
                     *cycle_uses_dyn_base = true;
                 }
                 return Some(emitted);
@@ -2477,7 +3351,7 @@ where
             if !uses_dyn_base {
                 let tail_chunk = analyzed_tail
                     .as_ref()
-                    .and_then(|t| emit_analyzed_leg(t, false))
+                    .and_then(|t| emit_analyzed_leg(t, &executor_lower, false))
                     .or_else(|| runtime_program_script(&tail.program, &max_u256_val))?;
                 let mut converted = encode_dyn_snap_bal_v4(&flow_node.token_in)?;
                 converted.extend_from_slice(cycle_core);
@@ -2508,65 +3382,167 @@ where
 
     if can_use_hop0_flash_swap {
         if let Some(ref hop0) = analyzed_legs[0] {
-            if let Some(AnalyzedActionStep::CallbackCall {
-                target,
-                incoming_offset,
-                outgoing_offset,
-                outer_patched_calldata,
-                cb_summary,
-                ..
-            }) = hop0.steps.first()
-            {
-                if let Some(ref credit_cap) = cb_summary.credit_cb_capture {
-                    let mut hop0_cb_script = match credit_cap.mode {
-                        CbCaptureMode::NegInt => encode_dyn_cb_neg_int_v4(credit_cap.cd_off)?,
-                        CbCaptureMode::Uint => encode_dyn_cb_uint_v4(credit_cap.cd_off)?,
-                    };
-                    for i in 1..legs.len() {
-                        hop0_cb_script
-                            .extend_from_slice(&emit_hop_chunk(i, &mut cycle_uses_dyn_base_slot)?);
-                    }
-                    if let Some(debt_cd_off) = (hop0.input_mode == Some(LegInputMode::Maximum))
-                        .then_some(cb_summary.debt_cd_off)
-                        .flatten()
-                    {
-                        hop0_cb_script.extend_from_slice(&encode_dyn_const_v4(flash_amount)?);
-                        hop0_cb_script.extend_from_slice(&encode_compact_cb_debt_pay_v4(
-                            &cb_summary.pay_token,
-                            &cb_summary.pay_recipient,
-                            target,
-                            debt_cd_off,
-                            true,
-                        )?);
-                    } else {
-                        let repay_cd =
-                            build_erc20_transfer_calldata(&cb_summary.pay_recipient, flash_amount)?;
-                        hop0_cb_script
-                            .extend_from_slice(&encode_call(&cb_summary.pay_token, &repay_cd)?);
-                    }
+            match hop0.steps.first() {
+                Some(AnalyzedActionStep::CallbackCall {
+                    target,
+                    incoming_offset,
+                    outgoing_offset,
+                    outer_patched_calldata,
+                    cb_summary,
+                    ..
+                }) => {
+                    if let Some(ref credit_cap) = cb_summary.credit_cb_capture {
+                        let mut hop0_cb_script = match credit_cap.mode {
+                            CbCaptureMode::NegInt => encode_dyn_cb_neg_int_v4(credit_cap.cd_off)?,
+                            CbCaptureMode::Uint => encode_dyn_cb_uint_v4(credit_cap.cd_off)?,
+                        };
+                        for i in 1..legs.len() {
+                            hop0_cb_script.extend_from_slice(&emit_hop_chunk(
+                                i,
+                                &mut cycle_uses_dyn_base_slot,
+                            )?);
+                        }
+                        if let Some(debt_cd_off) = (hop0.input_mode == Some(LegInputMode::Maximum))
+                            .then_some(cb_summary.debt_cd_off)
+                            .flatten()
+                        {
+                            hop0_cb_script.extend_from_slice(&encode_dyn_const_v4(flash_amount)?);
+                            hop0_cb_script.extend_from_slice(&encode_compact_cb_debt_pay_v4(
+                                &cb_summary.pay_token,
+                                &cb_summary.pay_recipient,
+                                target,
+                                debt_cd_off,
+                                true,
+                            )?);
+                        } else {
+                            let repay_cd = build_erc20_transfer_calldata(
+                                &cb_summary.pay_recipient,
+                                flash_amount,
+                            )?;
+                            hop0_cb_script
+                                .extend_from_slice(&encode_call(&cb_summary.pay_token, &repay_cd)?);
+                        }
 
-                    if let Some(spliced_hop0) = splice_trailing_abi_bytes(
-                        outer_patched_calldata,
-                        *outgoing_offset,
-                        &hop0_cb_script,
-                    ) {
-                        if spliced_hop0.len() <= 0xffff {
-                            let hop0_call = encode_call_cb(*incoming_offset, target, &spliced_hop0)?;
-                            if profit_tail_leg.is_some() {
-                                return wrap_with_optional_weth_tail(
+                        if let Some(spliced_hop0) = splice_trailing_abi_bytes(
+                            outer_patched_calldata,
+                            *outgoing_offset,
+                            &hop0_cb_script,
+                        ) {
+                            if spliced_hop0.len() <= 0xffff {
+                                let hop0_call =
+                                    encode_call_cb(*incoming_offset, target, &spliced_hop0)?;
+                                if profit_tail_leg.is_some() {
+                                    return wrap_with_optional_weth_tail(
+                                        &hop0_call,
+                                        cycle_uses_dyn_base_slot,
+                                    );
+                                }
+                                return encode_profit_delta_guard_v4(
+                                    &flow_node.token_in,
+                                    &raw_min_profit,
                                     &hop0_call,
-                                    cycle_uses_dyn_base_slot,
                                 );
                             }
-                            return encode_profit_delta_guard_v4(
-                                &flow_node.token_in,
-                                &raw_min_profit,
-                                &hop0_call,
-                            );
+                        }
+                        cycle_uses_dyn_base_slot = false;
+                    }
+                }
+                Some(AnalyzedActionStep::UniV4Unlock(u)) => {
+                    // Fast Path 1A: fused 2-hop V4 Hop-0 Flash-Swap with direct `take` piping
+                    // into PropAMM / DirectCall Hop 1 (`~205k` gas on deployed BotVM v5!).
+                    if legs.len() == 2 {
+                        if let Some(ref hop1) = analyzed_legs[1] {
+                            if let Some(hop0_call) = emit_univ4_hop0_fused_2hop(
+                                u,
+                                &hop0.token_in_lower,
+                                &hop0.token_out_lower,
+                                hop1,
+                                &executor_lower,
+                                flash_amount,
+                            ) {
+                                if profit_tail_leg.is_some() {
+                                    return wrap_with_optional_weth_tail(&hop0_call, false);
+                                }
+                                return encode_profit_delta_guard_v4(
+                                    &flow_node.token_in,
+                                    &raw_min_profit,
+                                    &hop0_call,
+                                );
+                            }
                         }
                     }
-                    cycle_uses_dyn_base_slot = false;
+
+                    // General Path 1B: arbitrary 2..6 hop V4 Hop-0 Flash-Swap (supports callbacks
+                    // like UniV3/Metric, multi-hop, native-ETH-out, etc.).
+                    let mut rap = vec![1u8];
+                    rap_push_math(&mut rap, 6, 1, 0, 0);
+                    let general_ok = rap_push_call(
+                        &mut rap,
+                        &u.manager,
+                        255,
+                        &[(u.swap_amount_offset, 1)],
+                        &u.swap_payload,
+                    )
+                    .is_some()
+                        && {
+                            rap_push_load(&mut rap, 2, 0);
+                            emit_v4_delta_unpack(&mut rap, u.zero_for_one, false).is_some()
+                        }
+                        && build_v4_take_calldata(&u.take_currency, &executor_lower)
+                            .and_then(|tcd| {
+                                rap_push_call(&mut rap, &u.manager, 255, &[(68, 4)], &tcd)
+                            })
+                            .is_some()
+                        && (!u.wraps_native_out
+                            || rap_push_call(
+                                &mut rap,
+                                WETH_MAINNET_LOWER,
+                                4,
+                                &[],
+                                &[0xd0, 0xe3, 0x0d, 0xb0],
+                            )
+                            .is_some());
+
+                    if general_ok {
+                        let mut hop0_cb_script = encode_dyn_snap_bal_v4(&hop0.token_out_lower)?;
+                        hop0_cb_script
+                            .extend_from_slice(&runtime_program_script(&rap, flash_amount)?);
+                        hop0_cb_script
+                            .extend_from_slice(&encode_dyn_delta_bal_v4(&hop0.token_out_lower)?);
+                        cycle_uses_dyn_base_slot = true;
+                        let mut all_rest_ok = true;
+                        for i in 1..legs.len() {
+                            if let Some(chunk) = emit_hop_chunk(i, &mut cycle_uses_dyn_base_slot) {
+                                hop0_cb_script.extend_from_slice(&chunk);
+                            } else {
+                                all_rest_ok = false;
+                                break;
+                            }
+                        }
+                        if all_rest_ok {
+                            hop0_cb_script.extend_from_slice(&encode_dyn_const_v4(flash_amount)?);
+                            hop0_cb_script.extend_from_slice(&emit_v4_fast_repay_ops(u)?);
+                            hop0_cb_script.extend_from_slice(&u.callback_return_op);
+                            if let Some(unlock_cd) = build_v4_unlock_calldata(&hop0_cb_script) {
+                                let hop0_call =
+                                    encode_call_cb(u.incoming_offset, &u.manager, &unlock_cd)?;
+                                if profit_tail_leg.is_some() {
+                                    return wrap_with_optional_weth_tail(
+                                        &hop0_call,
+                                        cycle_uses_dyn_base_slot,
+                                    );
+                                }
+                                return encode_profit_delta_guard_v4(
+                                    &flow_node.token_in,
+                                    &raw_min_profit,
+                                    &hop0_call,
+                                );
+                            }
+                        }
+                        cycle_uses_dyn_base_slot = false;
+                    }
                 }
+                _ => {}
             }
         }
     }
