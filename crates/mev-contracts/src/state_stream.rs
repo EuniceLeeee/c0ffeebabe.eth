@@ -79,6 +79,47 @@ pub fn format_logical_replacement_uuid_for_maker_slot(
     }
 }
 
+/// Builds the deterministic logical `replacementUuid` for a C15.1 protocol-agnostic same-nonce
+/// scale-down safety rung (`100%` primary + scaled fallback alive simultaneously on the same EOA
+/// nonce with strictly disjoint builder `replacementUuid`s):
+/// - `maker_slot == 0`: `state-stream:{norm}:scale{scale_bps}:{target_block}` (with
+///   `#c{cancel_gen}` when `cancel_gen > 0`),
+/// - `maker_slot >= 1`: `state-stream:{norm}:slot{maker_slot}:scale{scale_bps}:{target_block}`
+///   (with `#c{cancel_gen}` when `cancel_gen > 0`),
+///
+/// where `norm = stream_name.trim().to_ascii_lowercase()`.
+///
+/// Strictly disjoint from `slot0` (`state-stream:{norm}:{tb}`) and `slot{n}`
+/// (`state-stream:{norm}:slot{n}:{tb}`) for all `maker_slot`, `scale_bps`, and `cancel_gen`.
+pub fn format_logical_replacement_uuid_for_scale_down(
+    stream_name: &str,
+    target_block: u64,
+    cancel_gen: u64,
+    maker_slot: usize,
+    scale_bps: u16,
+) -> String {
+    let norm = stream_name.trim().to_ascii_lowercase();
+    if maker_slot == 0 {
+        if cancel_gen == 0 {
+            format!(
+                "{STATE_STREAM_REPLACEMENT_UUID_PREFIX}:{norm}:scale{scale_bps}:{target_block}"
+            )
+        } else {
+            format!(
+                "{STATE_STREAM_REPLACEMENT_UUID_PREFIX}:{norm}:scale{scale_bps}:{target_block}#c{cancel_gen}"
+            )
+        }
+    } else if cancel_gen == 0 {
+        format!(
+            "{STATE_STREAM_REPLACEMENT_UUID_PREFIX}:{norm}:slot{maker_slot}:scale{scale_bps}:{target_block}"
+        )
+    } else {
+        format!(
+            "{STATE_STREAM_REPLACEMENT_UUID_PREFIX}:{norm}:slot{maker_slot}:scale{scale_bps}:{target_block}#c{cancel_gen}"
+        )
+    }
+}
+
 /// Physical ownership partition for `FlightRecorderCore` writes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

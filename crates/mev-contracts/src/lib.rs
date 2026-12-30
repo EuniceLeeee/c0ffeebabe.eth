@@ -58,7 +58,7 @@ pub use snapshot::{
 };
 pub use state_stream::{
     format_logical_replacement_uuid, format_logical_replacement_uuid_for_maker_slot,
-    ColdCompileEvent, CommitBlockStateRequest,
+    format_logical_replacement_uuid_for_scale_down, ColdCompileEvent, CommitBlockStateRequest,
     CommitBlockStateResult, FlightRecorderWriteOwner, ForceRefreshSnapshot, FrameR2QuoteEntry,
     FrameStageTimingsMs, HotInternalAccountOverrideWire, HotPipelineFlightStageKind,
     InvalidateExecutionContextRequest, InvalidateExecutionContextResult, JournalRunIdentity,
@@ -984,5 +984,60 @@ mod tests {
             format_logical_replacement_uuid_for_maker_slot("titan-eu", tb, 0, 0),
             format_logical_replacement_uuid_for_maker_slot("titan-eu", tb, 0, 1)
         );
+    }
+
+    #[test]
+    fn c15_1_format_logical_replacement_uuid_for_scale_down_contract() {
+        use std::collections::BTreeSet;
+
+        let tb = 26_736_284u64;
+
+        // maker_slot == 0 produces normalized `scale{bps}` UUIDs with optional `#c{gen}`.
+        assert_eq!(
+            format_logical_replacement_uuid_for_scale_down("titan-eu", tb, 0, 0, 3_500),
+            "state-stream:titan-eu:scale3500:26736284"
+        );
+        assert_eq!(
+            format_logical_replacement_uuid_for_scale_down("  Titan-EU  ", tb, 0, 0, 3_500),
+            "state-stream:titan-eu:scale3500:26736284"
+        );
+        assert_eq!(
+            format_logical_replacement_uuid_for_scale_down("titan-eu", tb, 2, 0, 3_500),
+            "state-stream:titan-eu:scale3500:26736284#c2"
+        );
+
+        // maker_slot >= 1 produces normalized `slot{n}:scale{bps}` UUIDs with optional `#c{gen}`.
+        assert_eq!(
+            format_logical_replacement_uuid_for_scale_down("titan-eu", tb, 0, 1, 3_500),
+            "state-stream:titan-eu:slot1:scale3500:26736284"
+        );
+        assert_eq!(
+            format_logical_replacement_uuid_for_scale_down("  Titan-EU ", tb, 3, 1, 3_500),
+            "state-stream:titan-eu:slot1:scale3500:26736284#c3"
+        );
+        assert_eq!(
+            format_logical_replacement_uuid_for_scale_down("Bombora", tb, 1, 2, 5_000),
+            "state-stream:bombora:slot2:scale5000:26736284#c1"
+        );
+
+        // Strict pairwise disjointness across primary slot0/slot1/slot2 and scale-down rungs
+        // (and across scale_bps and cancel_gen values).
+        let all_uuids = [
+            format_logical_replacement_uuid("titan-eu", tb, 0),
+            format_logical_replacement_uuid("titan-eu", tb, 1),
+            format_logical_replacement_uuid_for_maker_slot("titan-eu", tb, 0, 0),
+            format_logical_replacement_uuid_for_maker_slot("titan-eu", tb, 0, 1),
+            format_logical_replacement_uuid_for_maker_slot("titan-eu", tb, 1, 1),
+            format_logical_replacement_uuid_for_maker_slot("titan-eu", tb, 0, 2),
+            format_logical_replacement_uuid_for_scale_down("titan-eu", tb, 0, 0, 3_500),
+            format_logical_replacement_uuid_for_scale_down("titan-eu", tb, 1, 0, 3_500),
+            format_logical_replacement_uuid_for_scale_down("titan-eu", tb, 0, 0, 5_000),
+            format_logical_replacement_uuid_for_scale_down("titan-eu", tb, 0, 1, 3_500),
+            format_logical_replacement_uuid_for_scale_down("titan-eu", tb, 1, 1, 3_500),
+            format_logical_replacement_uuid_for_scale_down("titan-eu", tb, 0, 2, 3_500),
+        ];
+        // Note: index 0 and index 2 are intentionally identical (`slot0` == legacy), all others unique.
+        let unique: BTreeSet<&str> = all_uuids.iter().map(String::as_str).collect();
+        assert_eq!(unique.len(), all_uuids.len() - 1);
     }
 }

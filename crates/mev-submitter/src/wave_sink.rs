@@ -7733,4 +7733,246 @@ mod tests {
         assert_eq!(dry_cps[1].submitted, Some(false));
         assert_eq!(dry_cps[1].builder_accepted, Some(true));
     }
+
+    #[test]
+    fn c15_1_scale_down_same_nonce_distinct_uuid_invariants() {
+        let now_ms = 1_798_600_000_000u64;
+        let clock = VirtualClock::new(now_ms);
+        let tb1 = 26_740_500u64;
+        let tb2 = tb1 + 1;
+        // Budget cap = 0.055 ETH (< 0.04 + 0.035 = 0.075 ETH) proves marginal-max spend slot
+        // NEVER double-charges when 100% primary and 35% scale-down share the same nonce!
+        let cap = U256::from(55_000_000_000_000_000u128);
+        let owner_balance = U256::from(150_000_000_000_000_000u128);
+        let spend_primary = U256::from(40_000_000_000_000_000u128); // 400_000 * 100 gwei = 0.04 ETH
+        let spend_scale = U256::from(35_000_000_000_000_000u128); // 350_000 * 100 gwei = 0.035 ETH
+        let spend_scale_higher = U256::from(45_000_000_000_000_000u128); // 450_000 * 100 gwei = 0.045 ETH
+
+        let titan_relay = DelayedMockRelay::start(Duration::ZERO, DelayedRelayResponse::Accept200);
+        let fb_relay = DelayedMockRelay::start(Duration::ZERO, DelayedRelayResponse::Accept200);
+        let bombora_relay = DelayedMockRelay::start(Duration::ZERO, DelayedRelayResponse::Accept200);
+        let (sink, followup) = build_live_nonblocking_test_sink(
+            titan_relay.url.clone(),
+            now_ms,
+            tb1,
+            312,
+            cap,
+            5_000,
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let sink = sink
+            .with_nonblocking_http_dispatch(false)
+            .with_builder_endpoints(vec![
+                BuilderEndpointConfig::titan(titan_relay.url.clone()),
+                BuilderEndpointConfig::flashbots(fb_relay.url.clone()),
+                BuilderEndpointConfig::bombora(bombora_relay.url.clone()),
+            ]);
+        let budget = sink.spend_budget().expect("spend budget");
+
+        let slot0_uuid =
+            mev_contracts::format_logical_replacement_uuid_for_maker_slot("titan-eu", tb1, 0, 0);
+        let scale0_uuid = mev_contracts::format_logical_replacement_uuid_for_scale_down(
+            "titan-eu", tb1, 0, 0, 3_500,
+        );
+        assert_eq!(slot0_uuid, format!("state-stream:titan-eu:{tb1}"));
+        assert_eq!(
+            scale0_uuid,
+            format!("state-stream:titan-eu:scale3500:{tb1}")
+        );
+        assert_ne!(slot0_uuid, scale0_uuid);
+
+        // Invariant (a)+(b)+(c): Submit 100% slot0 followed by 35% scale3500 on same target_block.
+        let mut w_primary = sample_candidate(&slot0_uuid, 15_101, now_ms);
+        w_primary.stream_name = "titan-eu".to_string();
+        w_primary.target_block = tb1;
+        w_primary.parent_block = tb1 - 1;
+        w_primary.nonce = 0;
+        w_primary.gas_limit = 400_000;
+        w_primary.max_fee_per_gas_wei = 100_000_000_000;
+        // Distinct 0x17 calldata representing 100% primary amountIn + 0x17 params
+        w_primary.calldata = Bytes::from_static(&[0x17, 0x01, 0x00, 0xaa, 0xbb]);
+
+        let mut w_scale = sample_candidate(&scale0_uuid, 15_101, now_ms);
+        w_scale.stream_name = "titan-eu".to_string();
+        w_scale.target_block = tb1;
+        w_scale.parent_block = tb1 - 1;
+        w_scale.nonce = 0;
+        w_scale.gas_limit = 350_000;
+        w_scale.max_fee_per_gas_wei = 100_000_000_000;
+        // Distinct 0x17 calldata representing 35% scaled amountIn + scaled 0x17 params
+        w_scale.calldata = Bytes::from_static(&[0x17, 0x00, 0x35, 0xcc, 0xdd]);
+
+        let d_primary = sink.submit_wave(&w_primary, &clock);
+        assert_eq!(d_primary.kind, WaveDispositionKind::Submitted);
+        assert_eq!(d_primary.reason, None);
+
+        let d_scale = sink.submit_wave(&w_scale, &clock);
+        assert_eq!(d_scale.kind, WaveDispositionKind::Submitted);
+        // (c) Must NOT trigger idempotent_same_tx_hash_skipped!
+        assert_eq!(d_scale.reason, None);
+        assert_ne!(d_primary.signed_tx_hash, d_scale.signed_tx_hash);
+
+        // Origin-builder isolation: Titan ONLY, ZERO leak to Flashbots or Bombora!
+        assert_eq!(titan_relay.request_count(), 2);
+        assert_eq!(fb_relay.request_count(), 0);
+        assert_eq!(bombora_relay.request_count(), 0);
+
+        // (a) EXACT SAME nonce (312) assigned to both; (b) BOTH stay active simultaneously with
+        // strictly distinct wire replacementUuids!
+        let ord_primary = sink.active_order(&slot0_uuid).expect("slot0 stays active");
+        let ord_scale = sink
+            .active_order(&scale0_uuid)
+            .expect("scale3500 active simultaneously");
+        assert_eq!(ord_primary.nonce, 312);
+        assert_eq!(ord_scale.nonce, 312);
+        assert_ne!(
+            ord_primary.wire_replacement_uuid,
+            ord_scale.wire_replacement_uuid
+        );
+        assert_eq!(
+            ord_primary.wire_replacement_uuid,
+            encode_builder_wire_replacement_uuid(&slot0_uuid, "state-stream")
+        );
+        assert_eq!(
+            ord_scale.wire_replacement_uuid,
+            encode_builder_wire_replacement_uuid(&scale0_uuid, "state-stream")
+        );
+        assert!(spend_scale < spend_primary);
+        assert_eq!(budget.committed_wei(), spend_primary);
+        assert_eq!(budget.remaining_wei(), cap - spend_primary);
+        assert_eq!(followup.cumulative_committed_spend_wei(), spend_primary);
+
+        // (c) True byte-identical re-submission of each UUID skips idempotently (0 HTTP, 0 repSeq bump),
+        //     while updating primary and scale3500 independently preserves sibling & advances repSeq!
+        let d_primary_dup = sink.submit_wave(&w_primary, &clock);
+        assert_eq!(
+            d_primary_dup.reason.as_deref(),
+            Some("idempotent_same_tx_hash_skipped")
+        );
+        let d_scale_dup = sink.submit_wave(&w_scale, &clock);
+        assert_eq!(
+            d_scale_dup.reason.as_deref(),
+            Some("idempotent_same_tx_hash_skipped")
+        );
+        assert_eq!(titan_relay.request_count(), 2);
+
+        // Update primary (v2) and scale3500 (v2) -> both dispatch with strictly increasing repSeq!
+        let mut w_primary_v2 = w_primary.clone();
+        w_primary_v2.seq = 15_102;
+        w_primary_v2.calldata = Bytes::from_static(&[0x17, 0x01, 0x00, 0xaa, 0xee]);
+        let d_primary_v2 = sink.submit_wave(&w_primary_v2, &clock);
+        assert_eq!(d_primary_v2.kind, WaveDispositionKind::Submitted);
+        assert_eq!(d_primary_v2.reason, None);
+        // scale3500 untouched!
+        assert_eq!(
+            sink.active_order(&scale0_uuid)
+                .expect("scale3500 unaffected by primary v2")
+                .signed_tx_hash,
+            ord_scale.signed_tx_hash
+        );
+
+        let mut w_scale_v2 = w_scale.clone();
+        w_scale_v2.seq = 15_102;
+        w_scale_v2.gas_limit = 450_000; // 0.045 ETH raises marginal peak from 0.04 -> 0.045 ETH!
+        w_scale_v2.calldata = Bytes::from_static(&[0x17, 0x00, 0x35, 0xcc, 0xff]);
+        let d_scale_v2 = sink.submit_wave(&w_scale_v2, &clock);
+        assert_eq!(d_scale_v2.kind, WaveDispositionKind::Submitted);
+        assert_eq!(d_scale_v2.reason, None);
+        assert_eq!(titan_relay.request_count(), 4);
+        assert_eq!(budget.committed_wei(), spend_scale_higher);
+        assert_eq!(budget.remaining_wei(), cap - spend_scale_higher);
+
+        let bodies = lock_unpoisoned(&titan_relay.requests).clone();
+        let r0: serde_json::Value = serde_json::from_str(&bodies[0]).expect("r0");
+        let r1: serde_json::Value = serde_json::from_str(&bodies[1]).expect("r1");
+        let r2: serde_json::Value = serde_json::from_str(&bodies[2]).expect("r2");
+        let r3: serde_json::Value = serde_json::from_str(&bodies[3]).expect("r3");
+        assert_eq!(
+            r0["params"][0]["replacementUuid"].as_str(),
+            Some(ord_primary.wire_replacement_uuid.as_str())
+        );
+        assert_eq!(
+            r1["params"][0]["replacementUuid"].as_str(),
+            Some(ord_scale.wire_replacement_uuid.as_str())
+        );
+        assert_eq!(
+            r2["params"][0]["replacementUuid"].as_str(),
+            Some(ord_primary.wire_replacement_uuid.as_str())
+        );
+        assert_eq!(
+            r3["params"][0]["replacementUuid"].as_str(),
+            Some(ord_scale.wire_replacement_uuid.as_str())
+        );
+        let s0 = r0["params"][0]["replacementSeqNumber"].as_u64().expect("s0");
+        let s1 = r1["params"][0]["replacementSeqNumber"].as_u64().expect("s1");
+        let s2 = r2["params"][0]["replacementSeqNumber"].as_u64().expect("s2");
+        let s3 = r3["params"][0]["replacementSeqNumber"].as_u64().expect("s3");
+        assert!(s0 < s2, "primary repSeq must strictly increase ({s0} < {s2})");
+        assert!(s1 < s3, "scale3500 repSeq must strictly increase ({s1} < {s3})");
+        assert!(s0 < s1 && s1 < s2 && s2 < s3);
+
+        // (d) Block cutover #1 (missed tb1): refunds exact peak 0.045 ETH, evicts BOTH UUIDs,
+        //     and resets next_local_nonce back to 312!
+        let miss = sink
+            .reconcile_onchain_head(tb1, 312, owner_balance, now_ms + 1_000)
+            .expect("reconcile tb1 miss");
+        assert_eq!(miss.dropped_aged_orders.len(), 2);
+        assert!(miss.confirmed_orders.is_empty());
+        assert_eq!(miss.refunded_spend_wei, spend_scale_higher);
+        assert_eq!(miss.next_local_nonce, 312);
+        assert_eq!(budget.committed_wei(), U256::ZERO);
+        assert_eq!(budget.reserved_wei(), U256::ZERO);
+        assert_eq!(budget.remaining_wei(), cap);
+        assert!(sink.active_orders().is_empty());
+
+        // (d) Block cutover #2 (landed tb2): both slot0 and scale3500 share nonce 312 on tb2;
+        //     when block lands (onchain pending_nonce -> 313), single marginal peak (0.04 ETH)
+        //     stays committed (ZERO double-charge) and next_local_nonce advances cleanly to 313!
+        let slot0_tb2 =
+            mev_contracts::format_logical_replacement_uuid_for_maker_slot("titan-eu", tb2, 0, 0);
+        let scale0_tb2 = mev_contracts::format_logical_replacement_uuid_for_scale_down(
+            "titan-eu", tb2, 0, 0, 3_500,
+        );
+        let mut w2_primary = w_primary.clone();
+        w2_primary.logical_replacement_uuid = slot0_tb2.clone();
+        w2_primary.target_block = tb2;
+        w2_primary.parent_block = tb1;
+        w2_primary.seq = 15_201;
+        w2_primary.calldata = Bytes::from_static(&[0x17, 0x02, 0x00, 0xaa, 0xbb]);
+
+        let mut w2_scale = w_scale.clone();
+        w2_scale.logical_replacement_uuid = scale0_tb2.clone();
+        w2_scale.target_block = tb2;
+        w2_scale.parent_block = tb1;
+        w2_scale.seq = 15_201;
+        w2_scale.calldata = Bytes::from_static(&[0x17, 0x02, 0x35, 0xcc, 0xdd]);
+
+        assert_eq!(
+            sink.submit_wave(&w2_primary, &clock).kind,
+            WaveDispositionKind::Submitted
+        );
+        assert_eq!(
+            sink.submit_wave(&w2_scale, &clock).kind,
+            WaveDispositionKind::Submitted
+        );
+        assert_eq!(
+            sink.active_order(&slot0_tb2).expect("tb2 slot0").nonce,
+            312
+        );
+        assert_eq!(
+            sink.active_order(&scale0_tb2).expect("tb2 scale3500").nonce,
+            312
+        );
+        assert_eq!(budget.committed_wei(), spend_primary);
+
+        let landed = sink
+            .reconcile_onchain_head(tb2, 313, owner_balance, now_ms + 2_000)
+            .expect("reconcile tb2 landed");
+        assert_eq!(landed.confirmed_orders.len(), 2);
+        assert!(landed.dropped_aged_orders.is_empty());
+        assert_eq!(landed.refunded_spend_wei, U256::ZERO);
+        assert_eq!(landed.next_local_nonce, 313);
+        assert_eq!(budget.committed_wei(), spend_primary);
+        assert_eq!(budget.remaining_wei(), cap - spend_primary);
+    }
 }

@@ -22,6 +22,7 @@
 pub mod coinbase_bribe;
 pub mod disjoint_cycle_packer;
 pub mod execution_settlement;
+pub mod scale_down;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -58,6 +59,16 @@ pub use execution_settlement::{
     MultiCycleSurvivalConstraint, PackedDynamic0x17Override, SettledExecutionDecision,
     VerifiedSettlementOutcome, VerifiedSettlementRejection, WethPaymentInput, WethPaymentPlan,
     BRIBE_WALLET_RESERVE,
+};
+pub use scale_down::{
+    check_scale_down_eligibility, compute_scaled_amount_checked,
+    evaluate_scale_down_fallback_wave, evaluate_scale_down_fallback_wave_detailed,
+    should_emit_scale_down_rung, ScaleDownEvalInput, ScaleDownLadderConfig,
+    ScaleDownRungEvaluation, ScaleDownRungOutcome, ScaleDownRungSummary, ScaleDownSkipReason,
+    ScaleDownTemplateSource, DEFAULT_SCALE_DOWN_BPS, DEFAULT_SCALE_DOWN_ENABLED,
+    DEFAULT_SCALE_DOWN_MIN_PRIMARY_GROSS_WEI, DEFAULT_SCALE_DOWN_MIN_SCALED_RATIO_BPS,
+    ENV_SCALE_DOWN_BPS, ENV_SCALE_DOWN_ENABLED, ENV_SCALE_DOWN_MIN_GROSS_WEI, SCALE_DOWN_BPS_MAX,
+    SCALE_DOWN_BPS_MIN,
 };
 
 /// Canonical settled wave economics summary preserved across Wave R1–R4 contracts.
