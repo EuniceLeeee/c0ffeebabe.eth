@@ -21,13 +21,13 @@ pub use fast_sign::{
 };
 pub use fees_core::{
     can_pay_bribe_via_coinbase, capped_bribe_wei, compute_submission_fees,
-    permit_allows_profit_mode, positive_gross_profit_bid, production_economics_safety_reject,
-    resolve_bribe_gas_basis, resolve_bribe_payment_mode, resolve_dynamic_expected_inner_gas,
-    resolve_profit_mode, standing_position_safety_reject, BribeGasBasis, BribePaymentMode,
-    BundleSubmissionMode, ProductionEconomicsInput, ProfitMode, SafetyRejection,
-    SubmissionFeeInput, SubmissionFeeOutput, BRIBE_WALLET_RESERVE_WEI,
-    MAX_DYNAMIC_WETH_SWEEP_GAS_U32, MAX_SAFE_GAS_UNITS, POSITIVE_GROSS_PROFIT_BRIBE_BPS,
-    WETH_ADDRESS_LOWER,
+    effective_max_fee_for_span, eip1559_max_base_fee_for_span, permit_allows_profit_mode,
+    positive_gross_profit_bid, production_economics_safety_reject, resolve_bribe_gas_basis,
+    resolve_bribe_payment_mode, resolve_dynamic_expected_inner_gas, resolve_profit_mode,
+    standing_position_safety_reject, BribeGasBasis, BribePaymentMode, BundleSubmissionMode,
+    ProductionEconomicsInput, ProfitMode, SafetyRejection, SubmissionFeeInput,
+    SubmissionFeeOutput, BRIBE_WALLET_RESERVE_WEI, MAX_DYNAMIC_WETH_SWEEP_GAS_U32,
+    MAX_SAFE_GAS_UNITS, POSITIVE_GROSS_PROFIT_BRIBE_BPS, WETH_ADDRESS_LOWER,
 };
 pub use followup::{
     parse_chrony_tracking, CircuitBreakerConfig, CircuitBreakerTripReason, ClockReading,

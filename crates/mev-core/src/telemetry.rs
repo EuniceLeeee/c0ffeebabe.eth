@@ -1520,9 +1520,12 @@ impl UnifiedTelemetrySink {
             .state_stream_journal
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let journal = guard
-            .as_ref()
-            .ok_or_else(|| "state_stream_journal is not enabled on this sink".to_string())?;
+        let Some(journal) = guard.as_ref() else {
+            // When legacy uncompressed `state-stream-frames*.jsonl` is disabled (superseded by
+            // `input-journal.zst` + `checkpoints.jsonl` + `state-stream-shadow.jsonl`), still
+            // enforce `validate_journal_identity` above and skip writing the JSONL seg-0 record.
+            return Ok(());
+        };
         let mut obj = CoreObj::new("policy")
             .s("runId", &self.run_id)
             .u("chainId", self.chain_id)

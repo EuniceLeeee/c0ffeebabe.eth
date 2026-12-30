@@ -1013,6 +1013,10 @@ pub fn bootstrap_ready_and_telemetry_with_env(
     // Cut 1 Item 1: legacy `orderflow-journal/` `.bin` & `payloads.jsonl` are NO LONGER written
     // as replay inputs; external ingress is recorded strictly into `<run_dir>/input-journal.zst`.
     telemetry_cfg.enable_orderflow_journal = false;
+    // Legacy uncompressed `state-stream-frames*.jsonl` (~13 MB/block, ~95 GB/day) is 100%
+    // redundant with `<run_dir>/input-journal.zst` (~0.34 MB/block) + `checkpoints.jsonl` +
+    // `state-stream-shadow.jsonl`; do NOT emit it in live / dry-run / replay / accept runs.
+    telemetry_cfg.enable_state_stream_journal = false;
     let telemetry = Arc::new(UnifiedTelemetrySink::open_with_config(telemetry_cfg)?);
     telemetry.ensure_price_continuation_dir()?;
 

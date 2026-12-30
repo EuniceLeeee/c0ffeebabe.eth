@@ -488,3 +488,123 @@ pub fn production_economics_safety_reject(
     }
     Ok(None)
 }
+
+/// Computes the exact EIP-1559 worst-case `baseFeePerGas` ceiling across a multi-block
+/// submission span (`target_block ..= target_block + target_block_span - 1`).
+///
+/// Under EIP-1559, each 100%-full block increases `baseFeePerGas` by at most
+/// `max(1, floor(baseFee / 8))` (`+12.5%`). For `target_block_span <= 1` returns
+/// `base_fee_wei` unchanged.
+pub fn eip1559_max_base_fee_for_span(base_fee_wei: u128, target_block_span: u64) -> u128 {
+    if base_fee_wei == 0 || target_block_span <= 1 {
+        return base_fee_wei;
+    }
+    let mut cap = base_fee_wei;
+    for _ in 1..target_block_span {
+        let step = (cap / 8).max(1);
+        cap = cap.saturating_add(step);
+    }
+    cap
+}
+
+/// Computes the effective EIP-1559 `maxFeePerGas` for a multi-block OFA submission
+/// (`target_block_span > 1`), ensuring the signed transaction remains valid on blocks
+/// `N + 1 .. N + span - 1` even if `baseFeePerGas` rises at the maximum EIP-1559 rate.
+///
+/// - In `CoinbaseTransfer` mode (`priority_fee_wei == 0`), EIP-1559 charges strictly
+///   `block.baseFeePerGas` on-chain, so lifting `maxFeePerGas` costs **0 extra wei** on
+///   block `N` while preventing `N + 1` / `N + 2` rejection due to `maxFeePerGas < baseFee`.
+/// - Strictly honors `safety_max_gas_price_wei` and (when provided) EOA upfront balance
+///   `available_wallet_for_gas_wei / gas_limit`, and never drops below `current_max_fee_wei`.
+pub fn effective_max_fee_for_span(
+    current_max_fee_wei: u128,
+    priority_fee_wei: u128,
+    gas_limit: u64,
+    target_block_span: u64,
+    safety_max_gas_price_wei: u128,
+    available_wallet_for_gas_wei: Option<u128>,
+) -> u128 {
+    if target_block_span <= 1 || current_max_fee_wei == 0 {
+        return current_max_fee_wei;
+    }
+    let implied_base = current_max_fee_wei.saturating_sub(priority_fee_wei);
+    let worst_base = eip1559_max_base_fee_for_span(implied_base, target_block_span);
+    let mut desired = worst_base.saturating_add(priority_fee_wei);
+    if safety_max_gas_price_wei > 0 {
+        desired = desired.min(safety_max_gas_price_wei);
+    }
+    if let Some(avail_wei) = available_wallet_for_gas_wei {
+        if gas_limit > 0 {
+            let wallet_cap_per_gas = avail_wei / u128::from(gas_limit);
+            desired = desired.min(wallet_cap_per_gas);
+        }
+    }
+    desired.max(current_max_fee_wei)
+}
+
+#[cfg(test)]
+mod span_max_fee_tests {
+    use super::*;
+
+    #[test]
+    fn eip1559_span_ceiling_covers_real_mainnet_26742410_and_26742379_jumps() {
+        // Real mainnet block 26742410 -> 26742411 (11.76 mE SERVO victim):
+        // baseFee rose from 213_687_847 wei to 221_442_928 wei (+3.63%).
+        assert_eq!(eip1559_max_base_fee_for_span(213_687_847, 1), 213_687_847);
+        let span2_410 = eip1559_max_base_fee_for_span(213_687_847, 2);
+        assert_eq!(span2_410, 213_687_847 + 213_687_847 / 8);
+        assert!(span2_410 >= 221_442_928);
+
+        // Real mainnet block 26742379 -> 26742380 (MEV-Blocker victim):
+        // baseFee rose from 171_024_716 wei to 177_886_275 wei (+4.01%).
+        let span2_379 = eip1559_max_base_fee_for_span(171_024_716, 2);
+        assert_eq!(span2_379, 171_024_716 + 171_024_716 / 8);
+        assert!(span2_379 >= 177_886_275);
+
+        // Span=3 covers two consecutive 100%-full EIP-1559 blocks (1.125^2 = 1.265625x).
+        let span3 = eip1559_max_base_fee_for_span(200_000_000, 3);
+        assert_eq!(span3, 253_125_000);
+    }
+
+    #[test]
+    fn effective_max_fee_preserves_priority_fee_and_clamps_by_safety_and_wallet() {
+        // Priority fee mode: base=200M, prio=50M => current=250M, span=2 => worst_base=225M => 275M.
+        let lifted = effective_max_fee_for_span(
+            250_000_000,
+            50_000_000,
+            500_000,
+            2,
+            100_000_000_000,
+            Some(10_000_000_000_000_000),
+        );
+        assert_eq!(lifted, 275_000_000);
+
+        // Clamps to safety_max_gas_price_wei without dropping below current_max_fee_wei.
+        let safety_clamped = effective_max_fee_for_span(
+            200_000_000,
+            0,
+            500_000,
+            2,
+            210_000_000,
+            Some(10_000_000_000_000_000),
+        );
+        assert_eq!(safety_clamped, 210_000_000);
+
+        // Tight wallet balance clamps smoothly rather than causing block-N rejection.
+        let wallet_clamped = effective_max_fee_for_span(
+            200_000_000,
+            0,
+            1_000_000,
+            2,
+            100_000_000_000,
+            Some(205_000_000_000_000), // 205M wei/gas across 1M gas
+        );
+        assert_eq!(wallet_clamped, 205_000_000);
+
+        // Span=1 returns current_max_fee_wei verbatim.
+        assert_eq!(
+            effective_max_fee_for_span(213_687_847, 0, 500_000, 1, 100_000_000_000, None),
+            213_687_847
+        );
+    }
+}

@@ -174,18 +174,12 @@ fn all_three_entrypoints_boot_stage0_sealed_acceptance_and_emit_unified_telemetr
         assert!(live_log.contains("publication-observer"));
         assert!(live_log.contains("endpoint-prewarm"));
 
-        let ss_jsonl =
-            fs::read_to_string(dir.join("state-stream-frames.jsonl")).expect("read jsonl");
-        let lines: Vec<serde_json::Value> = ss_jsonl
-            .lines()
-            .map(|l| serde_json::from_str(l).expect("parse jsonl line"))
-            .collect();
-        assert_eq!(lines.first().and_then(|v| v["type"].as_str()), Some("policy"));
-        assert_eq!(
-            lines.last().and_then(|v| v["type"].as_str()),
-            Some("recorder_close")
+        // Legacy uncompressed `state-stream-frames*.jsonl` (~13 MB/block) is NO LONGER written
+        // (superseded by zstd-compressed `input-journal.zst` + `checkpoints.jsonl` + `state-stream-shadow.jsonl`).
+        assert!(
+            !dir.join("state-stream-frames.jsonl").exists(),
+            "mode={mode} should not emit legacy state-stream-frames.jsonl"
         );
-        assert_eq!(lines.last().and_then(|v| v["clean"].as_bool()), Some(true));
 
         // Cut 1 Item 1: legacy `orderflow-journal/` `.bin` & close-receipt are NO LONGER written
         // as replay inputs; Live writes `<run_dir>/input-journal.zst` instead!
@@ -215,6 +209,8 @@ fn all_three_entrypoints_boot_stage0_sealed_acceptance_and_emit_unified_telemetr
             .expect("run-artifacts-manifest.json must verify cleanly");
         assert!(!manifest.had_gap);
         assert!(manifest.orderflow_journal.clean);
+        assert_eq!(manifest.state_stream_segments.count, 0);
+        assert!(manifest.state_stream_segments.files.is_empty());
         assert_harness_sentinels_untouched(&dir);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -296,12 +292,10 @@ fn real_posix_sigterm_triggers_stage654_ordered_5_step_drain_and_exits_cleanly()
     let live_log = fs::read_to_string(&live_log_path).expect("read live.log");
     assert!(live_log.contains("received SIGTERM; beginning Stage 6.5.4 5-step drain"));
 
-    let ss_jsonl =
-        fs::read_to_string(dir.join("state-stream-frames.jsonl")).expect("read state-stream jsonl");
-    let last_row: serde_json::Value =
-        serde_json::from_str(ss_jsonl.lines().last().expect("last line")).expect("parse close");
-    assert_eq!(last_row["type"], "recorder_close");
-    assert_eq!(last_row["clean"], true);
+    assert!(
+        !dir.join("state-stream-frames.jsonl").exists(),
+        "live SIGTERM drain should not emit legacy state-stream-frames.jsonl"
+    );
 
     assert!(!dir.join("routes.jsonl.lock").exists());
     verify_sqlite_with_node26(&dir.join("flight-recorder/index.sqlite"), 1);
@@ -1180,10 +1174,9 @@ fn wave_r4_replay_writes_owned_artifacts_and_verified_manifest_and_broadcast_gat
         assert_eq!(summary["hadGap"], false);
         assert_eq!(summary["manifestWritten"], true);
 
-        // Required output artifacts MUST exist on disk (and legacy orderflow-journal MUST NOT)!
+        // Required output artifacts MUST exist on disk (and legacy orderflow-journal & state-stream-frames MUST NOT)!
         for rel in [
             "live.log",
-            "state-stream-frames.jsonl",
             "flight-recorder/index.sqlite",
             "effective-mid-progress.json",
             "routes.jsonl",
@@ -1195,6 +1188,7 @@ fn wave_r4_replay_writes_owned_artifacts_and_verified_manifest_and_broadcast_gat
                 "replay mode={mode} missing owned artifact '{rel}'"
             );
         }
+        assert!(!dir.join("state-stream-frames.jsonl").exists());
         assert!(!dir.join("orderflow-journal").exists());
         assert!(!dir.join("routes.jsonl.lock").exists());
         assert!(!dir.join("gap-report-v2.json").exists());
@@ -1205,6 +1199,8 @@ fn wave_r4_replay_writes_owned_artifacts_and_verified_manifest_and_broadcast_gat
             .expect("replay run-artifacts-manifest.json must verify cleanly");
         assert!(!manifest.had_gap);
         assert!(manifest.orderflow_journal.clean);
+        assert_eq!(manifest.state_stream_segments.count, 0);
+        assert!(manifest.state_stream_segments.files.is_empty());
 
         // Negative tamper check: deleting `flight-recorder/index.sqlite` fails verification!
         fs::remove_file(dir.join("flight-recorder/index.sqlite")).expect("delete sqlite");

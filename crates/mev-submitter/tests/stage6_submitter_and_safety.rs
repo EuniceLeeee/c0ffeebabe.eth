@@ -3116,3 +3116,224 @@ fn c14_2_ofa_target_block_span_two_covers_next_block() {
         disp_missing.reason
     );
 }
+
+/// Decodes `(max_priority_fee_per_gas, max_fee_per_gas)` directly from a signed EIP-1559 (`0x02`)
+/// raw transaction hex string so tests verify the exact wire-signed fee fields on disk/network.
+fn decode_eip1559_signed_fees(raw_tx_hex: &str) -> (u128, u128) {
+    let raw = hex::decode(raw_tx_hex.trim_start_matches("0x")).expect("decode raw tx hex");
+    assert_eq!(raw.first().copied(), Some(0x02), "expected EIP-1559 type 0x02");
+    let mut pos = 1usize;
+    // Skip outer RLP list header
+    let b0 = raw[pos];
+    assert!(b0 >= 0xc0, "expected RLP list prefix");
+    if b0 <= 0xf7 {
+        pos += 1;
+    } else {
+        let len_bytes = (b0 - 0xf7) as usize;
+        pos += 1 + len_bytes;
+    }
+    let read_u128 = |buf: &[u8], cursor: &mut usize| -> u128 {
+        let tag = buf[*cursor];
+        if tag < 0x80 {
+            *cursor += 1;
+            u128::from(tag)
+        } else {
+            assert!(tag <= 0xb7, "expected short RLP integer");
+            let len = (tag - 0x80) as usize;
+            *cursor += 1;
+            let mut val = 0u128;
+            for &byte in &buf[*cursor..*cursor + len] {
+                val = (val << 8) | u128::from(byte);
+            }
+            *cursor += len;
+            val
+        }
+    };
+    let _chain_id = read_u128(&raw, &mut pos);
+    let _nonce = read_u128(&raw, &mut pos);
+    let max_priority_fee = read_u128(&raw, &mut pos);
+    let max_fee = read_u128(&raw, &mut pos);
+    (max_priority_fee, max_fee)
+}
+
+#[test]
+fn c15_3_ofa_span_lifts_signed_eip1559_max_fee_for_next_block_and_preserves_single_block_overlay() {
+    let clock = VirtualClock::new(1_798_625_180_000);
+    let now_ms = clock.now_unix_ms();
+    let owner = derive_signer_address(TEST_PK_ANVIL_0).expect("derive owner");
+    let target_block = 26_742_410u64;
+    let block_410_base_fee = 213_687_847u128; // real mainnet block 26742410 baseFeePerGas
+    let block_411_base_fee = 221_442_928u128; // real mainnet block 26742411 baseFeePerGas (+3.63%)
+    let expected_span2_max_fee =
+        mev_submitter::eip1559_max_base_fee_for_span(block_410_base_fee, 2);
+    assert!(
+        expected_span2_max_fee >= block_411_base_fee,
+        "span=2 EIP-1559 ceiling {expected_span2_max_fee} must cover real N+1 baseFee {block_411_base_fee}"
+    );
+
+    struct CaptureMbWs {
+        captured: Arc<Mutex<Vec<String>>>,
+    }
+    impl MevBlockerBundleTransport for CaptureMbWs {
+        fn send_json_rpc<'a>(
+            &'a self,
+            rpc_id: u64,
+            payload_json: String,
+            _timeout: Duration,
+        ) -> mev_contracts::BoxFuture<'a, Result<String, MevBlockerTransportError>> {
+            self.captured
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(payload_json);
+            Box::pin(async move {
+                Ok(format!(
+                    r#"{{"jsonrpc":"2.0","id":{rpc_id},"result":"0x{:064x}"}}"#,
+                    rpc_id
+                ))
+            })
+        }
+    }
+
+    let victim_hash = B256::repeat_byte(0xf7);
+    let share_srv = LocalMockHttpServer::start(|_, _| {
+        MockHttpReply::ok_json(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"bundleHash":"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#,
+        )
+    });
+    let servo_srv = LocalMockHttpServer::start(|_, req| {
+        let parsed: serde_json::Value = serde_json::from_str(&req.body).expect("servo req json");
+        let id = parsed["id"].as_u64().unwrap_or(1);
+        MockHttpReply::ok_json(format!(
+            r#"{{"jsonrpc":"2.0","id":{id},"result":{{"bundleHash":"0x{:064x}"}}}}"#,
+            0x600 + id
+        ))
+    });
+    let titan_srv = LocalMockHttpServer::start(|_, _| {
+        MockHttpReply::ok_json(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"bundleHash":"0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}}"#,
+        )
+    });
+    let mb_captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let mb_transport: Arc<dyn MevBlockerBundleTransport> = Arc::new(CaptureMbWs {
+        captured: Arc::clone(&mb_captured),
+    });
+
+    let sink = LiveMultiChannelWaveSink::new_multi_channel(
+        vec![
+            ChannelRouteConfig::builder_bundle(vec![BuilderEndpointConfig::titan(titan_srv.url())]),
+            ChannelRouteConfig::mev_share(share_srv.url()),
+            ChannelRouteConfig::mev_blocker(
+                "wss://searchers.mevblocker.io",
+                Some("mb-key".to_string()),
+                MevBlockerWireMode::SendBundle,
+            ),
+            ChannelRouteConfig::servo(servo_srv.url(), Some("sv-key".to_string())),
+        ],
+        make_live_safety_config(owner, true),
+    )
+    .expect("span2 fee sink")
+    .with_signer_private_key(TEST_PK_ANVIL_0)
+    .with_allow_localhost_for_tests(true)
+    .with_mev_blocker_transport(mb_transport)
+    .with_ofa_target_block_span(2)
+    .with_followup(make_followup())
+    .with_safety_state(make_armed_runtime_state(owner, now_ms, target_block));
+    sink.sync_onchain_nonce(226).expect("sync nonce");
+
+    // 1. Pass A OFA (span=2, CoinbaseTransfer priorityFee=0) MUST lift signed maxFeePerGas to
+    //    exact EIP-1559 2-block ceiling so block N+1 (26742411) accepts the tx!
+    let mut cand_ofa = make_candidate(target_block, now_ms);
+    cand_ofa.nonce = 0;
+    cand_ofa.stream_name = "servo".to_string();
+    cand_ofa.logical_replacement_uuid = "victim:servo:f77bd05e:base:26742410".to_string();
+    cand_ofa.max_priority_fee_per_gas_wei = 0;
+    cand_ofa.max_fee_per_gas_wei = block_410_base_fee;
+    cand_ofa.gas_limit = 600_000;
+    let ctx_ofa = SubmissionContext {
+        victim_raw_txs: Vec::new(),
+        victim_tx_hashes: vec![victim_hash],
+        target_channels: vec![
+            WaveChannelKind::MevShare,
+            WaveChannelKind::MevBlocker,
+            WaveChannelKind::Servo,
+        ],
+        requires_victim_context: true,
+        overlay_builder_stream: None,
+        ofa_fanout_authorized: false,
+        ..SubmissionContext::default()
+    };
+    let disp_ofa = sink.submit_wave_with_context(&cand_ofa, &ctx_ofa, &clock);
+    assert_eq!(disp_ofa.kind, WaveDispositionKind::Submitted);
+
+    // Decode raw tx from SERVO, MEV-Blocker, and MEV-Share wire JSON payloads
+    let servo_json: serde_json::Value =
+        serde_json::from_str(&servo_srv.requests()[0].body).expect("servo json");
+    let servo_raw = servo_json["params"][0]["txs"][1].as_str().expect("servo raw tx");
+    assert_eq!(
+        decode_eip1559_signed_fees(servo_raw),
+        (0, expected_span2_max_fee)
+    );
+    let mb_json: serde_json::Value = serde_json::from_str(
+        &mb_captured.lock().unwrap_or_else(|e| e.into_inner())[0],
+    )
+    .expect("mb json");
+    let mb_raw = mb_json["params"][0]["txs"][1].as_str().expect("mb raw tx");
+    assert_eq!(
+        decode_eip1559_signed_fees(mb_raw),
+        (0, expected_span2_max_fee)
+    );
+    let ms_json: serde_json::Value =
+        serde_json::from_str(&share_srv.requests()[0].body).expect("ms json");
+    let ms_raw = ms_json["params"][0]["body"][1]["tx"].as_str().expect("ms raw tx");
+    assert_eq!(
+        decode_eip1559_signed_fees(ms_raw),
+        (0, expected_span2_max_fee)
+    );
+
+    // 2. Pass B PropAMM overlay (`overlay_builder_stream = Some("titan-eu")`) is strictly
+    //    single-block (span=1), so signed maxFeePerGas stays exact block-N baseFee!
+    let mut cand_ov = cand_ofa.clone();
+    cand_ov.logical_replacement_uuid = "victim:mev-share:f77bd05e:titan-eu:26742410".to_string();
+    cand_ov.calldata = Bytes::from_static(&[0x11, 0x22, 0x33]);
+    let ctx_ov = SubmissionContext {
+        victim_raw_txs: Vec::new(),
+        victim_tx_hashes: vec![victim_hash],
+        target_channels: vec![WaveChannelKind::MevShare],
+        requires_victim_context: true,
+        overlay_builder_stream: Some("titan-eu".to_string()),
+        ofa_fanout_authorized: false,
+        ..SubmissionContext::default()
+    };
+    let disp_ov = sink.submit_wave_with_context(&cand_ov, &ctx_ov, &clock);
+    assert_eq!(disp_ov.kind, WaveDispositionKind::Submitted);
+    let ms_ov_json: serde_json::Value =
+        serde_json::from_str(&share_srv.requests()[1].body).expect("ms ov json");
+    let ms_ov_raw = ms_ov_json["params"][0]["body"][1]["tx"]
+        .as_str()
+        .expect("ms ov raw tx");
+    assert_eq!(
+        decode_eip1559_signed_fees(ms_ov_raw),
+        (0, block_410_base_fee)
+    );
+
+    // 3. Standalone StateStream `BuilderBundle` is single-block, so maxFeePerGas stays exact!
+    let mut cand_ss = cand_ofa.clone();
+    cand_ss.stream_name = "titan-eu".to_string();
+    cand_ss.logical_replacement_uuid = "state-stream:titan-eu:26742410".to_string();
+    cand_ss.calldata = Bytes::from_static(&[0x44, 0x55, 0x66]);
+    let ctx_ss = SubmissionContext {
+        target_channels: vec![WaveChannelKind::BuilderBundle],
+        ..SubmissionContext::default()
+    };
+    let disp_ss = sink.submit_wave_with_context(&cand_ss, &ctx_ss, &clock);
+    assert_eq!(disp_ss.kind, WaveDispositionKind::Submitted);
+    let titan_json: serde_json::Value =
+        serde_json::from_str(&titan_srv.requests()[0].body).expect("titan json");
+    let titan_raw = titan_json["params"][0]["txs"][0]
+        .as_str()
+        .expect("titan raw tx");
+    assert_eq!(
+        decode_eip1559_signed_fees(titan_raw),
+        (0, block_410_base_fee)
+    );
+}

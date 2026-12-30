@@ -39,11 +39,12 @@ use crate::fast_sign::{
     derive_signer_address, fast_sign_eip1559_tx_impl, fast_sign_eip1559_tx_typed,
     fast_sign_flashbots_auth_header_cached, CachedSigner, FastSignEip1559Input,
 };
+use crate::fees_core::{effective_max_fee_for_span, BRIBE_WALLET_RESERVE_WEI};
 use crate::followup::{SubmissionFollowup, TrackedSubmission};
 use crate::nonce::{ActiveSubmittedOrder, SubmitterOrderState};
 use crate::safety::{
-    validate_live_submission_guards, LiveSafetyRuntimeState, NonceSpendSlotKey,
-    SessionSpendBudget, SpendReservationGuard,
+    validate_live_envelope, validate_live_submission_guards, LiveSafetyRuntimeState,
+    NonceSpendSlotKey, SessionSpendBudget, SpendReservationGuard,
 };
 use crate::wire_core::{
     assert_channel_endpoint_allowed, build_safe_state_stream_bundle_json_rpc,
@@ -385,6 +386,7 @@ fn sign_candidate_with_cached_signer(
     signer: &CachedSigner,
     candidate: &WaveCandidate,
     nonce: u64,
+    max_fee_per_gas_wei: u128,
     clock: &dyn RuntimeClock,
 ) -> Result<SignedWavePayload, String> {
     let signed = fast_sign_eip1559_tx_typed(
@@ -392,7 +394,7 @@ fn sign_candidate_with_cached_signer(
         chain_id,
         nonce,
         U256::from(candidate.max_priority_fee_per_gas_wei),
-        U256::from(candidate.max_fee_per_gas_wei),
+        U256::from(max_fee_per_gas_wei),
         candidate.gas_limit,
         Some(candidate.executor_address),
         U256::ZERO,
@@ -601,7 +603,14 @@ impl DryRunWaveSink {
         clock: &dyn RuntimeClock,
     ) -> Result<SignedWavePayload, String> {
         if let Some(ref signer) = self.cached_signer {
-            sign_candidate_with_cached_signer(self.chain_id, signer, candidate, nonce, clock)
+            sign_candidate_with_cached_signer(
+                self.chain_id,
+                signer,
+                candidate,
+                nonce,
+                candidate.max_fee_per_gas_wei,
+                clock,
+            )
         } else {
             sign_candidate_with_fast_sign(
                 self.chain_id,
@@ -2269,6 +2278,63 @@ impl LiveMultiChannelWaveSink {
             }
         }
 
+        // 3b. Multi-block OFA `maxFeePerGas` EIP-1559 headroom:
+        //     When `ofa_target_block_span > 1` sends the same signed tx to `N .. N+span-1`
+        //     (MEV-Share / MEV-Blocker SendBundle / SERVO Pass A without PropAMM overlay), lift
+        //     `maxFeePerGas` to the EIP-1559 theoretical ceiling across `span` blocks (clamped by
+        //     `max_gas_price_wei` and EOA balance minus reserve) so block `N+1` does not reject
+        //     the tx with `maxFeePerGas < baseFee`. In CoinbaseTransfer mode (`priority_fee == 0`),
+        //     this costs 0 extra wei on block `N`.
+        let has_overlay_stream = ctx
+            .overlay_builder_stream
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|s| !s.is_empty());
+        let has_multi_block_ofa_route = routes.iter().any(|r| {
+            matches!(r.channel, WaveChannelKind::MevShare | WaveChannelKind::Servo)
+                || (r.channel == WaveChannelKind::MevBlocker
+                    && r.mev_blocker_wire_mode == MevBlockerWireMode::SendBundle)
+        });
+        let effective_ofa_span = if has_multi_block_ofa_route && !has_overlay_stream {
+            clamp_ofa_target_block_span(self.ofa_target_block_span)
+        } else {
+            1
+        };
+        let safety_max_gas_u128 =
+            u128::try_from(self.safety_config.max_gas_price_wei).unwrap_or(u128::MAX);
+        let owner_avail_wei = u128::try_from(safety_snapshot.owner_eth_balance_wei)
+            .ok()
+            .map(|bal| bal.saturating_sub(BRIBE_WALLET_RESERVE_WEI));
+        let effective_max_fee_per_gas_wei = effective_max_fee_for_span(
+            candidate.max_fee_per_gas_wei,
+            candidate.max_priority_fee_per_gas_wei,
+            candidate.gas_limit,
+            effective_ofa_span,
+            safety_max_gas_u128,
+            owner_avail_wei,
+        );
+        if effective_max_fee_per_gas_wei != candidate.max_fee_per_gas_wei {
+            if let Err(err) = validate_live_envelope(
+                &self.safety_config,
+                safety_snapshot.owner_eth_balance_wei,
+                U256::ZERO,
+                U256::from(effective_max_fee_per_gas_wei),
+            ) {
+                return Err(Box::new(self.make_disposition(
+                    candidate,
+                    primary_channel,
+                    candidate.cancel_gen,
+                    candidate.revision,
+                    WaveDispositionKind::RejectedSafetyGuard,
+                    None,
+                    None,
+                    None,
+                    Some(err.to_string()),
+                    false,
+                )));
+            }
+        }
+
         // 4. Require signer key & authoritative synced NonceManager allocation (`P0-13` fail-closed!)
         let Some(pk) = self.signer_private_key_hex.clone() else {
             return Err(Box::new(self.make_disposition(
@@ -2354,6 +2420,7 @@ impl LiveMultiChannelWaveSink {
             &exec_signer,
             candidate,
             nonce,
+            effective_max_fee_per_gas_wei,
             clock,
         ) {
             Ok(s) => s,
@@ -2409,7 +2476,7 @@ impl LiveMultiChannelWaveSink {
 
         // 7. Atomic session spend budget reservation BEFORE broadcast (`P0-12`)!
         let worst_gas_cost = U256::from(candidate.gas_limit)
-            .saturating_mul(U256::from(candidate.max_fee_per_gas_wei));
+            .saturating_mul(U256::from(effective_max_fee_per_gas_wei));
         let budget_opt = lock_unpoisoned(&self.spend_budget).clone();
         let Some(budget) = budget_opt else {
             lock_unpoisoned(&self.order_state).on_order_tx_dropped(
@@ -2567,6 +2634,7 @@ impl LiveMultiChannelWaveSink {
         let replacement_seq_number = self.next_replacement_seq.fetch_add(1, Ordering::Relaxed);
         Ok(PreparedLiveWave {
             signed,
+            effective_max_fee_per_gas_wei,
             signer_addr,
             private_key_hex: pk,
             flashbots_auth_signer,
@@ -3949,7 +4017,14 @@ impl WaveSink for LiveMultiChannelWaveSink {
             candidate,
             self.safety_config.broadcast_enabled,
         )?;
-        sign_candidate_with_cached_signer(self.safety_config.chain_id, &signer, candidate, nonce, clock)
+        sign_candidate_with_cached_signer(
+            self.safety_config.chain_id,
+            &signer,
+            candidate,
+            nonce,
+            candidate.max_fee_per_gas_wei,
+            clock,
+        )
     }
 
     fn submit_wave(&self, candidate: &WaveCandidate, clock: &dyn RuntimeClock) -> WaveDisposition {
@@ -4129,6 +4204,7 @@ impl WaveSink for LiveMultiChannelWaveSink {
 
 struct PreparedLiveWave {
     signed: SignedWavePayload,
+    effective_max_fee_per_gas_wei: u128,
     signer_addr: Address,
     private_key_hex: String,
     flashbots_auth_signer: Arc<CachedSigner>,
@@ -4715,7 +4791,7 @@ fn finalize_dispatch_outcomes_shared(
         .map(|o| o.channel)
         .unwrap_or(prep.primary_channel);
     let worst_gas = U256::from(candidate.gas_limit)
-        .saturating_mul(U256::from(candidate.max_fee_per_gas_wei));
+        .saturating_mul(U256::from(prep.effective_max_fee_per_gas_wei));
 
     if any_accepted {
         let (target_expired, committed_delta_wei) = {
