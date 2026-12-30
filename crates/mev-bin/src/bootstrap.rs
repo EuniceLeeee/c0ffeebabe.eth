@@ -2646,12 +2646,15 @@ pub fn build_production_wave_sink_with_env(
     }
 
     if cfg.dry_run && !cfg.broadcast_enabled {
-        let inner_dry = DryRunWaveSink::new(
+        let mut inner_dry = DryRunWaveSink::new(
             boot.chain_id,
             DRY_RUN_SIGNING_TEST_KEY,
             boot.safety_config.clone(),
         )
         .with_quote_validator(validator);
+        if let Some(cp_emitter) = boot.telemetry.checkpoint_emitter() {
+            inner_dry = inner_dry.with_checkpoint_emitter(cp_emitter);
+        }
         return Ok(BuiltWaveSink {
             sink: Arc::new(AccountingDryRunWaveSink::new(
                 inner_dry,
@@ -2908,7 +2911,7 @@ pub fn build_production_wave_sink_with_env(
         Arc::new(SharedMevBlockerWsTransport {
             sender_slot: Arc::clone(&boot.shared_mev_blocker_ws_sender),
         });
-    let sink = LiveMultiChannelWaveSink::new_multi_channel(routes, boot.safety_config.clone())?
+    let mut sink = LiveMultiChannelWaveSink::new_multi_channel(routes, boot.safety_config.clone())?
         .with_signer_private_key(signer_pk)
         .with_mev_blocker_transport(mev_blocker_transport)
         .with_ofa_target_block_span(cfg.ofa_target_block_span)
@@ -2919,6 +2922,9 @@ pub fn build_production_wave_sink_with_env(
             let _ = telemetry_for_receipts.emit_live_log_line(line);
         }))
         .with_nonblocking_http_dispatch(true);
+    if let Some(cp_emitter) = boot.telemetry.checkpoint_emitter() {
+        sink = sink.with_checkpoint_emitter(cp_emitter);
+    }
     sink.sync_onchain_nonce(pending_nonce)?;
 
     let wired_channels = sink.enabled_channels();
@@ -5865,6 +5871,45 @@ fn compute_conservative_multi_point_amount_out(
     (!scaled.is_zero()).then_some(scaled)
 }
 
+/// Verified MDBX tip header snapshot cached during `tip_following == true` cold-start (`C14.4 R3-P0-2`)
+/// so advancing `effective_parent_hash` ALSO advances `target_env.number` and `target_env.timestamp`
+/// instead of freezing `ts(start_block)` hundreds of seconds in the past.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct VerifiedMdbxTip {
+    block_number: u64,
+    block_hash: B256,
+    timestamp_sec: Option<u64>,
+    base_fee_per_gas_wei: Option<u64>,
+    gas_limit: Option<u64>,
+}
+
+/// Advances `target_env` (`number`, `timestamp`, `prevrandao`, `base_fee_per_gas`, `gas_limit`)
+/// whenever `tip_following` moves to a newer verified MDBX tip header (`C14.4 R3-P0-2`).
+fn apply_verified_tip_to_target_env(target_env: &mut WireTargetEnv, tip: &VerifiedMdbxTip) {
+    let prev_number = target_env.number;
+    if tip.block_number > prev_number {
+        target_env.number = tip.block_number;
+        target_env.prevrandao = Some(keccak256(tip.block_number.to_be_bytes()));
+    }
+    if let Some(ts) = tip.timestamp_sec.filter(|&t| t >= 1_746_612_311) {
+        if ts > target_env.timestamp || tip.block_number >= prev_number {
+            target_env.timestamp = ts;
+        }
+    } else if tip.block_number > prev_number {
+        target_env.timestamp = target_env.timestamp.saturating_add(
+            tip.block_number
+                .saturating_sub(prev_number)
+                .saturating_mul(12),
+        );
+    }
+    if let Some(bf) = tip.base_fee_per_gas_wei.filter(|&b| b > 0) {
+        target_env.base_fee_per_gas = bf;
+    }
+    if let Some(gl) = tip.gas_limit.filter(|&g| g >= 30_000_000) {
+        target_env.gas_limit = gl;
+    }
+}
+
 struct EnvSensitiveCandidate {
     req_idx: usize,
     base_amount_in: U256,
@@ -5900,9 +5945,10 @@ pub struct ProductionL0EdgeQuoter {
     /// used ONLY when Reth V2 static-file headers leave `MdbxTipStatus.tip_block_hash == None`
     /// during `tip_following == true` cold-start (`C12.3B`).
     rpc_url: Option<String>,
-    /// Cached `(persisted_block, meta_txnid, verified_tip_hash)` so consecutive 512-item cold-start
-    /// chunks on the same Reth V2 block pay zero extra loopback RPC calls (`C12.3B`).
-    last_verified_mdbx_tip: RwLock<Option<(u64, u64, B256)>>,
+    /// Cached `(persisted_block, meta_txnid, verified_tip)` so consecutive 512-item cold-start
+    /// chunks on the same Reth V2 block pay zero extra loopback RPC calls while still advancing
+    /// `target_env.number` and `target_env.timestamp` on every new tip (`C12.3B`, `C14.4 R3-P0-2`).
+    last_verified_mdbx_tip: RwLock<Option<(u64, u64, VerifiedMdbxTip)>>,
     /// Optional per-edge `SLOAD` read-set collector for V4 wrapper-hook auto-binding (`C12.3B`).
     readset_collector: Option<Arc<L0ReadSetCollector>>,
     #[cfg(test)]
@@ -6009,11 +6055,11 @@ impl ProductionL0EdgeQuoter {
         &self.revm_core
     }
 
-    fn resolve_tip_hash_for_mdbx_status_with<F>(
+    fn resolve_tip_for_mdbx_status_with<F>(
         &self,
         st: &mev_revm::state_db::MdbxTipStatus,
         v2_fallback: F,
-    ) -> Result<Option<B256>, L0ProbeError>
+    ) -> Result<Option<VerifiedMdbxTip>, L0ProbeError>
     where
         F: FnOnce(&str, u64) -> Result<BlockHeaderSummary, String>,
     {
@@ -6031,7 +6077,55 @@ impl ProductionL0EdgeQuoter {
                     .state_db()
                     .register_canonical_block_hash(st.persisted_block, h);
             }
-            return Ok(Some(h));
+            {
+                let guard = self
+                    .last_verified_mdbx_tip
+                    .read()
+                    .unwrap_or_else(|p| p.into_inner());
+                if let Some((cached_bn, cached_txnid, cached_tip)) = *guard {
+                    if cached_bn == st.persisted_block
+                        && cached_txnid == st.meta_txnid
+                        && cached_tip.block_hash == h
+                    {
+                        return Ok(Some(cached_tip));
+                    }
+                }
+            }
+            if let Some(rpc_url) = self
+                .rpc_url
+                .as_deref()
+                .filter(|u| assert_loopback_l0_rpc_url(u).is_ok())
+            {
+                if let Ok(hdr) = v2_fallback(rpc_url, st.persisted_block) {
+                    if hdr.hash == h && hdr.number == st.persisted_block {
+                        let tip = VerifiedMdbxTip {
+                            block_number: hdr.number,
+                            block_hash: h,
+                            timestamp_sec: (hdr.timestamp_sec >= 1_746_612_311)
+                                .then_some(hdr.timestamp_sec),
+                            base_fee_per_gas_wei: Some(
+                                u64::try_from(hdr.base_fee_per_gas_wei)
+                                    .unwrap_or(10_000_000_000)
+                                    .max(1),
+                            ),
+                            gas_limit: Some(hdr.gas_limit.max(30_000_000)),
+                        };
+                        let mut guard = self
+                            .last_verified_mdbx_tip
+                            .write()
+                            .unwrap_or_else(|p| p.into_inner());
+                        *guard = Some((st.persisted_block, st.meta_txnid, tip));
+                        return Ok(Some(tip));
+                    }
+                }
+            }
+            return Ok(Some(VerifiedMdbxTip {
+                block_number: st.persisted_block,
+                block_hash: h,
+                timestamp_sec: None,
+                base_fee_per_gas_wei: None,
+                gas_limit: None,
+            }));
         }
         if st.persisted_block == 0 {
             return Ok(None);
@@ -6041,9 +6135,9 @@ impl ProductionL0EdgeQuoter {
                 .last_verified_mdbx_tip
                 .read()
                 .unwrap_or_else(|p| p.into_inner());
-            if let Some((cached_bn, cached_txnid, cached_hash)) = *guard {
+            if let Some((cached_bn, cached_txnid, cached_tip)) = *guard {
                 if cached_bn == st.persisted_block && cached_txnid == st.meta_txnid {
-                    return Ok(Some(cached_hash));
+                    return Ok(Some(cached_tip));
                 }
             }
         }
@@ -6064,17 +6158,42 @@ impl ProductionL0EdgeQuoter {
         if hdr.number > 0 && hdr.parent_hash != B256::ZERO {
             state_db.register_canonical_block_hash(hdr.number - 1, hdr.parent_hash);
         }
+        let tip = VerifiedMdbxTip {
+            block_number: hdr.number,
+            block_hash: hdr.hash,
+            timestamp_sec: (hdr.timestamp_sec >= 1_746_612_311).then_some(hdr.timestamp_sec),
+            base_fee_per_gas_wei: Some(
+                u64::try_from(hdr.base_fee_per_gas_wei)
+                    .unwrap_or(10_000_000_000)
+                    .max(1),
+            ),
+            gas_limit: Some(hdr.gas_limit.max(30_000_000)),
+        };
         if hdr.number == st.persisted_block {
             let mut guard = self
                 .last_verified_mdbx_tip
                 .write()
                 .unwrap_or_else(|p| p.into_inner());
-            *guard = Some((st.persisted_block, st.meta_txnid, hdr.hash));
+            *guard = Some((st.persisted_block, st.meta_txnid, tip));
         }
-        Ok(Some(hdr.hash))
+        Ok(Some(tip))
     }
 
-    fn resolve_latest_mdbx_tip_hash(&self) -> Result<Option<B256>, L0ProbeError> {
+    #[cfg(test)]
+    fn resolve_tip_hash_for_mdbx_status_with<F>(
+        &self,
+        st: &mev_revm::state_db::MdbxTipStatus,
+        v2_fallback: F,
+    ) -> Result<Option<B256>, L0ProbeError>
+    where
+        F: FnOnce(&str, u64) -> Result<BlockHeaderSummary, String>,
+    {
+        Ok(self
+            .resolve_tip_for_mdbx_status_with(st, v2_fallback)?
+            .map(|tip| tip.block_hash))
+    }
+
+    fn resolve_latest_mdbx_tip(&self) -> Result<Option<VerifiedMdbxTip>, L0ProbeError> {
         let state_db = Arc::clone(self.revm_core.state_db());
         let tip_res = run_on_flat_bulk_cutover("l0-cold-start-tip-hash", move || {
             state_db.tip_status()
@@ -6095,7 +6214,7 @@ impl ProductionL0EdgeQuoter {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .timestamp;
-        self.resolve_tip_hash_for_mdbx_status_with(&st, |rpc_url, _persisted_block| {
+        self.resolve_tip_for_mdbx_status_with(&st, |rpc_url, _persisted_block| {
             resolve_verified_mdbx_tip_header(
                 self.revm_core.state_db(),
                 Some(rpc_url),
@@ -6104,7 +6223,7 @@ impl ProductionL0EdgeQuoter {
         })
     }
 
-    fn resolve_latest_mdbx_tip_hash_with_retry(&self) -> Result<Option<B256>, L0ProbeError> {
+    fn resolve_latest_mdbx_tip_with_retry(&self) -> Result<Option<VerifiedMdbxTip>, L0ProbeError> {
         let max_attempts = if !is_current_thread_in_any_flat_pool() {
             L0_DIRTY_EVM_SEQLOCK_MAX_RETRIES + 1
         } else {
@@ -6112,7 +6231,7 @@ impl ProductionL0EdgeQuoter {
         };
         let mut last_err: Option<L0ProbeError> = None;
         for attempt in 0..max_attempts {
-            match self.resolve_latest_mdbx_tip_hash() {
+            match self.resolve_latest_mdbx_tip() {
                 Ok(opt) => return Ok(opt),
                 Err(err @ L0ProbeError::RetryableInfra(_)) if attempt + 1 < max_attempts => {
                     last_err = Some(err);
@@ -6186,10 +6305,13 @@ impl ProductionL0EdgeQuoter {
                                     ) || is_transient_mdbx_seqlock_error(err_msg);
                                     if is_seqlock && attempt + 1 < max_attempts {
                                         if tip_following && self.has_mdbx {
-                                            if let Ok(Some(latest)) =
-                                                self.resolve_latest_mdbx_tip_hash()
+                                            if let Ok(Some(latest)) = self.resolve_latest_mdbx_tip()
                                             {
-                                                wire_req.parent_hash = latest;
+                                                wire_req.parent_hash = latest.block_hash;
+                                                apply_verified_tip_to_target_env(
+                                                    &mut wire_req.target_env,
+                                                    &latest,
+                                                );
                                             }
                                         }
                                         Self::wait_delayed_retry_backoff(Duration::from_millis(
@@ -6212,8 +6334,9 @@ impl ProductionL0EdgeQuoter {
                         .unwrap_or_else(|| "dirty_evm_not_ok".to_string());
                     if resp.state_masking_active {
                         if tip_following && self.has_mdbx && attempt + 1 < max_attempts {
-                            if let Ok(Some(latest)) = self.resolve_latest_mdbx_tip_hash() {
-                                wire_req.parent_hash = latest;
+                            if let Ok(Some(latest)) = self.resolve_latest_mdbx_tip() {
+                                wire_req.parent_hash = latest.block_hash;
+                                apply_verified_tip_to_target_env(&mut wire_req.target_env, &latest);
                             }
                             Self::wait_delayed_retry_backoff(Duration::from_millis(
                                 L0_DIRTY_EVM_SEQLOCK_BASE_DELAY_MS
@@ -6233,8 +6356,12 @@ impl ProductionL0EdgeQuoter {
                     if is_seqlock {
                         if attempt + 1 < max_attempts {
                             if tip_following && self.has_mdbx {
-                                if let Ok(Some(latest)) = self.resolve_latest_mdbx_tip_hash() {
-                                    wire_req.parent_hash = latest;
+                                if let Ok(Some(latest)) = self.resolve_latest_mdbx_tip() {
+                                    wire_req.parent_hash = latest.block_hash;
+                                    apply_verified_tip_to_target_env(
+                                        &mut wire_req.target_env,
+                                        &latest,
+                                    );
                                 }
                             }
                             Self::wait_delayed_retry_backoff(Duration::from_millis(
@@ -6249,9 +6376,13 @@ impl ProductionL0EdgeQuoter {
                     }
                     if resp.stale_tip {
                         if tip_following && self.has_mdbx && attempt + 1 < max_attempts {
-                            match self.resolve_latest_mdbx_tip_hash() {
+                            match self.resolve_latest_mdbx_tip() {
                                 Ok(Some(latest)) => {
-                                    wire_req.parent_hash = latest;
+                                    wire_req.parent_hash = latest.block_hash;
+                                    apply_verified_tip_to_target_env(
+                                        &mut wire_req.target_env,
+                                        &latest,
+                                    );
                                 }
                                 Ok(None) | Err(L0ProbeError::RetryableInfra(_)) => {}
                                 Err(err) => return Err(err),
@@ -6281,8 +6412,9 @@ impl ProductionL0EdgeQuoter {
                     let is_seqlock = is_transient_mdbx_seqlock_error(&msg);
                     if is_seqlock && attempt + 1 < max_attempts {
                         if tip_following && self.has_mdbx {
-                            if let Ok(Some(latest)) = self.resolve_latest_mdbx_tip_hash() {
-                                wire_req.parent_hash = latest;
+                            if let Ok(Some(latest)) = self.resolve_latest_mdbx_tip() {
+                                wire_req.parent_hash = latest.block_hash;
+                                apply_verified_tip_to_target_env(&mut wire_req.target_env, &latest);
                             }
                         }
                         Self::wait_delayed_retry_backoff(Duration::from_millis(
@@ -6335,7 +6467,7 @@ impl ProductionL0EdgeQuoter {
         block_number: u64,
         requested_block_hash: B256,
         effective_parent_hash: &mut B256,
-        target_env: &WireTargetEnv,
+        target_env: &mut WireTargetEnv,
         tip_following: bool,
     ) -> Result<DirtyEvmTokenBalancesAndSlots, L0ProbeError> {
         if tokens.is_empty() {
@@ -6346,8 +6478,9 @@ impl ProductionL0EdgeQuoter {
             let mut merged_discovered: HashMap<Address, (Address, U256)> = HashMap::new();
             for tok_chunk in tokens.chunks(L0_COLD_START_TIP_FOLLOWING_CHUNK_SIZE) {
                 if self.has_mdbx {
-                    if let Some(latest) = self.resolve_latest_mdbx_tip_hash_with_retry()? {
-                        *effective_parent_hash = latest;
+                    if let Some(latest) = self.resolve_latest_mdbx_tip_with_retry()? {
+                        *effective_parent_hash = latest.block_hash;
+                        apply_verified_tip_to_target_env(target_env, &latest);
                     }
                 }
                 let (bals, disc) = self.read_balances_and_discover_slots_via_dirty_evm(
@@ -6420,6 +6553,7 @@ impl ProductionL0EdgeQuoter {
             hint_a,
         )?;
         *effective_parent_hash = probe_req.parent_hash;
+        *target_env = probe_req.target_env;
 
         let mut balances: HashMap<Address, U256> = HashMap::with_capacity(tokens.len());
         let mut candidates: Vec<(Address, Address, U256, U256)> = Vec::new();
@@ -6463,8 +6597,9 @@ impl ProductionL0EdgeQuoter {
         };
         for cand_chunk in candidates.chunks(cand_chunk_len) {
             if tip_following && self.has_mdbx {
-                if let Some(latest) = self.resolve_latest_mdbx_tip_hash_with_retry()? {
-                    *effective_parent_hash = latest;
+                if let Some(latest) = self.resolve_latest_mdbx_tip_with_retry()? {
+                    *effective_parent_hash = latest.block_hash;
+                    apply_verified_tip_to_target_env(target_env, &latest);
                 }
             }
             let mut verify_req = WireMdbxDirtyEdgeReq {
@@ -6516,6 +6651,7 @@ impl ProductionL0EdgeQuoter {
                 hint_b,
             )?;
             *effective_parent_hash = verify_req.parent_hash;
+            *target_env = verify_req.target_env;
 
             for (&(tok, slot_addr, slot_u256, sentinel), det) in
                 cand_chunk.iter().zip(resp_b.results.iter())
@@ -6543,7 +6679,7 @@ impl ProductionL0EdgeQuoter {
         block_number: u64,
         block_hash: B256,
         effective_parent_hash: &mut B256,
-        target_env: &WireTargetEnv,
+        target_env: &mut WireTargetEnv,
         max_native_eth_in: U256,
         gas_cap: u64,
         tip_following: bool,
@@ -6554,8 +6690,9 @@ impl ProductionL0EdgeQuoter {
             let mut combined: Option<mev_revm::revm_core::DirtyEdgeDetailedResp> = None;
             for chunk in sub_runnable.chunks(L0_COLD_START_TIP_FOLLOWING_CHUNK_SIZE) {
                 if self.has_mdbx {
-                    if let Some(latest) = self.resolve_latest_mdbx_tip_hash_with_retry()? {
-                        *effective_parent_hash = latest;
+                    if let Some(latest) = self.resolve_latest_mdbx_tip_with_retry()? {
+                        *effective_parent_hash = latest.block_hash;
+                        apply_verified_tip_to_target_env(target_env, &latest);
                     }
                 }
                 let chunk_resp = self.execute_dirty_evm_runnable_subbatch(
@@ -6639,6 +6776,7 @@ impl ProductionL0EdgeQuoter {
             hint,
         )?;
         *effective_parent_hash = wire_req.parent_hash;
+        *target_env = wire_req.target_env;
         Ok(resp)
     }
 
@@ -6694,15 +6832,17 @@ impl ProductionL0EdgeQuoter {
         leg_session.update_block_context(block_number, block_hash, 1);
 
         let mut effective_parent_hash = block_hash;
+        let mut target_env = build_l0_real_target_env(block_number, block_ctx);
         if tip_following && self.has_mdbx {
-            match self.resolve_latest_mdbx_tip_hash_with_retry() {
-                Ok(Some(latest)) => effective_parent_hash = latest,
+            match self.resolve_latest_mdbx_tip_with_retry() {
+                Ok(Some(latest)) => {
+                    effective_parent_hash = latest.block_hash;
+                    apply_verified_tip_to_target_env(&mut target_env, &latest);
+                }
                 Ok(None) => {}
                 Err(err) => return vec![Err(err); reqs.len()],
             }
         }
-
-        let target_env = build_l0_real_target_env(block_number, block_ctx);
         let gas_cap = DEFAULT_STARTUP_BATCH_ITEM_GAS_CAP;
         let executor_hex = format!("{:#x}", self.executor);
 
@@ -6787,7 +6927,7 @@ impl ProductionL0EdgeQuoter {
                 block_number,
                 block_hash,
                 &mut effective_parent_hash,
-                &target_env,
+                &mut target_env,
                 tip_following,
             ) {
                 Ok((bals, _)) => token_in_balances.extend(bals),
@@ -6801,7 +6941,7 @@ impl ProductionL0EdgeQuoter {
                 block_number,
                 block_hash,
                 &mut effective_parent_hash,
-                &target_env,
+                &mut target_env,
                 tip_following,
             ) {
                 Ok((bals, disc)) => {
@@ -6871,7 +7011,7 @@ impl ProductionL0EdgeQuoter {
                     block_number,
                     block_hash,
                     &mut effective_parent_hash,
-                    &target_env,
+                    &mut target_env,
                     max_native_eth_in,
                     gas_cap,
                     tip_following,
@@ -6913,7 +7053,7 @@ impl ProductionL0EdgeQuoter {
                             block_number,
                             block_hash,
                             &mut effective_parent_hash,
-                            &target_env,
+                            &mut target_env,
                             max_native_eth_in,
                             gas_cap,
                             tip_following,
@@ -6932,7 +7072,7 @@ impl ProductionL0EdgeQuoter {
                             block_number,
                             block_hash,
                             &mut effective_parent_hash,
-                            &target_env,
+                            &mut target_env,
                             max_native_eth_in,
                             gas_cap,
                             tip_following,
@@ -6951,7 +7091,7 @@ impl ProductionL0EdgeQuoter {
                         block_number,
                         block_hash,
                         &mut effective_parent_hash,
-                        &target_env,
+                        &mut target_env,
                         max_native_eth_in,
                         gas_cap,
                         tip_following,
@@ -6982,6 +7122,13 @@ impl ProductionL0EdgeQuoter {
                     continue;
                 }
                 if !det.wire.status_ok {
+                    // C14.4 R3-P0-2: Targeted standby/PropAMM/wrapper-hook edges that SLOAD an
+                    // external oracle before reverting STILL harvest their witnessed_slots!
+                    if let Some(ref collector) = self.readset_collector {
+                        if !det.wire.witnessed_slots.is_empty() && collector.is_target_edge(req) {
+                            collector.record_edge_witnessed_slots(req, &det.wire.witnessed_slots);
+                        }
+                    }
                     results[req_idx] = Some(Ok(EdgeProbeResult {
                         amount_in_raw: req.amount_in_raw,
                         amount_out_raw: None,
@@ -7039,6 +7186,12 @@ impl ProductionL0EdgeQuoter {
                                     erc20_slot_and_bal,
                                 });
                             }
+                        } else if let Some(ref collector) = self.readset_collector {
+                            if !det.wire.witnessed_slots.is_empty() && collector.is_target_edge(req)
+                            {
+                                collector
+                                    .record_edge_witnessed_slots(req, &det.wire.witnessed_slots);
+                            }
                         }
                         results[req_idx] = Some(Ok(EdgeProbeResult {
                             amount_in_raw: req.amount_in_raw,
@@ -7051,6 +7204,16 @@ impl ProductionL0EdgeQuoter {
                         }));
                     }
                     Ok(L0DirtyEvmSingleLegDecoded::Reverted) => {
+                        // C14.4 R3-P0-2: Harvest witnessed_slots from targeted standby/PropAMM
+                        // readset-capture edges even when the leg reverts (e.g. Metric oracle
+                        // staleness/pause revert after SLOADing its oracle contract!).
+                        if let Some(ref collector) = self.readset_collector {
+                            if !det.wire.witnessed_slots.is_empty() && collector.is_target_edge(req)
+                            {
+                                collector
+                                    .record_edge_witnessed_slots(req, &det.wire.witnessed_slots);
+                            }
+                        }
                         if used_cached && !req.token_in.is_zero() {
                             if seen_retry_tokens.insert(req.token_in) {
                                 cached_slot_retry_tokens.push(req.token_in);
@@ -7098,7 +7261,7 @@ impl ProductionL0EdgeQuoter {
                         block_number,
                         block_hash,
                         &mut effective_parent_hash,
-                        &target_env,
+                        &mut target_env,
                         tip_following,
                     )
                 {
@@ -7172,10 +7335,10 @@ impl ProductionL0EdgeQuoter {
                         let mut promoted: HashSet<Address> = HashSet::new();
                         for retry_chunk in retry_items.chunks(retry_chunk_len) {
                             if tip_following && self.has_mdbx {
-                                if let Ok(Some(latest)) =
-                                    self.resolve_latest_mdbx_tip_hash_with_retry()
+                                if let Ok(Some(latest)) = self.resolve_latest_mdbx_tip_with_retry()
                                 {
-                                    effective_parent_hash = latest;
+                                    effective_parent_hash = latest.block_hash;
+                                    apply_verified_tip_to_target_env(&mut target_env, &latest);
                                 }
                             }
                             let mut retry_req = WireMdbxDirtyEdgeReq {
@@ -7227,6 +7390,7 @@ impl ProductionL0EdgeQuoter {
                                 retry_hint,
                             ) {
                                 effective_parent_hash = retry_req.parent_hash;
+                                target_env = retry_req.target_env;
                                 for ((req_idx, _, _), det) in
                                     retry_chunk.iter().zip(retry_resp.results)
                                 {
@@ -7285,6 +7449,26 @@ impl ProductionL0EdgeQuoter {
                                                 disable_for_run: false,
                                                 gas_used: det.wire.gas_used,
                                             }));
+                                        } else if let Some(ref collector) = self.readset_collector {
+                                            if !det.wire.witnessed_slots.is_empty()
+                                                && collector.is_target_edge(req)
+                                            {
+                                                collector.record_edge_witnessed_slots(
+                                                    req,
+                                                    &det.wire.witnessed_slots,
+                                                );
+                                            }
+                                        }
+                                    } else if det.wire.ok {
+                                        if let Some(ref collector) = self.readset_collector {
+                                            if !det.wire.witnessed_slots.is_empty()
+                                                && collector.is_target_edge(req)
+                                            {
+                                                collector.record_edge_witnessed_slots(
+                                                    req,
+                                                    &det.wire.witnessed_slots,
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -7444,7 +7628,7 @@ impl ProductionL0EdgeQuoter {
             block_number,
             block_hash,
             effective_parent_hash,
-            &target_env_b,
+            &mut target_env_b,
             max_native_eth_b,
             gas_cap,
             tip_following,
@@ -7563,7 +7747,7 @@ impl ProductionL0EdgeQuoter {
             block_number,
             block_hash,
             effective_parent_hash,
-            &target_env_c,
+            &mut target_env_c,
             max_native_eth_c,
             gas_cap,
             tip_following,
@@ -21487,7 +21671,7 @@ mod tests {
                 Address::from(b)
             })
             .collect();
-        let target_env = WireTargetEnv {
+        let mut target_env = WireTargetEnv {
             number: block_num + 1,
             timestamp: 1_798_217_567,
             gas_limit: 30_000_000,
@@ -21505,7 +21689,7 @@ mod tests {
                 block_num,
                 block_hash,
                 &mut eff_parent,
-                &target_env,
+                &mut target_env,
                 true,
             )
             .expect("chunked 600-token balance read ok");
@@ -26967,5 +27151,341 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&run_dir);
+    }
+
+    #[test]
+    fn c14_4_cold_start_tip_following_advances_timestamp_and_harvests_reverted_readset() {
+        use alloy_primitives::KECCAK256_EMPTY;
+        use mev_revm::state_db::{
+            decode_compact_bytecode, encode_compact_bytecode, MdbxBackendKind, MdbxTipStatus,
+            RethAccount, StateDbConfig, StorageLayout,
+        };
+        use std::sync::atomic::AtomicUsize;
+
+        // 1. Verify `resolve_tip_for_mdbx_status_with` + `apply_verified_tip_to_target_env`
+        //    advance BOTH `target_env.number` AND `target_env.timestamp` (and `prevrandao` /
+        //    `base_fee_per_gas`) from the new tip header instead of freezing `ts(start_block)`.
+        let start_block = 26_738_666u64;
+        let tip_block = 26_738_687u64;
+        let start_ts = 1_798_500_000u64;
+        let tip_ts = start_ts + 252; // +21 blocks * 12s
+        let hash_start = B256::repeat_byte(0x66);
+        let hash_tip = B256::repeat_byte(0x87);
+
+        let rpc_calls = Arc::new(AtomicUsize::new(0));
+        let rpc_calls_srv = Arc::clone(&rpc_calls);
+        let mock_rpc = MockLoopbackRpcServer::start(move |req| {
+            rpc_calls_srv.fetch_add(1, Ordering::Relaxed);
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req.get("id").cloned().unwrap_or(serde_json::json!(1)),
+                "result": {
+                    "number": format!("0x{tip_block:x}"),
+                    "hash": format!("{hash_tip:#x}"),
+                    "parentHash": format!("{hash_start:#x}"),
+                    "timestamp": format!("0x{tip_ts:x}"),
+                    "baseFeePerGas": format!("0x{:x}", 2_500_000_000u64),
+                    "gasLimit": format!("0x{:x}", 36_000_000u64),
+                    "gasUsed": format!("0x{:x}", 18_000_000u64),
+                }
+            })
+        });
+
+        let venues_dir = selector_native_venues_dir();
+        let ready_rt = build_synthetic_ready_runtime_with_propamm_and_claims(&venues_dir);
+        let catalog = Arc::new(SelectorNativeCatalog::load_from_dir(&venues_dir).expect("catalog"));
+
+        let exec = Address::repeat_byte(0xe1);
+        let owner = Address::repeat_byte(0x01);
+        let oracle_addr = Address::repeat_byte(0x3a);
+        let recorder = l0_single_leg_recorder_address(exec);
+        let target_meta = &ready_rt.topology.edge_meta[0];
+        let target_eid = target_meta.edge_id.clone();
+        let pool_addr = target_meta.pool_address;
+        let token_out = target_meta.token_out;
+        let non_target_meta = ready_rt
+            .topology
+            .edge_meta
+            .get(1)
+            .unwrap_or(target_meta);
+        let non_target_eid = if non_target_meta.edge_id != target_eid {
+            non_target_meta.edge_id.clone()
+        } else {
+            "c14_4_unmatched_edge".to_string()
+        };
+
+        let (_, leg_session) =
+            build_backrun_route_compiler_from_ready(exec, owner, None, catalog, &ready_rt, 64);
+
+        // External oracle contract: SLOAD(0) -> MSTORE(0) -> RETURN(0, 32).
+        let oracle_code: Vec<u8> = vec![
+            0x60, 0x00, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        // Minimal ERC-20 `balanceOf(address)` returning slot(holder).
+        let erc20_code: Vec<u8> = vec![
+            0x60, 0x00, 0x35, 0x60, 0xe0, 0x1c, 0x63, 0x70, 0xa0, 0x82, 0x31, 0x14, 0x60, 0x1a,
+            0x57, 0x60, 0x24, 0x35, 0x60, 0x04, 0x35, 0x55, 0x00, 0x00, 0x00, 0x00, 0x5b, 0x60,
+            0x04, 0x35, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+        // Executor bytecode simulating a Metric-like staleness-checked oracle swap:
+        // 1. STATICCALL `oracle_addr` -> executes SLOAD(0) on `oracle_addr` (witnessed!).
+        // 2. If `TIMESTAMP < tip_ts`: REVERT(0x9a0423af) -> `L0DirtyEvmSingleLegDecoded::Reverted`!
+        // 3. Else (`TIMESTAMP >= tip_ts`): calls `recorder.record(100, 0, 0, expected_out)` -> Success!
+        let expected_out = U256::from(12_345_678u64);
+        let rec_sel = keccak256(b"record(uint256,uint256,uint256,uint256)");
+        let mut exec_code: Vec<u8> = Vec::new();
+        // Accept native-ETH funding transfer (empty calldata) cleanly:
+        // `CALLDATASIZE (0x36); PUSH1 0x07; JUMPI (0x57); STOP (0x00); JUMPDEST (0x5b)`
+        // Offsets: 0=0x36, 1=0x60, 2=0x05, 3=0x57, 4=0x00, 5=0x5b
+        exec_code.extend_from_slice(&[0x36, 0x60, 0x05, 0x57, 0x00, 0x5b]);
+        // STATICCALL(gas=0xffff, addr=oracle_addr, argsOffset=0, argsSize=0, retOffset=0, retSize=32)
+        exec_code.extend_from_slice(&[0x60, 0x20, 0x5f, 0x5f, 0x5f, 0x73]);
+        exec_code.extend_from_slice(oracle_addr.as_slice());
+        exec_code.extend_from_slice(&[0x61, 0xff, 0xff, 0xfa, 0x50]);
+        // PUSH8 tip_ts; TIMESTAMP; LT; PUSH2 revert_pc; JUMPI
+        exec_code.push(0x67);
+        exec_code.extend_from_slice(&tip_ts.to_be_bytes());
+        exec_code.push(0x42); // TIMESTAMP
+        exec_code.push(0x10); // LT (TIMESTAMP < tip_ts)
+        let stale_jump_pos = exec_code.len();
+        exec_code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+        // Fresh timestamp path: call recorder.record(100, 0, 0, expected_out)
+        exec_code.push(0x63);
+        exec_code.extend_from_slice(&rec_sel.as_slice()[0..4]);
+        exec_code.extend_from_slice(&[0x60, 0xe0, 0x1b, 0x61, 0x01, 0x00, 0x52]);
+        exec_code.extend_from_slice(&[0x60, 0x64, 0x61, 0x01, 0x04, 0x52]); // pre_in = 100
+        exec_code.extend_from_slice(&[0x5f, 0x61, 0x01, 0x24, 0x52]); // post_in = 0
+        exec_code.extend_from_slice(&[0x5f, 0x61, 0x01, 0x44, 0x52]); // pre_out = 0
+        exec_code.push(0x7f);
+        exec_code.extend_from_slice(&expected_out.to_be_bytes::<32>());
+        exec_code.extend_from_slice(&[0x61, 0x01, 0x64, 0x52]); // post_out = expected_out
+        exec_code.extend_from_slice(&[0x5f, 0x5f, 0x60, 0x84, 0x61, 0x01, 0x00, 0x5f, 0x73]);
+        exec_code.extend_from_slice(recorder.as_slice());
+        exec_code.extend_from_slice(&[0x5a, 0xf1, 0x50, 0x00]); // CALL, POP, STOP
+        // Stale timestamp revert block (`0x9a0423af`):
+        let revert_dest = exec_code.len() as u16;
+        exec_code[stale_jump_pos + 1] = (revert_dest >> 8) as u8;
+        exec_code[stale_jump_pos + 2] = (revert_dest & 0xff) as u8;
+        exec_code.extend_from_slice(&[
+            0x5b, 0x63, 0x9a, 0x04, 0x23, 0xaf, 0x5f, 0x52, 0x60, 0x04, 0x60, 0x1c, 0xfd,
+        ]);
+
+        let state_db = Arc::new(StateDb::new_memory_only(StateDbConfig::default()));
+        let exec_hash = keccak256(&exec_code);
+        let oracle_hash = keccak256(&oracle_code);
+        let erc20_hash = keccak256(&erc20_code);
+        let exec_bc = decode_compact_bytecode(&encode_compact_bytecode(&exec_code)).expect("exec bc");
+        let oracle_bc =
+            decode_compact_bytecode(&encode_compact_bytecode(&oracle_code)).expect("oracle bc");
+        let erc20_bc =
+            decode_compact_bytecode(&encode_compact_bytecode(&erc20_code)).expect("erc20 bc");
+        let mk_acct = |code_hash: B256| {
+            Some(
+                RethAccount {
+                    nonce: 1,
+                    balance: U256::ZERO,
+                    code_hash,
+                }
+                .to_account_info(),
+            )
+        };
+        let seed_for_block = |bn: u64, bh: B256| {
+            state_db.seed_verified_block_state(
+                bn,
+                bh,
+                vec![
+                    (exec, mk_acct(exec_hash)),
+                    (oracle_addr, mk_acct(oracle_hash)),
+                    (token_out, mk_acct(erc20_hash)),
+                    (owner, mk_acct(KECCAK256_EMPTY)),
+                ],
+                vec![((oracle_addr, U256::ZERO), U256::from(42u64))],
+                vec![
+                    (exec_hash, exec_bc.clone()),
+                    (oracle_hash, oracle_bc.clone()),
+                    (erc20_hash, erc20_bc.clone()),
+                ],
+                &[],
+            );
+        };
+        seed_for_block(start_block, hash_start);
+
+        let revm_core = Arc::new(RevmCoreInner::new_inproc(Arc::clone(&state_db), 2).expect("revm"));
+        let collector = Arc::new(L0ReadSetCollector::new(
+            HashSet::new(),
+            HashSet::from([target_eid.clone()]),
+            false,
+            true,
+            true,
+        ));
+        let block_ctx_stale = RevmBlockContext {
+            number: start_block,
+            timestamp: start_ts,
+            basefee: 1_000_000_000,
+            gas_limit: 36_000_000,
+            coinbase: Address::ZERO,
+            prevrandao: B256::ZERO,
+            spec_id: RevmBlockContext::mainnet_spec_for_timestamp(start_ts),
+        };
+        let quoter = ProductionL0EdgeQuoter::new(
+            Arc::clone(&revm_core),
+            false,
+            &BTreeMap::new(),
+            Some(Arc::clone(&leg_session)),
+            exec,
+            owner,
+            block_ctx_stale.clone(),
+            Arc::new(RwLock::new(HashMap::new())),
+        )
+        .with_loopback_rpc_url(Some(mock_rpc.url.clone()))
+        .with_readset_collector(Arc::clone(&collector));
+
+        // Check `resolve_tip_for_mdbx_status_with` advances target_env.number & target_env.timestamp!
+        let v2_status = MdbxTipStatus {
+            layout: StorageLayout::V2Hashed,
+            backend_kind: MdbxBackendKind::CooperativeLibMdbx,
+            meta_txnid: 777,
+            persisted_block: tip_block,
+            finalized_block: Some(start_block),
+            state_masking_active: false,
+            unmasked_block: tip_block,
+            tip_block_hash: None,
+        };
+        let resolved_tip = quoter
+            .resolve_tip_for_mdbx_status_with(&v2_status, |url, bn| {
+                let rpc = cached_loopback_rpc_client(url)?;
+                fetch_block_header_by_number_loopback_rpc(&rpc, bn)
+            })
+            .expect("v2 tip resolve ok")
+            .expect("tip some");
+        assert_eq!(resolved_tip.block_number, tip_block);
+        assert_eq!(resolved_tip.block_hash, hash_tip);
+        assert_eq!(resolved_tip.timestamp_sec, Some(tip_ts));
+        assert_eq!(rpc_calls.load(Ordering::Relaxed), 1);
+
+        // Cache hit on same (persisted_block, meta_txnid) preserves full tip timestamp with 0 RPC!
+        let cached_tip = quoter
+            .resolve_tip_for_mdbx_status_with(&v2_status, |_url, _bn| {
+                Err("should not invoke RPC on cache hit".to_string())
+            })
+            .expect("cached tip ok")
+            .expect("cached tip some");
+        assert_eq!(cached_tip, resolved_tip);
+        assert_eq!(rpc_calls.load(Ordering::Relaxed), 1);
+
+        let mut env = build_l0_real_target_env(start_block, &block_ctx_stale);
+        assert_eq!(env.number, start_block);
+        assert_eq!(env.timestamp, start_ts);
+        let old_prevrandao = env.prevrandao;
+        apply_verified_tip_to_target_env(&mut env, &resolved_tip);
+        assert_eq!(env.number, tip_block, "target_env.number MUST advance to tip block");
+        assert_eq!(env.timestamp, tip_ts, "target_env.timestamp MUST advance to tip header timestamp");
+        assert_ne!(env.prevrandao, old_prevrandao, "prevrandao MUST refresh on block advance");
+        assert_eq!(env.base_fee_per_gas, 2_500_000_000);
+
+        // Monotonic 12s/block fallback when timestamp_sec is None (V1 MDBX without RPC):
+        let mut env_fallback = build_l0_real_target_env(start_block, &block_ctx_stale);
+        apply_verified_tip_to_target_env(
+            &mut env_fallback,
+            &VerifiedMdbxTip {
+                block_number: start_block + 5,
+                block_hash: hash_tip,
+                timestamp_sec: None,
+                base_fee_per_gas_wei: None,
+                gas_limit: None,
+            },
+        );
+        assert_eq!(env_fallback.number, start_block + 5);
+        assert_eq!(env_fallback.timestamp, start_ts + 60);
+
+        // 2. Verify targeted standby/PropAMM edge that SLOADs `oracle_addr` and REVERTS under
+        //    stale `start_ts` STILL harvests `oracle_addr` into `L0ReadSetCollector`, while a
+        //    non-targeted reverting edge does NOT!
+        let reqs = vec![
+            EdgeProbeRequest {
+                edge_id: target_eid.clone(),
+                instance_key: target_eid.clone(),
+                pool_address: pool_addr,
+                token_in: Address::ZERO,
+                token_out,
+                amount_in_raw: U256::from(100u64),
+                block_number: start_block,
+                block_hash: hash_start,
+            },
+            EdgeProbeRequest {
+                edge_id: non_target_eid.clone(),
+                instance_key: non_target_eid.clone(),
+                pool_address: non_target_meta.pool_address,
+                token_in: Address::ZERO,
+                token_out,
+                amount_in_raw: U256::from(100u64),
+                block_number: start_block,
+                block_hash: hash_start,
+            },
+        ];
+        let outcomes_stale = quoter.probe_block_group_via_dirty_evm(
+            start_block,
+            hash_start,
+            &reqs,
+            &block_ctx_stale,
+            true,
+        );
+        assert_eq!(outcomes_stale.len(), 2);
+        let res_target_stale = outcomes_stale[0]
+            .as_ref()
+            .expect("target probe Ok(reverted)");
+        assert!(
+            res_target_stale.evm_revert_observed,
+            "under frozen start_ts < tip_ts, pool MUST revert with staleness error"
+        );
+        assert_eq!(res_target_stale.amount_out_raw, None);
+
+        let raw_readsets = collector.snapshot_raw_readsets();
+        assert_eq!(
+            raw_readsets.len(),
+            1,
+            "ONLY targeted reverting edge should harvest readsets; got {raw_readsets:?}"
+        );
+        assert_eq!(raw_readsets[0].edge_id, target_eid);
+        assert!(
+            raw_readsets[0].witnessed_contracts.contains(&oracle_addr),
+            "targeted Reverted edge MUST still harvest witnessed_slots oracle {oracle_addr:#x}; got {:?}",
+            raw_readsets[0].witnessed_contracts
+        );
+
+        // 3. Under the advanced tip timestamp (`tip_ts`), the exact same edge succeeds & quotes!
+        seed_for_block(tip_block, hash_tip);
+        let block_ctx_live = RevmBlockContext {
+            number: env.number,
+            timestamp: env.timestamp,
+            basefee: env.base_fee_per_gas,
+            gas_limit: env.gas_limit,
+            coinbase: Address::ZERO,
+            prevrandao: env.prevrandao.unwrap_or(B256::ZERO),
+            spec_id: RevmBlockContext::mainnet_spec_for_timestamp(env.timestamp),
+        };
+        let req_live = EdgeProbeRequest {
+            edge_id: target_eid,
+            instance_key: target_meta.edge_id.clone(),
+            pool_address: pool_addr,
+            token_in: Address::ZERO,
+            token_out,
+            amount_in_raw: U256::from(100u64),
+            block_number: tip_block,
+            block_hash: hash_tip,
+        };
+        let outcomes_live = quoter.probe_block_group_via_dirty_evm(
+            tip_block,
+            hash_tip,
+            &[req_live],
+            &block_ctx_live,
+            true,
+        );
+        let res_live = outcomes_live[0].as_ref().expect("live tip probe ok");
+        assert!(
+            !res_live.evm_revert_observed,
+            "with advanced tip timestamp, staleness check MUST pass!"
+        );
+        assert_eq!(res_live.amount_out_raw, Some(expected_out));
     }
 }

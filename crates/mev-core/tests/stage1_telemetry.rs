@@ -2029,3 +2029,607 @@ fn c13_causal_stage_telemetry_packed_cycles_and_winner_kind_roundtrip() {
         serde_json::from_str(&packed_json).expect("roundtrip packed causal");
     assert_eq!(packed_back, packed);
 }
+
+#[test]
+fn c14_4_cp_all_7_sources_end_to_end_jsonl_and_offline_auditor() {
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+
+    use alloy_primitives::{address, Address, Bytes, B256, U256};
+    use mev_contracts::{
+        BlockSnapshot, BlockSnapshotStore, CheckpointKind, CheckpointRecordV1, CheckpointRunMode,
+        CheckpointSource, EdgeQuoteEntry, HotPoolTier, OpportunitySource, OpportunityTask,
+        OrderflowPayload, QuoteDependencyCheckRequest, QuoteDependencyCheckResult, QuoteOverlay,
+        RevokeOrReplaceOutcome, RevokeOrReplaceRequest, SignedWavePayload, StaticEdgeRecord,
+        StaticTopology, TokenMarkRate, WaveCandidate, WaveSink, ALL_CHECKPOINT_KINDS,
+        ALL_CHECKPOINT_SOURCES, CHECKPOINTS_JSONL_FILENAME, CHECKPOINT_AUDIT_SCHEMA_VERSION,
+    };
+    use mev_core::evaluator::{UnifiedEvaluatorConfig, UnifiedOpportunityEvaluator};
+    use mev_core::r2_overlay::{CommitSnapshotMeta, R2OverlayCoordinator};
+    use mev_core::ready::WETH_ADDRESS;
+    use mev_core::searcher_core::OpportunityEvalContext;
+    use mev_core::telemetry::read_checkpoints_jsonl;
+    use mev_revm::revm_core::{hot_pool_threads, RevmCoreInner};
+
+    struct NoopWaveSink;
+    impl WaveSink for NoopWaveSink {
+        fn channel_kind(&self) -> WaveChannelKind {
+            WaveChannelKind::DryRun
+        }
+        fn validate_quote_dependencies(
+            &self,
+            _req: &QuoteDependencyCheckRequest,
+        ) -> QuoteDependencyCheckResult {
+            QuoteDependencyCheckResult {
+                valid: true,
+                reason: None,
+                stale_venues: Vec::new(),
+                stale_shared_addresses: Vec::new(),
+            }
+        }
+        fn sign_wave(
+            &self,
+            _candidate: &WaveCandidate,
+            _clock: &dyn RuntimeClock,
+        ) -> Result<SignedWavePayload, String> {
+            Err("unused".into())
+        }
+        fn submit_wave(
+            &self,
+            candidate: &WaveCandidate,
+            clock: &dyn RuntimeClock,
+        ) -> WaveDisposition {
+            WaveDisposition {
+                stream_name: candidate.stream_name.clone(),
+                connection_epoch: candidate.connection_epoch,
+                seq: candidate.seq,
+                target_block: candidate.target_block,
+                logical_replacement_uuid: candidate.logical_replacement_uuid.clone(),
+                cancel_gen: candidate.cancel_gen,
+                revision: candidate.revision,
+                wave_index: candidate.wave_index,
+                channel: WaveChannelKind::DryRun,
+                kind: WaveDispositionKind::DryRunSignedReady,
+                first_wave_ready_at_ms: Some(clock.now_unix_ms()),
+                signed_tx_hash: Some(B256::repeat_byte(0x11)),
+                submission_id: Some("noop".into()),
+                reason: None,
+                remote_order_unknown: false,
+            }
+        }
+        fn submit_wave_with_context(
+            &self,
+            candidate: &WaveCandidate,
+            _ctx: &mev_contracts::SubmissionContext,
+            clock: &dyn RuntimeClock,
+        ) -> WaveDisposition {
+            self.submit_wave(candidate, clock)
+        }
+        fn revoke_or_replace(
+            &self,
+            _req: &RevokeOrReplaceRequest,
+            _clock: &dyn RuntimeClock,
+        ) -> Result<RevokeOrReplaceOutcome, String> {
+            Ok(RevokeOrReplaceOutcome::DryRunRecorded)
+        }
+    }
+
+    let dir = unique_temp_dir("c14_4_cp_all_7_sources");
+    let out_dir = dir.join("audit_out");
+    let contract = RunDirContract::from_run_dir(&dir);
+    let base_ts_ms = 1_798_500_000_000u64;
+    let clock = Arc::new(VirtualClock::new(base_ts_ms));
+    let tcfg = UnifiedTelemetryConfig::minimal(contract, Arc::clone(&clock) as Arc<dyn RuntimeClock>)
+        .with_entry_mode(EntryMode::Live)
+        .with_is_dry_run(true)
+        .with_binary_git_sha("e9074b1f6ba3")
+        .with_checkpoint_audit(true);
+    let sink = Arc::new(UnifiedTelemetrySink::open_with_config(tcfg).expect("open telemetry sink"));
+
+    // Part A: Exercise REAL `UnifiedOpportunityEvaluator` wired to `UnifiedTelemetrySink` across
+    // ALL 7 `OpportunitySource` variants so evaluator-emitted `CP-1..CP-3` records are verified live!
+    let target_block = 26_738_710u64;
+    let parent_block = target_block - 1;
+    let parent_hash = B256::repeat_byte(0x79);
+    let tok_usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+    let pool_a = address!("c14400000000000000000000000000000000000a");
+    let pool_b = address!("c14400000000000000000000000000000000000b");
+    let one_eth = U256::from(1_000_000_000_000_000_000u128);
+    let topo = StaticTopology::build(
+        1,
+        "c14-4-cp-e2e-fp",
+        parent_hash,
+        vec![
+            StaticEdgeRecord {
+                edge_id: "e_weth_usdc".into(),
+                pool_address: pool_a,
+                instance_key: format!("{pool_a:#x}"),
+                token_in: WETH_ADDRESS,
+                token_out: tok_usdc,
+                state_resource_key: format!("{pool_a:#x}"),
+                conflict_resources: vec![format!("{pool_a:#x}")],
+                is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".into(),
+                protocol_action: None,
+                edge_kind: "swap".into(),
+            },
+            StaticEdgeRecord {
+                edge_id: "e_usdc_weth".into(),
+                pool_address: pool_b,
+                instance_key: format!("{pool_b:#x}"),
+                token_in: tok_usdc,
+                token_out: WETH_ADDRESS,
+                state_resource_key: format!("{pool_b:#x}"),
+                conflict_resources: vec![format!("{pool_b:#x}")],
+                is_standby: false,
+                is_protocol: false,
+                conversion: true,
+                leaves_standing_position: false,
+                slot_kind: "swap".into(),
+                protocol_action: None,
+                edge_kind: "swap".into(),
+            },
+        ],
+    );
+    let mut overlay = QuoteOverlay {
+        block_number: parent_block,
+        block_hash: parent_hash,
+        ..QuoteOverlay::default()
+    };
+    overlay.quotes.insert(
+        "e_weth_usdc".into(),
+        EdgeQuoteEntry {
+            amount_in_raw: one_eth,
+            amount_out_raw: one_eth,
+        },
+    );
+    overlay.quotes.insert(
+        "e_usdc_weth".into(),
+        EdgeQuoteEntry {
+            amount_in_raw: one_eth,
+            amount_out_raw: U256::from(1_020_000_000_000_000_000u128),
+        },
+    );
+    overlay
+        .token_to_weth_ratios
+        .insert(WETH_ADDRESS, TokenMarkRate::one());
+    overlay
+        .token_to_weth_ratios
+        .insert(tok_usdc, TokenMarkRate::one());
+    let snapshot = Arc::new(BlockSnapshot {
+        execution_epoch: 1,
+        graph_generation: 1,
+        block_number: parent_block,
+        block_hash: parent_hash,
+        parent_hash: B256::repeat_byte(0x78),
+        timestamp_sec: (base_ts_ms / 1_000) - 12,
+        base_fee_per_gas_wei: 1_000_000_000,
+        next_base_fee_wei: 1_000_000_000,
+        gas_limit: 36_000_000,
+        gas_used: 15_000_000,
+        static_topology: Arc::clone(&topo),
+        quote_overlay: Arc::new(overlay),
+    });
+    let revm = Arc::new(
+        RevmCoreInner::new_memory_only_inproc(hot_pool_threads()).expect("memory revm"),
+    );
+    let snapshots = Arc::new(BlockSnapshotStore::new(Arc::clone(&snapshot)));
+    let r2_overlay = Arc::new(R2OverlayCoordinator::with_revm(
+        Arc::clone(&snapshots),
+        Arc::clone(&revm),
+    ));
+    r2_overlay
+        .commit_block_snapshot(Arc::clone(&snapshot), CommitSnapshotMeta::default())
+        .expect("commit snapshot");
+    let evaluator = UnifiedOpportunityEvaluator::new(
+        UnifiedEvaluatorConfig {
+            chain_id: 1,
+            executor_address: address!("c02fc3e648d963f146f60bceb3c5a5488eb333e9"),
+            owner_address: address!("b8578b6de173c8554ff0390db5a7effa567dda3c"),
+            weth_address: WETH_ADDRESS,
+            funding_tokens: vec![WETH_ADDRESS],
+            ..UnifiedEvaluatorConfig::default()
+        },
+        Arc::clone(&revm),
+        None,
+        None,
+        None,
+    )
+    .with_telemetry_sink(Arc::clone(&sink));
+
+    let wave_sink = NoopWaveSink;
+    let eval_ctx = OpportunityEvalContext {
+        entry_mode: EntryMode::Live,
+        clock: clock.as_ref(),
+        r2_overlay: &r2_overlay,
+        wave_sink: &wave_sink,
+        telemetry: sink.as_ref(),
+        admission_pre_verified: true,
+        admission_wait_us: 0,
+        tier_yield_count: 0,
+    };
+
+    let ss_frame = StreamFrameSnapshot {
+        stream_name: "titan-eu".into(),
+        ws_url: "wss://example.invalid".into(),
+        connection_epoch: 1,
+        seq: 1001,
+        target_block: Some(target_block),
+        target_slot: Some(901_000),
+        fee_recipient: None,
+        has_trusted_metadata: true,
+        received_at_ms: base_ts_ms as f64,
+        earliest_expires_at_ms: (base_ts_ms + 3_000) as f64,
+        active_venue_count: 1,
+        venues: vec![StreamVenueSnapshot {
+            venue_key: "quote:0xc14400000000000000000000000000000000000a".into(),
+            quote_address: Some(format!("{pool_a:#x}")),
+            maker: Some("Goliath".into()),
+            priced_addresses: vec![format!("{pool_a:#x}")],
+            state_diff_addresses: vec![format!("{pool_a:#x}")],
+            state_diff: BTreeMap::new(),
+            input_digest: "d1".into(),
+            updated_at_ms: base_ts_ms as f64,
+            expires_at_ms: (base_ts_ms + 3_000) as f64,
+        }],
+        priced_addresses: vec![format!("{pool_a:#x}")],
+        state_diff_addresses: vec![format!("{pool_a:#x}")],
+        withdrawn_addresses: Vec::new(),
+        conflicting_addresses: Vec::new(),
+        merged_state_diff: BTreeMap::new(),
+        state_diff_digest: format!("{:#x}", B256::repeat_byte(0x11)),
+        slot_count: 1,
+        venue_input_digests: None,
+    };
+    let eval_tasks = [
+        OpportunityTask {
+            task_id: 1001,
+            source: OpportunitySource::StateStream,
+            stream_name: "titan-eu".into(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&snapshot),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::StateStream(Box::new(ss_frame))),
+            channel_hint: None,
+            target_block: Some(target_block),
+            received_at_ms: base_ts_ms,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        },
+        OpportunityTask {
+            task_id: 1002,
+            source: OpportunitySource::PublicMempool,
+            stream_name: "public-mempool".into(),
+            tier: HotPoolTier::BestEffortMempool,
+            block_snapshot: Arc::clone(&snapshot),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::PublicMempool {
+                tx_hash: B256::repeat_byte(0x22),
+                from: Address::repeat_byte(0x01),
+                to: Some(pool_a),
+                raw_tx: Bytes::new(),
+            }),
+            channel_hint: None,
+            target_block: Some(target_block),
+            received_at_ms: base_ts_ms + 1,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        },
+        OpportunityTask {
+            task_id: 1003,
+            source: OpportunitySource::MevShare,
+            stream_name: "mev-share".into(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&snapshot),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::MevShare {
+                hint_hash: B256::repeat_byte(0x33),
+                logs_json: r#"{"hash":"0x3333333333333333333333333333333333333333333333333333333333333333","logs":[]}"#.into(),
+            }),
+            channel_hint: None,
+            target_block: Some(target_block),
+            received_at_ms: base_ts_ms + 2,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        },
+        OpportunityTask {
+            task_id: 1004,
+            source: OpportunitySource::Servo,
+            stream_name: "servo".into(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&snapshot),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::Servo {
+                order_id: "a1".into(),
+                target_block,
+                raw_payload: r#"{"logs":[]}"#.into(),
+            }),
+            channel_hint: None,
+            target_block: Some(target_block),
+            received_at_ms: base_ts_ms + 3,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        },
+        OpportunityTask {
+            task_id: 1005,
+            source: OpportunitySource::MevBlocker,
+            stream_name: "mev-blocker".into(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&snapshot),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::MevBlocker {
+                tx_hash: B256::repeat_byte(0x55),
+                hint_json: r#"{"logs":[]}"#.into(),
+            }),
+            channel_hint: None,
+            target_block: Some(target_block),
+            received_at_ms: base_ts_ms + 4,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        },
+        OpportunityTask {
+            task_id: 1006,
+            source: OpportunitySource::BlockScan,
+            stream_name: "block-scan".into(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&snapshot),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: None,
+            channel_hint: None,
+            target_block: Some(target_block),
+            received_at_ms: base_ts_ms + 5,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        },
+        OpportunityTask {
+            task_id: 1007,
+            source: OpportunitySource::Claim,
+            stream_name: "claim".into(),
+            tier: HotPoolTier::BestEffortMempool,
+            block_snapshot: Arc::clone(&snapshot),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::Claim {
+                claim_id: "claim:test".into(),
+                target_contract: pool_a,
+                target_block,
+            }),
+            channel_hint: None,
+            target_block: Some(target_block),
+            received_at_ms: base_ts_ms + 6,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        },
+    ];
+    for t in &eval_tasks {
+        let _ = evaluator
+            .evaluate_opportunity_task_detailed(t, &eval_ctx)
+            .expect("evaluator task succeeds");
+    }
+    sink.flush_checkpoints().expect("flush evaluator checkpoints");
+    let eval_rows =
+        read_checkpoints_jsonl(&dir.join(CHECKPOINTS_JSONL_FILENAME)).expect("read eval cp");
+    let eval_cp1_sources: std::collections::BTreeSet<CheckpointSource> = eval_rows
+        .iter()
+        .filter(|r| r.checkpoint == CheckpointKind::Cp1Ingress)
+        .map(|r| r.source)
+        .collect();
+    assert_eq!(
+        eval_cp1_sources.len(),
+        7,
+        "evaluator MUST emit CP-1 across all 7 sources; got {eval_cp1_sources:?}"
+    );
+    assert!(
+        eval_rows
+            .iter()
+            .any(|r| r.source == CheckpointSource::BlockScan && r.checkpoint == CheckpointKind::Cp2Quotes),
+        "BlockScan must emit CP-2"
+    );
+    assert!(
+        eval_rows
+            .iter()
+            .any(|r| r.source == CheckpointSource::BlockScan && r.checkpoint == CheckpointKind::Cp3EnumSeats),
+        "BlockScan must emit CP-3"
+    );
+
+    // Part B: Emit full end-to-end CP-1..CP-5 records across ALL 7 sources (including `slot0`,
+    // `slot1`, `passA`, `passB`, `block-scan`, `claim`, `packed_0x16` + `single`, and `CP-5`
+    // receipts via `sink.checkpoint_emitter()`) and run the REAL offline `scripts/checkpoint-audit.py`!
+    let emitter = sink
+        .checkpoint_emitter()
+        .expect("checkpoint emitter must be mounted");
+    let source_specs: &[(CheckpointSource, &str, &str, &str, bool)] = &[
+        (CheckpointSource::StateStream, "titan-eu", "slot0", "titan", true),
+        (CheckpointSource::StateStream, "titan-eu", "slot1", "titan", false),
+        (CheckpointSource::PublicMempool, "public-mempool", "passA", "flashbots", false),
+        (CheckpointSource::MevShare, "mev-share", "passB", "flashbots-mev-share", false),
+        (CheckpointSource::Servo, "servo", "passA", "servo", false),
+        (CheckpointSource::MevBlocker, "mev-blocker", "passA", "mev-blocker", false),
+        (CheckpointSource::BlockScan, "block-scan", "block-scan", "beaverbuild", false),
+        (CheckpointSource::Claim, "claim", "claim", "titan", false),
+    ];
+    let seq_guard = Mutex::new(2000u64);
+    for &(src, stream, maker_slot, builder, is_packed) in source_specs {
+        let seq = {
+            let mut g = seq_guard.lock().expect("seq lock");
+            *g += 1;
+            *g
+        };
+        let ts = base_ts_ms + seq;
+
+        let mut cp1 = sink
+            .new_checkpoint_record(CheckpointKind::Cp1Ingress, src, ts, target_block, stream)
+            .with_seq(seq)
+            .with_maker_slot(maker_slot);
+        cp1.seen = Some(true);
+        if src == CheckpointSource::StateStream {
+            cp1.maker_name = Some("Goliath".into());
+            cp1.state_diff_slot_matched = Some(true);
+        } else if matches!(
+            src,
+            CheckpointSource::PublicMempool
+                | CheckpointSource::MevShare
+                | CheckpointSource::Servo
+                | CheckpointSource::MevBlocker
+        ) {
+            cp1.victim_tx_hash = Some(format!("0x{:064x}", seq));
+            cp1.has_raw_tx = Some(src != CheckpointSource::MevShare);
+            cp1.has_sender_from = Some(true);
+        }
+        sink.record_checkpoint(cp1);
+
+        let mut cp2 = sink
+            .new_checkpoint_record(CheckpointKind::Cp2Quotes, src, ts + 1, target_block, stream)
+            .with_seq(seq)
+            .with_maker_slot(maker_slot);
+        cp2.all_pools_in_catalog = Some(true);
+        cp2.quoted_edges = Some(42);
+        cp2.r2_probed_edges = Some(8);
+        cp2.compiled_leg_ok = Some(true);
+        sink.record_checkpoint(cp2);
+
+        let mut cp3 = sink
+            .new_checkpoint_record(CheckpointKind::Cp3EnumSeats, src, ts + 2, target_block, stream)
+            .with_seq(seq)
+            .with_maker_slot(maker_slot);
+        cp3.cycle_enumerated = Some(true);
+        cp3.cycles_found = Some(16);
+        cp3.hop_count = Some(2);
+        cp3.selected_into_seats = Some(true);
+        cp3.seats_selected = Some(8);
+        cp3.all_rev_seats = Some(0);
+        cp3.enum_ms = Some(1.25);
+        sink.record_checkpoint(cp3);
+
+        let mut cp4 = sink
+            .new_checkpoint_record(CheckpointKind::Cp4SettleBid, src, ts + 3, target_block, stream)
+            .with_seq(seq)
+            .with_maker_slot(maker_slot);
+        cp4.canonical_pools = Some(vec![format!("{pool_a:#x}"), format!("{pool_b:#x}")]);
+        cp4.amount_in_wei = Some(one_eth.to_string());
+        cp4.sim_gross_wei = Some("250000000000000".into());
+        cp4.sim_gas_used = Some(290_000);
+        cp4.sim_base_gas_wei = Some("30000000000000".into());
+        cp4.sim_coinbase_bid_wei = Some("200000000000000".into());
+        cp4.winner_kind = Some(if is_packed { "packed_0x16" } else { "single" }.into());
+        cp4.packed_cycles = Some(if is_packed { 2 } else { 1 });
+        if src == CheckpointSource::StateStream {
+            cp4.packed_makers = Some(vec!["Goliath".into()]);
+        }
+        sink.record_checkpoint(cp4);
+
+        let mut cp5 = CheckpointRecordV1::cp5_submit_receipt(
+            emitter.checkpoint_run_mode(),
+            src,
+            ts + 4,
+            target_block,
+            emitter.checkpoint_binary_git_sha(),
+            stream,
+        )
+        .with_seq(seq)
+        .with_maker_slot(maker_slot);
+        cp5.submitted = Some(true);
+        cp5.channel = Some("builder_bundle".into());
+        cp5.target_builders = Some(vec![builder.into()]);
+        cp5.nonce = Some(400 + seq);
+        cp5.replacement_uuid = Some(format!("{stream}:{maker_slot}:{target_block}"));
+        cp5.replacement_seq = Some(seq);
+        cp5.http_status = Some(200);
+        cp5.builder_accepted = Some(true);
+        emitter.emit_checkpoint(cp5);
+    }
+
+    sink.shutdown().expect("clean telemetry shutdown");
+    let cp_path = dir.join(CHECKPOINTS_JSONL_FILENAME);
+    assert!(cp_path.exists(), "checkpoints.jsonl must exist on disk");
+
+    let all_rows = read_checkpoints_jsonl(&cp_path).expect("read back full checkpoints.jsonl");
+    for row in &all_rows {
+        assert_eq!(row.schema_version, CHECKPOINT_AUDIT_SCHEMA_VERSION);
+        assert_eq!(row.mode, CheckpointRunMode::DryRun);
+        assert_eq!(row.binary_git_sha, "e9074b1f6ba3");
+    }
+    for src in ALL_CHECKPOINT_SOURCES {
+        for kind in ALL_CHECKPOINT_KINDS {
+            assert!(
+                all_rows
+                    .iter()
+                    .any(|r| r.source == src && r.checkpoint == kind),
+                "missing checkpoint {kind} for source {src}"
+            );
+        }
+    }
+
+    // Invoke REAL offline `scripts/checkpoint-audit.py` (with `--reth-rpc none` so 0 network/RPC!)
+    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(Path::parent)
+        .expect("workspace root");
+    let auditor_script = repo_root.join("scripts/checkpoint-audit.py");
+    assert!(
+        auditor_script.exists(),
+        "scripts/checkpoint-audit.py must exist at {}",
+        auditor_script.display()
+    );
+    let output = Command::new("python3")
+        .arg(&auditor_script)
+        .arg(&dir)
+        .arg("--reth-rpc")
+        .arg("none")
+        .arg("--skip-storage-verify")
+        .arg("--out-dir")
+        .arg(&out_dir)
+        .output()
+        .expect("spawn scripts/checkpoint-audit.py");
+    assert!(
+        output.status.success(),
+        "scripts/checkpoint-audit.py MUST exit rc==0; rc={:?}\nstdout={}\nstderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let report_json_path = out_dir.join("checkpoint_audit_report.json");
+    let report_md_path = out_dir.join("checkpoint_audit_report.md");
+    assert!(report_json_path.exists(), "checkpoint_audit_report.json missing");
+    assert!(report_md_path.exists(), "checkpoint_audit_report.md missing");
+
+    let report: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(&report_json_path).expect("read checkpoint_audit_report.json"),
+    )
+    .expect("parse checkpoint_audit_report.json");
+    assert_eq!(report["readerMode"], "checkpoints.jsonl");
+    assert_eq!(report["invalidCheckpointLines"], 0);
+    assert!(
+        report["schemaVersions"]["cp-audit-v1"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 40
+    );
+    for src in ALL_CHECKPOINT_SOURCES {
+        let s = src.as_str();
+        let row = &report["sevenSourceFunnel"][s];
+        assert!(row["cp1Seen"].as_u64().unwrap_or(0) >= 1, "source {s} cp1Seen");
+        assert!(row["cp2Quoted"].as_u64().unwrap_or(0) >= 1, "source {s} cp2Quoted");
+        assert!(row["cp3Enumerated"].as_u64().unwrap_or(0) >= 1, "source {s} cp3Enumerated");
+        assert!(row["cp4Sized"].as_u64().unwrap_or(0) >= 1, "source {s} cp4Sized");
+        assert!(row["cp5Submitted"].as_u64().unwrap_or(0) >= 1, "source {s} cp5Submitted");
+    }
+    assert!(report["packing0x16Stats"]["packed0x16Waves"].as_u64().unwrap_or(0) >= 1);
+    assert!(report["builderReceiptBreakdown"]["accepted"].as_u64().unwrap_or(0) >= 8);
+    assert!(report["makerSlotBreakdown"]["slot0"]["waves"].as_u64().unwrap_or(0) >= 1);
+    assert!(report["makerSlotBreakdown"]["slot1"]["waves"].as_u64().unwrap_or(0) >= 1);
+    assert!(report["makerSlotBreakdown"]["passA"]["waves"].as_u64().unwrap_or(0) >= 1);
+    assert!(report["makerSlotBreakdown"]["passB"]["waves"].as_u64().unwrap_or(0) >= 1);
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -28,10 +28,10 @@ use std::time::Duration;
 
 use alloy_primitives::{Address, B256, U256};
 use mev_contracts::{
-    LiveSafetyConfig, QuoteDependencyCheckRequest, QuoteDependencyCheckResult,
-    RevokeOrReplaceOutcome, RevokeOrReplaceRequest, RuntimeClock, SignedWavePayload,
-    SubmissionContext, WaveCandidate, WaveChannelKind, WaveDisposition, WaveDispositionKind,
-    WaveSink,
+    CheckpointAuditEmitter, CheckpointRecordV1, CheckpointSource, LiveSafetyConfig,
+    QuoteDependencyCheckRequest, QuoteDependencyCheckResult, RevokeOrReplaceOutcome,
+    RevokeOrReplaceRequest, RuntimeClock, SignedWavePayload, SubmissionContext, WaveCandidate,
+    WaveChannelKind, WaveDisposition, WaveDispositionKind, WaveSink,
 };
 use tokio::sync::{Notify, Semaphore};
 
@@ -492,6 +492,7 @@ pub struct DryRunWaveSink {
     revocations: Mutex<Vec<RevokeOrReplaceRequest>>,
     last_submission_context: Mutex<Option<SubmissionContext>>,
     submission_contexts: Mutex<BTreeMap<String, SubmissionContext>>,
+    checkpoint_emitter: Option<Arc<dyn CheckpointAuditEmitter>>,
 }
 
 impl DryRunWaveSink {
@@ -517,7 +518,17 @@ impl DryRunWaveSink {
             revocations: Mutex::new(Vec::new()),
             last_submission_context: Mutex::new(None),
             submission_contexts: Mutex::new(BTreeMap::new()),
+            checkpoint_emitter: None,
         }
+    }
+
+    /// Attaches an optional non-blocking [`CheckpointAuditEmitter`] (`CP-5` submit/cancel receipts).
+    pub fn with_checkpoint_emitter(
+        mut self,
+        emitter: Arc<dyn CheckpointAuditEmitter>,
+    ) -> Self {
+        self.checkpoint_emitter = Some(emitter);
+        self
     }
 
     pub fn with_quote_validator(mut self, validator: Arc<dyn QuoteDependencyValidator>) -> Self {
@@ -640,7 +651,7 @@ impl DryRunWaveSink {
         let pre_check =
             self.validate_quote_dependencies(&build_dep_check_request(candidate, ctx, pre_sign_ms));
         if !pre_check.valid {
-            return WaveDisposition {
+            let disp = WaveDisposition {
                 stream_name: candidate.stream_name.clone(),
                 connection_epoch: candidate.connection_epoch,
                 seq: candidate.seq,
@@ -657,6 +668,16 @@ impl DryRunWaveSink {
                 reason: pre_check.reason,
                 remote_order_unknown: false,
             };
+            emit_cp5_disposition_checkpoint(
+                self.checkpoint_emitter.as_deref(),
+                candidate,
+                &disp,
+                pre_sign_ms,
+                None,
+                Some(vec!["dry-run".to_string()]),
+                None,
+            );
+            return disp;
         }
 
         let safety_snapshot = lock_unpoisoned(&self.safety_state).clone();
@@ -667,7 +688,7 @@ impl DryRunWaveSink {
             self.followup.as_deref(),
             pre_sign_ms,
         ) {
-            return WaveDisposition {
+            let disp = WaveDisposition {
                 stream_name: candidate.stream_name.clone(),
                 connection_epoch: candidate.connection_epoch,
                 seq: candidate.seq,
@@ -684,6 +705,16 @@ impl DryRunWaveSink {
                 reason: Some(err.to_string()),
                 remote_order_unknown: false,
             };
+            emit_cp5_disposition_checkpoint(
+                self.checkpoint_emitter.as_deref(),
+                candidate,
+                &disp,
+                pre_sign_ms,
+                None,
+                Some(vec!["dry-run".to_string()]),
+                None,
+            );
+            return disp;
         }
 
         // P0-13: Allocate/reuse nonce through DryRunWaveSink's internal NonceManager!
@@ -693,7 +724,7 @@ impl DryRunWaveSink {
         {
             Ok(n) => n,
             Err(err) => {
-                return WaveDisposition {
+                let disp = WaveDisposition {
                     stream_name: candidate.stream_name.clone(),
                     connection_epoch: candidate.connection_epoch,
                     seq: candidate.seq,
@@ -710,6 +741,16 @@ impl DryRunWaveSink {
                     reason: Some(err),
                     remote_order_unknown: false,
                 };
+                emit_cp5_disposition_checkpoint(
+                    self.checkpoint_emitter.as_deref(),
+                    candidate,
+                    &disp,
+                    pre_sign_ms,
+                    None,
+                    Some(vec!["dry-run".to_string()]),
+                    None,
+                );
+                return disp;
             }
         };
 
@@ -722,7 +763,7 @@ impl DryRunWaveSink {
                     &candidate.logical_replacement_uuid,
                     nonce,
                 );
-                return WaveDisposition {
+                let disp = WaveDisposition {
                     stream_name: candidate.stream_name.clone(),
                     connection_epoch: candidate.connection_epoch,
                     seq: candidate.seq,
@@ -739,6 +780,16 @@ impl DryRunWaveSink {
                     reason: Some(scrub_secret(&err, Some(&self.dry_run_private_key_hex))),
                     remote_order_unknown: false,
                 };
+                emit_cp5_disposition_checkpoint(
+                    self.checkpoint_emitter.as_deref(),
+                    candidate,
+                    &disp,
+                    clock.now_unix_ms(),
+                    Some(nonce),
+                    Some(vec!["dry-run".to_string()]),
+                    None,
+                );
+                return disp;
             }
         };
 
@@ -755,7 +806,7 @@ impl DryRunWaveSink {
                 &candidate.logical_replacement_uuid,
                 nonce,
             );
-            return WaveDisposition {
+            let disp = WaveDisposition {
                 stream_name: candidate.stream_name.clone(),
                 connection_epoch: candidate.connection_epoch,
                 seq: candidate.seq,
@@ -772,6 +823,16 @@ impl DryRunWaveSink {
                 reason: post_check.reason,
                 remote_order_unknown: false,
             };
+            emit_cp5_disposition_checkpoint(
+                self.checkpoint_emitter.as_deref(),
+                candidate,
+                &disp,
+                signed.first_wave_ready_at_ms,
+                Some(signed.nonce),
+                Some(vec!["dry-run".to_string()]),
+                None,
+            );
+            return disp;
         }
 
         let (eff_cancel_gen, eff_rev) = {
@@ -804,7 +865,7 @@ impl DryRunWaveSink {
             ctxs.insert(candidate.logical_replacement_uuid.clone(), ctx.clone());
         }
 
-        WaveDisposition {
+        let disp = WaveDisposition {
             stream_name: candidate.stream_name.clone(),
             connection_epoch: candidate.connection_epoch,
             seq: candidate.seq,
@@ -820,7 +881,17 @@ impl DryRunWaveSink {
             submission_id: Some(format!("dryrun:{}:w{}", candidate.seq, candidate.wave_index)),
             reason: None,
             remote_order_unknown: false,
-        }
+        };
+        emit_cp5_disposition_checkpoint(
+            self.checkpoint_emitter.as_deref(),
+            candidate,
+            &disp,
+            signed.first_wave_ready_at_ms,
+            Some(signed.nonce),
+            Some(vec!["dry-run".to_string()]),
+            Some(eff_rev),
+        );
+        disp
     }
 }
 
@@ -862,10 +933,12 @@ impl WaveSink for DryRunWaveSink {
     fn revoke_or_replace(
         &self,
         req: &RevokeOrReplaceRequest,
-        _clock: &dyn RuntimeClock,
+        clock: &dyn RuntimeClock,
     ) -> Result<RevokeOrReplaceOutcome, String> {
         lock_unpoisoned(&self.revocations).push(req.clone());
         let mut st = lock_unpoisoned(&self.order_state);
+        let is_replacement = req.replacement.is_some();
+        let repl_nonce = req.replacement.as_ref().map(|r| r.nonce);
         if let Some(ref repl) = req.replacement {
             let gen = st
                 .current_cancel_gen(&req.logical_replacement_uuid)
@@ -889,6 +962,23 @@ impl WaveSink for DryRunWaveSink {
             st.mark_revoked(&req.logical_replacement_uuid, req.cancel_gen, false);
             lock_unpoisoned(&self.submission_contexts).remove(&req.logical_replacement_uuid);
         }
+        emit_cp5_revoke_or_replace_single(
+            self.checkpoint_emitter.as_deref(),
+            req,
+            WaveChannelKind::DryRun,
+            if is_replacement {
+                "dry_run_replace"
+            } else {
+                "dry_run_cancel"
+            },
+            "dry-run",
+            clock.now_unix_ms(),
+            repl_nonce,
+            is_replacement,
+            None,
+            true,
+            None,
+        );
         Ok(RevokeOrReplaceOutcome::DryRunRecorded)
     }
 
@@ -1244,6 +1334,7 @@ pub struct LiveMultiChannelWaveSink {
     nonblocking_http_dispatch: bool,
     on_async_finalize: Option<AsyncFinalizeHook>,
     receipt_logger: Option<ReceiptLogger>,
+    checkpoint_emitter: Option<Arc<dyn CheckpointAuditEmitter>>,
     in_flight_http: Arc<InFlightHttpTracker>,
     next_rpc_id: AtomicU64,
     next_replacement_seq: AtomicU64,
@@ -1294,6 +1385,7 @@ impl LiveMultiChannelWaveSink {
             nonblocking_http_dispatch: false,
             on_async_finalize: None,
             receipt_logger: None,
+            checkpoint_emitter: None,
             in_flight_http: Arc::new(InFlightHttpTracker::new()),
             next_rpc_id: AtomicU64::new(1),
             next_replacement_seq: AtomicU64::new(1),
@@ -1398,6 +1490,16 @@ impl LiveMultiChannelWaveSink {
     /// `[searcher/builder-receipt]` entry per builder endpoint after real HTTP responses arrive.
     pub fn with_receipt_logger(mut self, logger: Arc<dyn Fn(&str) + Send + Sync>) -> Self {
         self.receipt_logger = Some(logger);
+        self
+    }
+
+    /// Attaches an optional non-blocking [`CheckpointAuditEmitter`] (`CP-5` submit / HTTP / WSS /
+    /// cancel receipts written to `<run_dir>/checkpoints.jsonl`).
+    pub fn with_checkpoint_emitter(
+        mut self,
+        emitter: Arc<dyn CheckpointAuditEmitter>,
+    ) -> Self {
+        self.checkpoint_emitter = Some(emitter);
         self
     }
 
@@ -2788,6 +2890,7 @@ impl LiveMultiChannelWaveSink {
             &self.submission_contexts,
             self.followup.as_deref(),
             self.receipt_logger.as_deref(),
+            self.checkpoint_emitter.as_deref(),
             candidate,
             prep,
             outcomes,
@@ -2845,7 +2948,18 @@ impl LiveMultiChannelWaveSink {
     ) -> WaveDisposition {
         let mut prep = match self.prepare_wave_for_dispatch(candidate, ctx, clock) {
             Ok(p) => p,
-            Err(disp) => return *disp,
+            Err(disp) => {
+                emit_cp5_disposition_checkpoint(
+                    self.checkpoint_emitter.as_deref(),
+                    candidate,
+                    &disp,
+                    clock.now_unix_ms(),
+                    (candidate.nonce > 0).then_some(candidate.nonce),
+                    None,
+                    None,
+                );
+                return *disp;
+            }
         };
         let signed_raw_hex = format!("0x{}", hex::encode(&prep.signed.raw_tx));
         let reqs = match self.build_channel_requests_for_routes(
@@ -2879,7 +2993,7 @@ impl LiveMultiChannelWaveSink {
                         prep.signed.nonce,
                     );
                 }
-                return self.make_disposition(
+                let disp = self.make_disposition(
                     candidate,
                     prep.primary_channel,
                     prep.cancel_gen,
@@ -2891,6 +3005,16 @@ impl LiveMultiChannelWaveSink {
                     Some(scrub_secret(&err, Some(&prep.private_key_hex))),
                     false,
                 );
+                emit_cp5_disposition_checkpoint(
+                    self.checkpoint_emitter.as_deref(),
+                    candidate,
+                    &disp,
+                    clock.now_unix_ms(),
+                    Some(prep.signed.nonce),
+                    None,
+                    Some(prep.replacement_seq_number),
+                );
+                return disp;
             }
         };
         let mut secrets = self.collect_api_key_secrets(&prep.routes);
@@ -2927,7 +3051,7 @@ impl LiveMultiChannelWaveSink {
         clock: Arc<dyn RuntimeClock>,
     ) -> Result<PendingWaveSubmission, Box<WaveDisposition>> {
         let Ok(permit) = Arc::clone(&self.async_dispatch_semaphore).try_acquire_owned() else {
-            return Err(Box::new(self.make_disposition(
+            let disp = self.make_disposition(
                 &candidate,
                 self.channel,
                 candidate.cancel_gen,
@@ -2938,13 +3062,23 @@ impl LiveMultiChannelWaveSink {
                 None,
                 Some("submitter_io_queue_full".to_string()),
                 false,
-            )));
+            );
+            emit_cp5_disposition_checkpoint(
+                self.checkpoint_emitter.as_deref(),
+                &candidate,
+                &disp,
+                clock.now_unix_ms(),
+                (candidate.nonce > 0).then_some(candidate.nonce),
+                None,
+                None,
+            );
+            return Err(Box::new(disp));
         };
         let handle = match submitter_io_handle() {
             Ok(h) => h,
             Err(err) => {
                 drop(permit);
-                return Err(Box::new(self.make_disposition(
+                let disp = self.make_disposition(
                     &candidate,
                     self.channel,
                     candidate.cancel_gen,
@@ -2955,7 +3089,17 @@ impl LiveMultiChannelWaveSink {
                     None,
                     Some(err),
                     false,
-                )));
+                );
+                emit_cp5_disposition_checkpoint(
+                    self.checkpoint_emitter.as_deref(),
+                    &candidate,
+                    &disp,
+                    clock.now_unix_ms(),
+                    (candidate.nonce > 0).then_some(candidate.nonce),
+                    None,
+                    None,
+                );
+                return Err(Box::new(disp));
             }
         };
         let slot = PendingSubmissionSlot::new();
@@ -3134,6 +3278,10 @@ impl LiveMultiChannelWaveSink {
         Ok(())
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "finalizes Wave 2 replacement outcomes with checkpoint emission"
+    )]
     fn finalize_replacement_outcomes(
         &self,
         req: &RevokeOrReplaceRequest,
@@ -3142,11 +3290,10 @@ impl LiveMultiChannelWaveSink {
         cur_gen: u32,
         wire_uuid: String,
         outcomes: &[EndpointDispatchOutcome],
+        now_ms: u64,
     ) -> Result<RevokeOrReplaceOutcome, String> {
-        let raw_tx_hex = self
-            .receipt_logger
-            .as_ref()
-            .map(|_| format!("0x{}", hex::encode(&repl.raw_tx)));
+        let raw_tx_hex = (self.receipt_logger.is_some() || self.checkpoint_emitter.is_some())
+            .then(|| format!("0x{}", hex::encode(&repl.raw_tx)));
         emit_builder_receipt_logs(
             self.receipt_logger.as_deref(),
             req.target_block,
@@ -3154,6 +3301,16 @@ impl LiveMultiChannelWaveSink {
             repl.nonce,
             outcomes,
             raw_tx_hex.as_deref(),
+        );
+        emit_cp5_revoke_or_replace_outcomes(
+            self.checkpoint_emitter.as_deref(),
+            req,
+            primary_channel,
+            true,
+            Some(repl.nonce),
+            outcomes,
+            raw_tx_hex.as_deref(),
+            now_ms,
         );
         let any_accepted = outcomes.iter().any(|o| o.accepted);
         let any_unknown = outcomes.iter().any(|o| o.post_send_unknown || o.timed_out);
@@ -3193,7 +3350,18 @@ impl LiveMultiChannelWaveSink {
         &self,
         req: &RevokeOrReplaceRequest,
         outcomes: &[EndpointDispatchOutcome],
+        now_ms: u64,
     ) -> Result<RevokeOrReplaceOutcome, String> {
+        emit_cp5_revoke_or_replace_outcomes(
+            self.checkpoint_emitter.as_deref(),
+            req,
+            self.channel,
+            false,
+            None,
+            outcomes,
+            None,
+            now_ms,
+        );
         let any_accepted = outcomes.iter().any(|o| o.accepted);
         let any_unknown = outcomes.iter().any(|o| o.post_send_unknown || o.timed_out);
         if any_unknown {
@@ -3240,7 +3408,7 @@ impl LiveMultiChannelWaveSink {
     pub async fn revoke_or_replace_async(
         &self,
         req: &RevokeOrReplaceRequest,
-        _clock: &dyn RuntimeClock,
+        clock: &dyn RuntimeClock,
     ) -> Result<RevokeOrReplaceOutcome, String> {
         let pk = self
             .signer_private_key_hex
@@ -3298,6 +3466,7 @@ impl LiveMultiChannelWaveSink {
                 cur_gen,
                 wire_uuid,
                 &outcomes,
+                clock.now_unix_ms(),
             );
         }
 
@@ -3312,6 +3481,19 @@ impl LiveMultiChannelWaveSink {
                 false,
             );
             lock_unpoisoned(&self.submission_contexts).remove(&req.logical_replacement_uuid);
+            emit_cp5_revoke_or_replace_single(
+                self.checkpoint_emitter.as_deref(),
+                req,
+                self.channel,
+                "cancel_already_finalized",
+                "local",
+                clock.now_unix_ms(),
+                None,
+                false,
+                None,
+                true,
+                None,
+            );
             return Ok(RevokeOrReplaceOutcome::AlreadyFinalized);
         };
 
@@ -3331,6 +3513,19 @@ impl LiveMultiChannelWaveSink {
                 false,
             );
             lock_unpoisoned(&self.submission_contexts).remove(&req.logical_replacement_uuid);
+            emit_cp5_revoke_or_replace_single(
+                self.checkpoint_emitter.as_deref(),
+                req,
+                active.channel,
+                "cancel_local",
+                "local",
+                clock.now_unix_ms(),
+                Some(active.nonce),
+                false,
+                None,
+                true,
+                None,
+            );
             return Ok(RevokeOrReplaceOutcome::Revoked);
         }
 
@@ -3344,7 +3539,7 @@ impl LiveMultiChannelWaveSink {
             secrets,
         )
         .await;
-        self.finalize_cancel_outcomes(req, &outcomes)
+        self.finalize_cancel_outcomes(req, &outcomes, clock.now_unix_ms())
     }
 
     fn submit_wave_with_context_nonblocking_http(
@@ -3354,7 +3549,7 @@ impl LiveMultiChannelWaveSink {
         clock: &dyn RuntimeClock,
     ) -> WaveDisposition {
         let Ok(permit) = Arc::clone(&self.async_dispatch_semaphore).try_acquire_owned() else {
-            return self.make_disposition(
+            let disp = self.make_disposition(
                 candidate,
                 self.channel,
                 candidate.cancel_gen,
@@ -3366,12 +3561,22 @@ impl LiveMultiChannelWaveSink {
                 Some("submitter_io_queue_full".to_string()),
                 false,
             );
+            emit_cp5_disposition_checkpoint(
+                self.checkpoint_emitter.as_deref(),
+                candidate,
+                &disp,
+                clock.now_unix_ms(),
+                (candidate.nonce > 0).then_some(candidate.nonce),
+                None,
+                None,
+            );
+            return disp;
         };
         let handle = match submitter_io_handle() {
             Ok(h) => h,
             Err(err) => {
                 drop(permit);
-                return self.make_disposition(
+                let disp = self.make_disposition(
                     candidate,
                     self.channel,
                     candidate.cancel_gen,
@@ -3383,6 +3588,16 @@ impl LiveMultiChannelWaveSink {
                     Some(err),
                     false,
                 );
+                emit_cp5_disposition_checkpoint(
+                    self.checkpoint_emitter.as_deref(),
+                    candidate,
+                    &disp,
+                    clock.now_unix_ms(),
+                    (candidate.nonce > 0).then_some(candidate.nonce),
+                    None,
+                    None,
+                );
+                return disp;
             }
         };
 
@@ -3390,6 +3605,15 @@ impl LiveMultiChannelWaveSink {
             Ok(p) => p,
             Err(disp) => {
                 drop(permit);
+                emit_cp5_disposition_checkpoint(
+                    self.checkpoint_emitter.as_deref(),
+                    candidate,
+                    &disp,
+                    clock.now_unix_ms(),
+                    (candidate.nonce > 0).then_some(candidate.nonce),
+                    None,
+                    None,
+                );
                 return *disp;
             }
         };
@@ -3426,7 +3650,7 @@ impl LiveMultiChannelWaveSink {
                     );
                 }
                 drop(permit);
-                return self.make_disposition(
+                let disp = self.make_disposition(
                     candidate,
                     prep.primary_channel,
                     prep.cancel_gen,
@@ -3438,6 +3662,16 @@ impl LiveMultiChannelWaveSink {
                     Some(scrub_secret(&err, Some(&prep.private_key_hex))),
                     false,
                 );
+                emit_cp5_disposition_checkpoint(
+                    self.checkpoint_emitter.as_deref(),
+                    candidate,
+                    &disp,
+                    clock.now_unix_ms(),
+                    Some(prep.signed.nonce),
+                    None,
+                    Some(prep.replacement_seq_number),
+                );
+                return disp;
             }
         };
 
@@ -3472,6 +3706,7 @@ impl LiveMultiChannelWaveSink {
         let submission_contexts = Arc::clone(&self.submission_contexts);
         let followup = self.followup.clone();
         let receipt_logger = self.receipt_logger.clone();
+        let checkpoint_emitter = self.checkpoint_emitter.clone();
         let on_async_finalize = self.on_async_finalize.clone();
         let candidate_owned = candidate.clone();
         let dispatch_started_ms = clock.now_unix_ms();
@@ -3488,6 +3723,7 @@ impl LiveMultiChannelWaveSink {
                 &submission_contexts,
                 followup.as_deref(),
                 receipt_logger.as_deref(),
+                checkpoint_emitter.as_deref(),
                 &candidate_owned,
                 prep,
                 &outcomes,
@@ -3518,7 +3754,18 @@ impl LiveMultiChannelWaveSink {
         }
         let mut prep = match self.prepare_wave_for_dispatch(candidate, ctx, clock) {
             Ok(p) => p,
-            Err(disp) => return *disp,
+            Err(disp) => {
+                emit_cp5_disposition_checkpoint(
+                    self.checkpoint_emitter.as_deref(),
+                    candidate,
+                    &disp,
+                    clock.now_unix_ms(),
+                    (candidate.nonce > 0).then_some(candidate.nonce),
+                    None,
+                    None,
+                );
+                return *disp;
+            }
         };
         let signed_raw_hex = format!("0x{}", hex::encode(&prep.signed.raw_tx));
         let reqs = match self.build_channel_requests_for_routes(
@@ -3552,7 +3799,7 @@ impl LiveMultiChannelWaveSink {
                         prep.signed.nonce,
                     );
                 }
-                return self.make_disposition(
+                let disp = self.make_disposition(
                     candidate,
                     prep.primary_channel,
                     prep.cancel_gen,
@@ -3564,6 +3811,16 @@ impl LiveMultiChannelWaveSink {
                     Some(scrub_secret(&err, Some(&prep.private_key_hex))),
                     false,
                 );
+                emit_cp5_disposition_checkpoint(
+                    self.checkpoint_emitter.as_deref(),
+                    candidate,
+                    &disp,
+                    clock.now_unix_ms(),
+                    Some(prep.signed.nonce),
+                    None,
+                    Some(prep.replacement_seq_number),
+                );
+                return disp;
             }
         };
 
@@ -3624,7 +3881,7 @@ impl LiveMultiChannelWaveSink {
                         prep.submission_context.clone(),
                     );
                 }
-                return self.make_disposition(
+                let disp = self.make_disposition(
                     candidate,
                     prep.primary_channel,
                     prep.cancel_gen,
@@ -3636,6 +3893,16 @@ impl LiveMultiChannelWaveSink {
                     Some(err),
                     true,
                 );
+                emit_cp5_disposition_checkpoint(
+                    self.checkpoint_emitter.as_deref(),
+                    candidate,
+                    &disp,
+                    clock.now_unix_ms(),
+                    Some(prep.signed.nonce),
+                    None,
+                    Some(prep.replacement_seq_number),
+                );
+                return disp;
             }
         };
         self.finalize_dispatch_outcomes(candidate, prep, &outcomes, clock)
@@ -3684,7 +3951,7 @@ impl WaveSink for LiveMultiChannelWaveSink {
     fn revoke_or_replace(
         &self,
         req: &RevokeOrReplaceRequest,
-        _clock: &dyn RuntimeClock,
+        clock: &dyn RuntimeClock,
     ) -> Result<RevokeOrReplaceOutcome, String> {
         let pk = self
             .signer_private_key_hex
@@ -3746,6 +4013,7 @@ impl WaveSink for LiveMultiChannelWaveSink {
                 cur_gen,
                 wire_uuid,
                 &outcomes,
+                clock.now_unix_ms(),
             );
         }
 
@@ -3759,6 +4027,19 @@ impl WaveSink for LiveMultiChannelWaveSink {
                 false,
             );
             lock_unpoisoned(&self.submission_contexts).remove(&req.logical_replacement_uuid);
+            emit_cp5_revoke_or_replace_single(
+                self.checkpoint_emitter.as_deref(),
+                req,
+                self.channel,
+                "cancel_already_finalized",
+                "local",
+                clock.now_unix_ms(),
+                None,
+                false,
+                None,
+                true,
+                None,
+            );
             return Ok(RevokeOrReplaceOutcome::AlreadyFinalized);
         };
 
@@ -3778,6 +4059,19 @@ impl WaveSink for LiveMultiChannelWaveSink {
                 false,
             );
             lock_unpoisoned(&self.submission_contexts).remove(&req.logical_replacement_uuid);
+            emit_cp5_revoke_or_replace_single(
+                self.checkpoint_emitter.as_deref(),
+                req,
+                active.channel,
+                "cancel_local",
+                "local",
+                clock.now_unix_ms(),
+                Some(active.nonce),
+                false,
+                None,
+                true,
+                None,
+            );
             return Ok(RevokeOrReplaceOutcome::Revoked);
         }
 
@@ -3796,7 +4090,7 @@ impl WaveSink for LiveMultiChannelWaveSink {
             )
             .await
         })?;
-        self.finalize_cancel_outcomes(req, &outcomes)
+        self.finalize_cancel_outcomes(req, &outcomes, clock.now_unix_ms())
     }
 
     fn sync_onchain_nonce(&self, onchain_pending_nonce: u64) -> Result<(), String> {
@@ -4031,6 +4325,277 @@ fn make_wave_disposition(
     }
 }
 
+fn infer_checkpoint_source_for_wave(
+    stream_name: &str,
+    channel: WaveChannelKind,
+) -> CheckpointSource {
+    if !stream_name.trim().is_empty() {
+        return CheckpointSource::from_str_lossy(stream_name);
+    }
+    match channel {
+        WaveChannelKind::MevShare => CheckpointSource::MevShare,
+        WaveChannelKind::MevBlocker => CheckpointSource::MevBlocker,
+        WaveChannelKind::Servo => CheckpointSource::Servo,
+        WaveChannelKind::BuilderBundle | WaveChannelKind::DryRun => CheckpointSource::BlockScan,
+    }
+}
+
+fn infer_maker_slot_from_uuid(
+    logical_replacement_uuid: &str,
+    source: CheckpointSource,
+) -> String {
+    let lower = logical_replacement_uuid.to_ascii_lowercase();
+    if lower.contains(":slot1:") || lower.ends_with(":slot1") {
+        return "slot1".to_string();
+    }
+    if lower.contains(":slot0:") || lower.ends_with(":slot0") {
+        return "slot0".to_string();
+    }
+    if lower.contains(":overlay:") || lower.contains("passb") {
+        return "passB".to_string();
+    }
+    if lower.contains(":base:") || lower.contains("passa") {
+        return "passA".to_string();
+    }
+    match source {
+        CheckpointSource::StateStream => "slot0".to_string(),
+        CheckpointSource::PublicMempool
+        | CheckpointSource::MevShare
+        | CheckpointSource::Servo
+        | CheckpointSource::MevBlocker => "passA".to_string(),
+        CheckpointSource::BlockScan => "block-scan".to_string(),
+        CheckpointSource::Claim => "claim".to_string(),
+    }
+}
+
+/// Emits one non-blocking `CP-5` checkpoint record for a wave disposition (dry-run, early reject,
+/// or runtime channel error).
+fn emit_cp5_disposition_checkpoint(
+    emitter: Option<&dyn CheckpointAuditEmitter>,
+    candidate: &WaveCandidate,
+    disp: &WaveDisposition,
+    ts_ms: u64,
+    nonce: Option<u64>,
+    target_builders: Option<Vec<String>>,
+    replacement_seq: Option<u64>,
+) {
+    let Some(em) = emitter else {
+        return;
+    };
+    let source = infer_checkpoint_source_for_wave(&candidate.stream_name, disp.channel);
+    let maker_slot = infer_maker_slot_from_uuid(&candidate.logical_replacement_uuid, source);
+    let accepted = matches!(
+        disp.kind,
+        WaveDispositionKind::Submitted | WaveDispositionKind::DryRunSignedReady
+    );
+    let submitted = accepted || matches!(disp.kind, WaveDispositionKind::RemoteOrderUnknown);
+    let mut rec = CheckpointRecordV1::cp5_submit_receipt(
+        em.checkpoint_run_mode(),
+        source,
+        ts_ms,
+        candidate.target_block,
+        em.checkpoint_binary_git_sha(),
+        candidate.stream_name.clone(),
+    )
+    .with_seq(candidate.seq)
+    .with_maker_slot(maker_slot);
+    rec.submitted = Some(submitted);
+    rec.channel = Some(channel_log_label(disp.channel).to_string());
+    rec.target_builders = target_builders;
+    rec.nonce = nonce;
+    rec.replacement_uuid = Some(candidate.logical_replacement_uuid.clone());
+    rec.replacement_seq = replacement_seq.or(Some(disp.revision));
+    rec.http_status = None;
+    rec.builder_accepted = Some(accepted);
+    rec.builder_error = disp.reason.clone();
+    em.emit_checkpoint(rec);
+}
+
+/// Emits one non-blocking `CP-5` checkpoint record per endpoint dispatch receipt (HTTP or WSS).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "emits structured per-endpoint CP-5 receipt records"
+)]
+fn emit_cp5_endpoint_receipts(
+    emitter: Option<&dyn CheckpointAuditEmitter>,
+    candidate: &WaveCandidate,
+    nonce: u64,
+    fallback_channel: WaveChannelKind,
+    fallback_rep_seq: u64,
+    outcomes: &[EndpointDispatchOutcome],
+    signed_raw_tx_hex: Option<&str>,
+    ts_ms: u64,
+) {
+    let Some(em) = emitter else {
+        return;
+    };
+    if outcomes.is_empty() {
+        let source = infer_checkpoint_source_for_wave(&candidate.stream_name, fallback_channel);
+        let maker_slot = infer_maker_slot_from_uuid(&candidate.logical_replacement_uuid, source);
+        let mut rec = CheckpointRecordV1::cp5_submit_receipt(
+            em.checkpoint_run_mode(),
+            source,
+            ts_ms,
+            candidate.target_block,
+            em.checkpoint_binary_git_sha(),
+            candidate.stream_name.clone(),
+        )
+        .with_seq(candidate.seq)
+        .with_maker_slot(maker_slot);
+        rec.submitted = Some(false);
+        rec.channel = Some(channel_log_label(fallback_channel).to_string());
+        rec.nonce = Some(nonce);
+        rec.replacement_uuid = Some(candidate.logical_replacement_uuid.clone());
+        rec.replacement_seq = Some(fallback_rep_seq);
+        rec.builder_accepted = Some(false);
+        rec.builder_error = Some("no_endpoint_outcomes".to_string());
+        em.emit_checkpoint(rec);
+        return;
+    }
+    let mode = em.checkpoint_run_mode();
+    let sha = em.checkpoint_binary_git_sha();
+    for outcome in outcomes {
+        let source = infer_checkpoint_source_for_wave(&candidate.stream_name, outcome.channel);
+        let maker_slot = infer_maker_slot_from_uuid(&candidate.logical_replacement_uuid, source);
+        let mut rec = CheckpointRecordV1::cp5_submit_receipt(
+            mode,
+            source,
+            ts_ms,
+            candidate.target_block,
+            sha.clone(),
+            candidate.stream_name.clone(),
+        )
+        .with_seq(candidate.seq)
+        .with_maker_slot(maker_slot);
+        rec.submitted = Some(outcome.accepted || outcome.post_send_unknown || outcome.timed_out);
+        rec.channel = Some(channel_log_label(outcome.channel).to_string());
+        rec.target_builders = Some(vec![outcome.endpoint_name.clone()]);
+        rec.nonce = Some(nonce);
+        rec.replacement_uuid = Some(candidate.logical_replacement_uuid.clone());
+        rec.replacement_seq = outcome.replacement_seq_number.or(Some(fallback_rep_seq));
+        rec.http_status = outcome.http_status;
+        rec.builder_accepted = Some(outcome.accepted);
+        rec.builder_error = outcome
+            .error
+            .as_deref()
+            .map(|e| scrub_secret(e, signed_raw_tx_hex))
+            .filter(|s| !s.trim().is_empty());
+        em.emit_checkpoint(rec);
+    }
+}
+
+/// Emits one non-blocking `CP-5` checkpoint record for a local or dry-run revoke/replace action.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "emits structured revoke/replace CP-5 receipt"
+)]
+fn emit_cp5_revoke_or_replace_single(
+    emitter: Option<&dyn CheckpointAuditEmitter>,
+    req: &RevokeOrReplaceRequest,
+    channel: WaveChannelKind,
+    channel_label: &str,
+    builder_name: &str,
+    ts_ms: u64,
+    nonce: Option<u64>,
+    submitted: bool,
+    http_status: Option<u16>,
+    builder_accepted: bool,
+    builder_error: Option<String>,
+) {
+    let Some(em) = emitter else {
+        return;
+    };
+    let source = infer_checkpoint_source_for_wave(&req.stream_name, channel);
+    let maker_slot = infer_maker_slot_from_uuid(&req.logical_replacement_uuid, source);
+    let mut rec = CheckpointRecordV1::cp5_submit_receipt(
+        em.checkpoint_run_mode(),
+        source,
+        ts_ms,
+        req.target_block,
+        em.checkpoint_binary_git_sha(),
+        req.stream_name.clone(),
+    )
+    .with_maker_slot(maker_slot);
+    rec.submitted = Some(submitted);
+    rec.channel = Some(channel_label.to_string());
+    rec.target_builders = Some(vec![builder_name.to_string()]);
+    rec.nonce = nonce;
+    rec.replacement_uuid = Some(req.logical_replacement_uuid.clone());
+    rec.http_status = http_status;
+    rec.builder_accepted = Some(builder_accepted);
+    rec.builder_error = builder_error;
+    em.emit_checkpoint(rec);
+}
+
+/// Emits one non-blocking `CP-5` checkpoint record per endpoint for Wave 2 replacement or cancel.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "emits structured revoke/replace endpoint CP-5 receipts"
+)]
+fn emit_cp5_revoke_or_replace_outcomes(
+    emitter: Option<&dyn CheckpointAuditEmitter>,
+    req: &RevokeOrReplaceRequest,
+    fallback_channel: WaveChannelKind,
+    is_replacement: bool,
+    nonce: Option<u64>,
+    outcomes: &[EndpointDispatchOutcome],
+    signed_raw_tx_hex: Option<&str>,
+    ts_ms: u64,
+) {
+    let Some(em) = emitter else {
+        return;
+    };
+    let suffix = if is_replacement { "replace" } else { "cancel" };
+    if outcomes.is_empty() {
+        let ch = format!("{}_{suffix}", channel_log_label(fallback_channel));
+        emit_cp5_revoke_or_replace_single(
+            emitter,
+            req,
+            fallback_channel,
+            &ch,
+            "none",
+            ts_ms,
+            nonce,
+            false,
+            None,
+            false,
+            Some("no_endpoint_outcomes".to_string()),
+        );
+        return;
+    }
+    let mode = em.checkpoint_run_mode();
+    let sha = em.checkpoint_binary_git_sha();
+    for outcome in outcomes {
+        let source = infer_checkpoint_source_for_wave(&req.stream_name, outcome.channel);
+        let maker_slot = infer_maker_slot_from_uuid(&req.logical_replacement_uuid, source);
+        let mut rec = CheckpointRecordV1::cp5_submit_receipt(
+            mode,
+            source,
+            ts_ms,
+            req.target_block,
+            sha.clone(),
+            req.stream_name.clone(),
+        )
+        .with_maker_slot(maker_slot);
+        rec.submitted = Some(
+            is_replacement && (outcome.accepted || outcome.post_send_unknown || outcome.timed_out),
+        );
+        rec.channel = Some(format!("{}_{suffix}", channel_log_label(outcome.channel)));
+        rec.target_builders = Some(vec![outcome.endpoint_name.clone()]);
+        rec.nonce = nonce;
+        rec.replacement_uuid = Some(req.logical_replacement_uuid.clone());
+        rec.replacement_seq = outcome.replacement_seq_number;
+        rec.http_status = outcome.http_status;
+        rec.builder_accepted = Some(outcome.accepted);
+        rec.builder_error = outcome
+            .error
+            .as_deref()
+            .map(|e| scrub_secret(e, signed_raw_tx_hex))
+            .filter(|s| !s.trim().is_empty());
+        em.emit_checkpoint(rec);
+    }
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "shared live dispatch outcome finalizer"
@@ -4040,13 +4605,14 @@ fn finalize_dispatch_outcomes_shared(
     submission_contexts: &Mutex<BTreeMap<String, SubmissionContext>>,
     followup: Option<&SubmissionFollowup>,
     receipt_logger: Option<&(dyn Fn(&str) + Send + Sync)>,
+    checkpoint_emitter: Option<&dyn CheckpointAuditEmitter>,
     candidate: &WaveCandidate,
     mut prep: PreparedLiveWave,
     outcomes: &[EndpointDispatchOutcome],
     now_ms: u64,
 ) -> WaveDisposition {
-    let raw_tx_hex_for_scrub =
-        receipt_logger.map(|_| format!("0x{}", hex::encode(&prep.signed.raw_tx)));
+    let raw_tx_hex_for_scrub = (receipt_logger.is_some() || checkpoint_emitter.is_some())
+        .then(|| format!("0x{}", hex::encode(&prep.signed.raw_tx)));
     emit_builder_receipt_logs(
         receipt_logger,
         candidate.target_block,
@@ -4054,6 +4620,16 @@ fn finalize_dispatch_outcomes_shared(
         prep.signed.nonce,
         outcomes,
         raw_tx_hex_for_scrub.as_deref(),
+    );
+    emit_cp5_endpoint_receipts(
+        checkpoint_emitter,
+        candidate,
+        prep.signed.nonce,
+        prep.primary_channel,
+        prep.replacement_seq_number,
+        outcomes,
+        raw_tx_hex_for_scrub.as_deref(),
+        now_ms,
     );
 
     let any_accepted = outcomes.iter().any(|o| o.accepted);
@@ -6933,5 +7509,228 @@ mod tests {
         assert_eq!(sum_land.next_local_nonce, 227);
         assert_eq!(budget.committed_wei(), spend1);
         assert_eq!(budget.remaining_wei(), cap - spend1);
+    }
+
+    #[test]
+    fn c14_4_wave_sink_emits_cp5_submit_receipt_for_live_and_dryrun() {
+        use mev_contracts::{CheckpointKind, CheckpointRunMode};
+
+        struct RecordingCpEmitter {
+            mode: CheckpointRunMode,
+            sha: String,
+            records: Mutex<Vec<CheckpointRecordV1>>,
+        }
+        impl RecordingCpEmitter {
+            fn new(mode: CheckpointRunMode, sha: &str) -> Self {
+                Self {
+                    mode,
+                    sha: sha.to_string(),
+                    records: Mutex::new(Vec::new()),
+                }
+            }
+            fn take(&self) -> Vec<CheckpointRecordV1> {
+                std::mem::take(&mut *lock_unpoisoned(&self.records))
+            }
+        }
+        impl CheckpointAuditEmitter for RecordingCpEmitter {
+            fn emit_checkpoint(&self, record: CheckpointRecordV1) {
+                lock_unpoisoned(&self.records).push(record);
+            }
+            fn checkpoint_run_mode(&self) -> CheckpointRunMode {
+                self.mode
+            }
+            fn checkpoint_binary_git_sha(&self) -> String {
+                self.sha.clone()
+            }
+        }
+
+        let now_ms = 1_798_500_000_000u64;
+        let clock = VirtualClock::new(now_ms);
+        let tb = 26_738_710u64;
+
+        // 1. LiveMultiChannelWaveSink: slot0 + slot1 HTTP submit + cancel + stale-quote early reject
+        let live_emitter = Arc::new(RecordingCpEmitter::new(
+            CheckpointRunMode::Live,
+            "c144testsha",
+        ));
+        let titan_relay = DelayedMockRelay::start(Duration::ZERO, DelayedRelayResponse::Accept200);
+        let (sink, _followup) = build_live_nonblocking_test_sink(
+            titan_relay.url.clone(),
+            now_ms,
+            tb,
+            417,
+            U256::from(100_000_000_000_000_000u128),
+            5_000,
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let sink = sink
+            .with_nonblocking_http_dispatch(false)
+            .with_builder_endpoints(vec![BuilderEndpointConfig::titan(titan_relay.url.clone())])
+            .with_checkpoint_emitter(Arc::clone(&live_emitter) as Arc<dyn CheckpointAuditEmitter>);
+
+        let slot0_uuid =
+            mev_contracts::format_logical_replacement_uuid_for_maker_slot("titan-eu", tb, 0, 0);
+        let slot1_uuid =
+            mev_contracts::format_logical_replacement_uuid_for_maker_slot("titan-eu", tb, 0, 1);
+
+        let mut w0 = sample_candidate(&slot0_uuid, 2536, now_ms);
+        w0.stream_name = "titan-eu".to_string();
+        w0.target_block = tb;
+        w0.parent_block = tb - 1;
+        w0.nonce = 0;
+        w0.calldata = Bytes::from_static(&[0xaa, 0x01]);
+        assert_eq!(sink.submit_wave(&w0, &clock).kind, WaveDispositionKind::Submitted);
+
+        let mut w1 = sample_candidate(&slot1_uuid, 2539, now_ms);
+        w1.stream_name = "titan-eu".to_string();
+        w1.target_block = tb;
+        w1.parent_block = tb - 1;
+        w1.nonce = 0;
+        w1.calldata = Bytes::from_static(&[0xbb, 0x02]);
+        assert_eq!(sink.submit_wave(&w1, &clock).kind, WaveDispositionKind::Submitted);
+
+        // Cancel slot1 via HTTP eth_cancelBundle -> emits CP-5 cancel receipt!
+        let cancel_req = RevokeOrReplaceRequest {
+            logical_replacement_uuid: slot1_uuid.clone(),
+            target_block: tb,
+            stream_name: "titan-eu".to_string(),
+            cancel_gen: 1,
+            reason: "quote_withdrawn".to_string(),
+            revoked_venue_keys: Vec::new(),
+            replacement: None,
+            requested_at_ms: now_ms + 10,
+        };
+        let cancel_out = sink
+            .revoke_or_replace(&cancel_req, &clock)
+            .expect("cancel slot1 ok");
+        assert_eq!(cancel_out, RevokeOrReplaceOutcome::Revoked);
+
+        // Expired candidate -> emits CP-5 RejectedStaleQuote disposition!
+        let mut w_stale = sample_candidate(&slot0_uuid, 2540, now_ms);
+        w_stale.stream_name = "titan-eu".to_string();
+        w_stale.target_block = tb;
+        w_stale.quote_expiry_ms = now_ms - 1;
+        assert_eq!(
+            sink.submit_wave(&w_stale, &clock).kind,
+            WaveDispositionKind::RejectedStaleQuote
+        );
+
+        let live_cps = live_emitter.take();
+        assert_eq!(
+            live_cps.len(),
+            4,
+            "expected 4 live CP-5 records (slot0, slot1, cancel, stale reject); got {:?}",
+            live_cps
+        );
+        for rec in &live_cps {
+            assert_eq!(rec.checkpoint, CheckpointKind::Cp5SubmitReceipt);
+            assert_eq!(rec.mode, CheckpointRunMode::Live);
+            assert_eq!(rec.source, CheckpointSource::StateStream);
+            assert_eq!(rec.binary_git_sha, "c144testsha");
+            assert_eq!(rec.block_number, tb);
+        }
+        assert_eq!(live_cps[0].maker_slot.as_deref(), Some("slot0"));
+        assert_eq!(live_cps[0].http_status, Some(200));
+        assert_eq!(live_cps[0].builder_accepted, Some(true));
+        assert_eq!(live_cps[0].submitted, Some(true));
+        assert_eq!(live_cps[0].nonce, Some(417));
+        assert_eq!(live_cps[0].target_builders, Some(vec!["titan".to_string()]));
+        assert_eq!(live_cps[0].replacement_uuid.as_deref(), Some(slot0_uuid.as_str()));
+        assert!(live_cps[0].replacement_seq.is_some());
+
+        assert_eq!(live_cps[1].maker_slot.as_deref(), Some("slot1"));
+        assert_eq!(live_cps[1].http_status, Some(200));
+        assert_eq!(live_cps[1].builder_accepted, Some(true));
+        assert_eq!(live_cps[1].nonce, Some(417));
+        assert!(live_cps[1].replacement_seq > live_cps[0].replacement_seq);
+
+        assert_eq!(live_cps[2].maker_slot.as_deref(), Some("slot1"));
+        assert_eq!(live_cps[2].channel.as_deref(), Some("builder_bundle_cancel"));
+        assert_eq!(live_cps[2].submitted, Some(false));
+        assert_eq!(live_cps[2].builder_accepted, Some(true));
+        assert_eq!(live_cps[2].http_status, Some(200));
+
+        assert_eq!(live_cps[3].submitted, Some(false));
+        assert_eq!(live_cps[3].builder_accepted, Some(false));
+        assert!(live_cps[3].builder_error.is_some());
+
+        // 2. Non-blocking HTTP dispatch emits CP-5 on background finalize!
+        let nb_emitter = Arc::new(RecordingCpEmitter::new(
+            CheckpointRunMode::Live,
+            "c144testsha",
+        ));
+        let (nb_sink, _) = build_live_nonblocking_test_sink(
+            titan_relay.url.clone(),
+            now_ms,
+            tb + 1,
+            418,
+            U256::from(100_000_000_000_000_000u128),
+            5_000,
+            Arc::new(AtomicUsize::new(0)),
+        );
+        let nb_sink = nb_sink
+            .with_nonblocking_http_dispatch(true)
+            .with_builder_endpoints(vec![BuilderEndpointConfig::titan(titan_relay.url.clone())])
+            .with_checkpoint_emitter(Arc::clone(&nb_emitter) as Arc<dyn CheckpointAuditEmitter>);
+        let mut w_nb = sample_candidate(
+            &mev_contracts::format_logical_replacement_uuid_for_maker_slot("titan-eu", tb + 1, 0, 0),
+            2600,
+            now_ms,
+        );
+        w_nb.stream_name = "titan-eu".to_string();
+        w_nb.target_block = tb + 1;
+        w_nb.parent_block = tb;
+        w_nb.nonce = 0;
+        assert_eq!(nb_sink.submit_wave(&w_nb, &clock).kind, WaveDispositionKind::Submitted);
+        assert!(nb_sink.drain_in_flight_submissions(Duration::from_secs(5)));
+        let nb_cps = nb_emitter.take();
+        assert_eq!(nb_cps.len(), 1);
+        assert_eq!(nb_cps[0].http_status, Some(200));
+        assert_eq!(nb_cps[0].builder_accepted, Some(true));
+        assert_eq!(nb_cps[0].nonce, Some(418));
+
+        // 3. DryRunWaveSink emits CP-5 for DryRunSignedReady + cancel + rejected stale quote!
+        let dry_emitter = Arc::new(RecordingCpEmitter::new(
+            CheckpointRunMode::DryRun,
+            "c144testsha",
+        ));
+        let dry_safety = sample_dry_run_safety_config();
+        let dry_sink = DryRunWaveSink::new(1, TEST_ANVIL_PK_0, dry_safety)
+            .with_checkpoint_emitter(Arc::clone(&dry_emitter) as Arc<dyn CheckpointAuditEmitter>);
+        let mut w_dry = sample_candidate("victim:mev-share:deadbeef:overlay:titan-eu:26738710", 5769, now_ms);
+        w_dry.stream_name = "mev-share".to_string();
+        w_dry.target_block = tb;
+        assert_eq!(
+            dry_sink.submit_wave(&w_dry, &clock).kind,
+            WaveDispositionKind::DryRunSignedReady
+        );
+        let dry_cancel = RevokeOrReplaceRequest {
+            logical_replacement_uuid: w_dry.logical_replacement_uuid.clone(),
+            target_block: tb,
+            stream_name: "mev-share".to_string(),
+            cancel_gen: 1,
+            reason: "test_cancel".to_string(),
+            revoked_venue_keys: Vec::new(),
+            replacement: None,
+            requested_at_ms: now_ms + 20,
+        };
+        assert_eq!(
+            dry_sink.revoke_or_replace(&dry_cancel, &clock).expect("dry cancel"),
+            RevokeOrReplaceOutcome::DryRunRecorded
+        );
+        let dry_cps = dry_emitter.take();
+        assert_eq!(dry_cps.len(), 2);
+        assert_eq!(dry_cps[0].checkpoint, CheckpointKind::Cp5SubmitReceipt);
+        assert_eq!(dry_cps[0].mode, CheckpointRunMode::DryRun);
+        assert_eq!(dry_cps[0].source, CheckpointSource::MevShare);
+        assert_eq!(dry_cps[0].maker_slot.as_deref(), Some("passB"));
+        assert_eq!(dry_cps[0].channel.as_deref(), Some("dry_run"));
+        assert_eq!(dry_cps[0].submitted, Some(true));
+        assert_eq!(dry_cps[0].builder_accepted, Some(true));
+        assert_eq!(dry_cps[0].target_builders, Some(vec!["dry-run".to_string()]));
+        assert!(dry_cps[0].nonce.is_some());
+        assert_eq!(dry_cps[1].channel.as_deref(), Some("dry_run_cancel"));
+        assert_eq!(dry_cps[1].submitted, Some(false));
+        assert_eq!(dry_cps[1].builder_accepted, Some(true));
     }
 }
