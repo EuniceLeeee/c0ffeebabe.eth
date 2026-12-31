@@ -1241,19 +1241,24 @@ mod tests {
             execute_calldata_hex: cd.clone(),
         };
 
-        // 3 same-direction PropAMM cycles pack cleanly; 4th cycle, opposite direction, and shared public pool rejected!
+        // Up to MAX_SHARED_PROP_AMM_PACK (=7) same-direction PropAMM cycles pack cleanly;
+        // 8th cycle, opposite direction, and shared public pool rejected!
         let cands = vec![
             mk(0, &["univ3:a"], vec![prop_fwd.clone()], None, 50),
             mk(1, &["univ3:a"], vec![prop_fwd.clone()], None, 48), // shared public pool -> reject
             mk(2, &["univ4:b"], vec![prop_rev], None, 47),         // opposite PropAMM dir -> reject
             mk(3, &["univ4:b"], vec![prop_fwd.clone()], None, 40), // 2nd same-dir -> accept
             mk(4, &["sushi:c"], vec![prop_fwd.clone()], None, 35), // 3rd same-dir -> accept
-            mk(5, &["curve:d"], vec![prop_fwd.clone()], None, 30), // 4th same-dir -> reject (>3)
+            mk(5, &["curve:d"], vec![prop_fwd.clone()], None, 30), // 4th same-dir -> accept
+            mk(6, &["bal:e"], vec![prop_fwd.clone()], None, 28),   // 5th same-dir -> accept
+            mk(7, &["ekubo:f"], vec![prop_fwd.clone()], None, 26), // 6th same-dir -> accept
+            mk(8, &["mave:g"], vec![prop_fwd.clone()], None, 24),  // 7th same-dir -> accept
+            mk(9, &["fluid:h"], vec![prop_fwd.clone()], None, 22), // 8th same-dir -> reject (>7)
         ];
         let sel = select_disjoint_weth_cycles(true, true, true, &cands, Some(0))
-            .expect("3-cycle same-dir PropAMM pack");
+            .expect("7-cycle same-dir PropAMM pack");
         let idxs: Vec<i64> = sel.iter().map(|c| c.cycle_index).collect();
-        assert_eq!(idxs, vec![0, 3, 4]);
+        assert_eq!(idxs, vec![0, 3, 4, 5, 6, 7, 8]);
         assert_eq!(sel.len(), MAX_SHARED_PROP_AMM_PACK);
 
         // Cumulative shared flashloan borrow cap: 60 + 40 = 100 PASS; + 10 = 110 > 100 REJECT!

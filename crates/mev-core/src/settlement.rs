@@ -1929,7 +1929,7 @@ impl SettlementAndPacker {
                 let mut last_reject_reason: Option<String> = None;
 
                 enum PackStepOutcome {
-                    Accepted(Vec<PackableCycleCandidate>, SettledWaveResult),
+                    Accepted(Vec<PackableCycleCandidate>, Box<SettledWaveResult>),
                     Cancelled(String),
                     StaleTip,
                     NoRevmBackend,
@@ -2238,7 +2238,7 @@ impl SettlementAndPacker {
                             .unwrap_or(primary_cand.amount_in_raw);
                     Ok(PackStepOutcome::Accepted(
                         trial_selected,
-                        SettledWaveResult {
+                        Box::new(SettledWaveResult {
                             kind: WaveSettlementWinnerKind::PackedMultiCycle0x16,
                             economics,
                             optimal_amount_in_raw: packed_amount_in_raw,
@@ -2258,7 +2258,7 @@ impl SettlementAndPacker {
                             ),
                             chunk_count: None,
                             scale_down_bps: None,
-                        },
+                        }),
                     ))
                 };
 
@@ -2272,7 +2272,7 @@ impl SettlementAndPacker {
                     )? {
                         PackStepOutcome::Accepted(new_pack, winner) => {
                             accepted_pack = new_pack;
-                            best_packed_winner = Some(winner);
+                            best_packed_winner = Some(*winner);
                         }
                         PackStepOutcome::Cancelled(reason) => {
                             return Ok(WaveSettlementOutcome {
@@ -2345,7 +2345,7 @@ impl SettlementAndPacker {
                                                             winner,
                                                         ) => {
                                                             accepted_pack = new_pack;
-                                                            best_packed_winner = Some(winner);
+                                                            best_packed_winner = Some(*winner);
                                                         }
                                                         PackStepOutcome::Cancelled(c_reason) => {
                                                             return Ok(WaveSettlementOutcome {

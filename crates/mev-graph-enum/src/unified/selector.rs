@@ -28,9 +28,10 @@ pub use crate::closure::{
 };
 pub use crate::econ_rules::estimate_cycle_two_sided_capacity_weth;
 use crate::econ_rules::{
-    bucket_and_rank_enumerated_cycles, post_process_r3a_seats, prepare_r3a_seat_selection,
-    EdgeTopologyIndex, EnumeratedCycleCandidate, FinalizedR3aSeats, R3aSeatPrepInput,
-    RankedCycleCandidate, SeatFilterReason, TokenMarkRate,
+    bucket_and_rank_enumerated_cycles, post_process_r3a_seats,
+    prepare_r3a_seat_selection_with_maker_buckets, EdgeTopologyIndex, EnumeratedCycleCandidate,
+    FinalizedR3aSeats, MakerBucketSeatConfig, R3aSeatPrepInput, RankedCycleCandidate,
+    SeatFilterReason, TokenMarkRate,
 };
 
 use super::kernel::UnifiedEnumCycle;
@@ -127,10 +128,23 @@ impl UnifiedSeatSelector {
     /// incumbents post-dedup, and selects up to `max_cycles` (28) R3a seats strictly by pure
     /// spread + pure short-hop floors under `D1-F` (ZERO capacity or depth ranking!).
     pub fn select(req: &UnifiedSeatSelectionRequest<'_>) -> UnifiedSeatSelectionResult {
-        Self::select_with_pure_hop_floors(
+        Self::select_with_maker_buckets(req, None)
+    }
+
+    /// Same unified `D1-F` 28-seat selection with optional `maker_buckets` (3-bucket
+    /// single-maker / cross-maker reliability-weighted quotas via
+    /// [`prepare_r3a_seat_selection_with_maker_buckets`]; `None` is bit-identical to [`Self::select`]).
+    pub fn select_with_maker_buckets(
+        req: &UnifiedSeatSelectionRequest<'_>,
+        maker_buckets: Option<&MakerBucketSeatConfig<'_>>,
+    ) -> UnifiedSeatSelectionResult {
+        Self::select_with_pure_hop_floors_and_pool_caps_and_maker_buckets(
             req,
             default_pure_two_hop_floor(req.max_cycles),
             default_pure_three_hop_floor(req.max_cycles),
+            Some(MAX_3HOP_SEATS_PER_POOL_PAIR),
+            Some(MAX_2HOP_SEATS_PER_POOL),
+            maker_buckets,
         )
     }
 
@@ -184,6 +198,24 @@ impl UnifiedSeatSelector {
         max_3hop_seats_per_pool_pair: Option<usize>,
         max_2hop_seats_per_pool: Option<usize>,
     ) -> UnifiedSeatSelectionResult {
+        Self::select_with_pure_hop_floors_and_pool_caps_and_maker_buckets(
+            req,
+            two_hop_floor,
+            three_hop_floor,
+            max_3hop_seats_per_pool_pair,
+            max_2hop_seats_per_pool,
+            None,
+        )
+    }
+
+    fn select_with_pure_hop_floors_and_pool_caps_and_maker_buckets(
+        req: &UnifiedSeatSelectionRequest<'_>,
+        two_hop_floor: usize,
+        three_hop_floor: usize,
+        max_3hop_seats_per_pool_pair: Option<usize>,
+        max_2hop_seats_per_pool: Option<usize>,
+        maker_buckets: Option<&MakerBucketSeatConfig<'_>>,
+    ) -> UnifiedSeatSelectionResult {
         // D1-F: retired compatibility flag unconditionally ignored (ZERO effect).
         let _ = req.use_two_sided_capacity;
 
@@ -199,23 +231,26 @@ impl UnifiedSeatSelector {
         };
         let ranked_candidates = bucket_and_rank_enumerated_cycles(raw_cycles, scan_cap);
 
-        let prep = prepare_r3a_seat_selection(&R3aSeatPrepInput {
-            ranked_candidates: &ranked_candidates,
-            pre_filter_reasons: &[],
-            index: req.index,
-            active_quotes: req.active_quotes,
-            base_quotes: req.base_quotes,
-            token_marks: req.token_marks,
-            weth_address: req.weth_address,
-            disabled_edge_ids: req.disabled_edge_ids,
-            rejected_pool_instance_keys: req.rejected_pool_instance_keys,
-            touched_instance_keys: req.touched_instance_keys,
-            incumbent_route_edge_ids: req.incumbent_route_edge_ids,
-            max_cycles: req.max_cycles,
-            distinct_scan_cap: req.distinct_scan_cap,
-            multi_cycle_packing_enabled: req.multi_cycle_packing_enabled,
-            requested_fine_top_k: req.requested_fine_top_k,
-        });
+        let prep = prepare_r3a_seat_selection_with_maker_buckets(
+            &R3aSeatPrepInput {
+                ranked_candidates: &ranked_candidates,
+                pre_filter_reasons: &[],
+                index: req.index,
+                active_quotes: req.active_quotes,
+                base_quotes: req.base_quotes,
+                token_marks: req.token_marks,
+                weth_address: req.weth_address,
+                disabled_edge_ids: req.disabled_edge_ids,
+                rejected_pool_instance_keys: req.rejected_pool_instance_keys,
+                touched_instance_keys: req.touched_instance_keys,
+                incumbent_route_edge_ids: req.incumbent_route_edge_ids,
+                max_cycles: req.max_cycles,
+                distinct_scan_cap: req.distinct_scan_cap,
+                multi_cycle_packing_enabled: req.multi_cycle_packing_enabled,
+                requested_fine_top_k: req.requested_fine_top_k,
+            },
+            maker_buckets,
+        );
 
         let zero_cap = BigUint::from(0u32);
         let seat_inputs: Vec<R3aSeatCandidateInput> = prep

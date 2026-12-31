@@ -2478,7 +2478,7 @@ fn fact_gate_6_claim_sizing_unity_block_snapshot_p0_19_compile_plan_and_settle(
 
 #[test]
 fn fact_gate_8_u2_0x16_multi_cycle_packing_upgrade_real_revm_all_guards() -> Result<(), String> {
-    assert_eq!(MAX_SHARED_PROP_AMM_PACK, 3);
+    assert_eq!(MAX_SHARED_PROP_AMM_PACK, 7);
     let clock = VirtualClock::new(1_798_217_700_000);
 
     // 4 disjoint public pools + 1 shared PropAMM pool + Curve metapool/3pool + shared read-only oracle
@@ -2660,41 +2660,42 @@ fn fact_gate_8_u2_0x16_multi_cycle_packing_upgrade_real_revm_all_guards() -> Res
         clock.now_unix_ms(),
     );
 
-    // Case 2 + 3 + 4 + 5 + 8: Real BotVM v5 REVM 3-cycle same-direction shared PropAMM packing!
+    // Case 2 + 3 + 4 + 5 + 8: Real BotVM v5 REVM 4-cycle same-direction shared PropAMM packing
+    // (under r001 `MAX_SHARED_PROP_AMM_PACK = 7`)!
     // Candidates include:
     // - cyc 0: pub-1 + prop-p-fwd (0.045 WETH) [PRIMARY]
     // - cyc 1: pub-1 + prop-p-fwd (0.044 WETH) -> SHARED PUBLIC POOL -> REJECTED!
     // - cyc 2: pub-2 + prop-p-rev (0.043 WETH) -> OPPOSITE PROP-AMM DIR -> REJECTED!
     // - cyc 3: pub-2 + prop-p-fwd (0.035 WETH) -> 2nd SAME-DIR PROP-AMM -> ACCEPTED!
     // - cyc 4: pub-3 + prop-p-fwd (0.025 WETH) -> 3rd SAME-DIR PROP-AMM -> ACCEPTED!
-    // - cyc 5: pub-4 + prop-p-fwd (0.020 WETH) -> 4th SAME-DIR PROP-AMM (> 3) -> REJECTED!
+    // - cyc 5: pub-4 + prop-p-fwd (0.020 WETH) -> 4th SAME-DIR PROP-AMM (<= 7) -> ACCEPTED!
     let cands_3cycle = vec![
         mk_settle_cand(0, vec!["pub-1", "prop-p-fwd"], &r_pub1, p1, cd1.clone(), deps_of("maker-p", 5, mock_pub_1, 1), None),
         mk_settle_cand(1, vec!["pub-1", "prop-p-fwd"], &r_pub1, U256::from(44_000_000_000_000_000u128), cd1.clone(), deps_of("maker-bad-pub", 9, mock_pub_1, 1), None),
         mk_settle_cand(2, vec!["pub-2", "prop-p-rev"], &r_opp, U256::from(43_000_000_000_000_000u128), cd2.clone(), deps_of("maker-bad-opp", 9, mock_pub_2, 2), None),
         mk_settle_cand(3, vec!["pub-2", "prop-p-fwd"], &r_pub2, p2, cd2.clone(), deps_of("maker-p", 5, mock_pub_2, 2), None),
         mk_settle_cand(4, vec!["pub-3", "prop-p-fwd"], &r_pub3, p3, cd3.clone(), deps_of("maker-p", 5, mock_pub_3, 0), None),
-        mk_settle_cand(5, vec!["pub-4", "prop-p-fwd"], &r_pub4, p4, cd4.clone(), deps_of("maker-bad-4th", 9, mock_pub_4, 4), None),
+        mk_settle_cand(5, vec!["pub-4", "prop-p-fwd"], &r_pub4, p4, cd4.clone(), deps_of("maker-p", 5, mock_pub_4, 4), None),
     ];
 
     let out_3 = packer.settle_and_pack_wave(Some(revm.as_ref()), &ctx_10g, &cands_3cycle, &clock)?;
     assert!(out_3.packed_attempted && out_3.packed_revm_verified);
-    let win_3 = out_3.winner.ok_or("expected 3-cycle packed winner")?;
+    let win_3 = out_3.winner.ok_or("expected 4-cycle packed winner")?;
     assert_eq!(win_3.kind, WaveSettlementWinnerKind::PackedMultiCycle0x16);
     assert_eq!(
         win_3.selected_cycle_indices,
-        vec![0, 3, 4],
-        "must pack exact 3 same-direction PropAMM cycles and reject shared-public, opposite-dir, and 4th cycle!"
+        vec![0, 3, 4, 5],
+        "must pack exact 4 same-direction PropAMM cycles (<= 7) and reject shared-public and opposite-dir cycles!"
     );
-    assert_eq!(win_3.packed_cycle_count, 3);
+    assert_eq!(win_3.packed_cycle_count, 4);
     assert_eq!(win_3.sweep_mode, Some(WethSweepEncodingMode::V5Dynamic0x17));
     assert_eq!(
         win_3.wave_candidate.gross_profit_wei,
-        p1 + p2 + p3,
-        "real BotVM v5 REVM 0x16 must realize exact 0.105 WETH across 3 packed cycles"
+        p1 + p2 + p3 + p4,
+        "real BotVM v5 REVM 0x16 must realize exact 0.125 WETH across 4 packed cycles"
     );
     assert!(win_3.final_sweep_verification.as_ref().is_some_and(|v| v.ok));
-    // Exact P0-02 union: ONLY cycles 0, 3, 4 (with 0-sentinel preserved on mock_pub_3, ZERO leak from rejected 1, 2, 5!)
+    // Exact P0-02 union: ONLY cycles 0, 3, 4, 5 (with 0-sentinel preserved on mock_pub_3, ZERO leak from rejected 1, 2!)
     assert_eq!(
         win_3.wave_candidate.pinned_venue_versions,
         vec![("maker-p".to_string(), 5)]
@@ -2705,6 +2706,7 @@ fn fact_gate_8_u2_0x16_multi_cycle_packing_upgrade_real_revm_all_guards() -> Res
             (format!("{mock_pub_1:#x}"), 1),
             (format!("{mock_pub_2:#x}"), 2),
             (format!("{mock_pub_3:#x}"), 0),
+            (format!("{mock_pub_4:#x}"), 4),
         ]
     );
 
@@ -2819,7 +2821,7 @@ fn fact_gate_8_u2_0x16_multi_cycle_packing_upgrade_real_revm_all_guards() -> Res
             conflict_resources: r_opp.all_public_conflict_resources(),
             prop_amm_legs: r_opp.prop_amm_legs.clone(),
         },
-        // Rank #4 & #5: 2nd & 3rd same-direction PropAMM partners -> MUST be selected!
+        // Rank #4, #5, #6: 2nd, 3rd, & 4th same-direction PropAMM partners (<= MAX_SHARED_PROP_AMM_PACK = 7) -> MUST be selected!
         FineSelectionCandidate {
             index: 4,
             conflict_resources: r_pub2.all_public_conflict_resources(),
@@ -2830,7 +2832,6 @@ fn fact_gate_8_u2_0x16_multi_cycle_packing_upgrade_real_revm_all_guards() -> Res
             conflict_resources: r_pub3.all_public_conflict_resources(),
             prop_amm_legs: r_pub3.prop_amm_legs.clone(),
         },
-        // Rank #6: 4th same-direction PropAMM -> exceeds MAX_SHARED_PROP_AMM_PACK (3) -> NOT selected!
         FineSelectionCandidate {
             index: 6,
             conflict_resources: r_pub4.all_public_conflict_resources(),
@@ -2840,8 +2841,8 @@ fn fact_gate_8_u2_0x16_multi_cycle_packing_upgrade_real_revm_all_guards() -> Res
     let (_, fine_picked) = select_conflict_aware_fine_candidates(&fine_cands, true, None);
     assert_eq!(
         fine_picked,
-        vec![0, 1, 2, 4, 5],
-        "conflict-aware fine selection must pick Top 3 + 2nd/3rd same-dir PropAMM partners and exclude opposite-dir (#3) and 4th same-PropAMM (#6)!"
+        vec![0, 1, 2, 4, 5, 6],
+        "conflict-aware fine selection must pick Top 3 + 2nd/3rd/4th same-dir PropAMM partners (<= 7) and exclude opposite-dir (#3)!"
     );
 
     Ok(())
@@ -4096,8 +4097,8 @@ fn c14_2_pack_still_rejects_same_pair_prop_amm_and_shared_public_pool() -> Resul
         "shared public pool MUST strictly conflict even across distinct Goliath pairs!"
     );
 
-    // 3. Same-pair same-direction PropAMM exceeding MAX_SHARED_PROP_AMM_PACK (=3) MUST reject 4th!
-    let sel_cap3 = select_disjoint_weth_cycles(
+    // 3. Same-pair same-direction PropAMM exceeding MAX_SHARED_PROP_AMM_PACK (=7) MUST reject 8th!
+    let sel_cap = select_disjoint_weth_cycles(
         true,
         true,
         true,
@@ -4106,15 +4107,19 @@ fn c14_2_pack_still_rejects_same_pair_prop_amm_and_shared_public_pool() -> Resul
             mk_pack_cand(1, vec![format!("{pub_2:#x}")], vec![leg_usdt_fwd.clone()], 35),
             mk_pack_cand(2, vec![format!("{pub_3:#x}")], vec![leg_usdt_fwd.clone()], 30),
             mk_pack_cand(3, vec![format!("{pub_4:#x}")], vec![leg_usdt_fwd.clone()], 25),
+            mk_pack_cand(4, vec!["0x1111111111111111111111111111111111110105".into()], vec![leg_usdt_fwd.clone()], 20),
+            mk_pack_cand(5, vec!["0x1111111111111111111111111111111111110106".into()], vec![leg_usdt_fwd.clone()], 18),
+            mk_pack_cand(6, vec!["0x1111111111111111111111111111111111110107".into()], vec![leg_usdt_fwd.clone()], 16),
+            mk_pack_cand(7, vec!["0x1111111111111111111111111111111111110108".into()], vec![leg_usdt_fwd.clone()], 14),
         ],
         Some(0),
     )
-    .ok_or("expected 3-cycle cap")?;
-    assert_eq!(sel_cap3.len(), MAX_SHARED_PROP_AMM_PACK);
+    .ok_or("expected 7-cycle cap")?;
+    assert_eq!(sel_cap.len(), MAX_SHARED_PROP_AMM_PACK);
     assert_eq!(
-        sel_cap3.iter().map(|c| c.cycle_index).collect::<Vec<_>>(),
-        vec![0, 1, 2],
-        "4th same-pair PropAMM cycle MUST be rejected!"
+        sel_cap.iter().map(|c| c.cycle_index).collect::<Vec<_>>(),
+        vec![0, 1, 2, 3, 4, 5, 6],
+        "8th same-pair PropAMM cycle MUST be rejected!"
     );
 
     // 4. Shared non-router write-conflict vault across distinct pairs MUST strictly conflict!

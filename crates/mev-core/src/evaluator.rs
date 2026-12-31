@@ -57,15 +57,10 @@ use mev_contracts::{
     SubmissionContext, WaveChannelKind, WaveDisposition, WaveDispositionKind,
     EXEC_LANE_DEEP_TAIL, EXEC_LANE_FAST_PATH,
 };
-use mev_graph_enum::closure::{
-    default_pure_three_hop_floor, default_pure_two_hop_floor, select_r3a_seats, R3aFilterReason,
-    R3aSeatCandidateInput, R3aSeatSelectionConfig,
-};
+use mev_graph_enum::closure::{default_pure_three_hop_floor, default_pure_two_hop_floor};
 use mev_graph_enum::econ_rules::{
-    bucket_and_rank_enumerated_cycles, collect_cycle_pack_resources, post_process_r3a_seats,
-    prepare_r3a_seat_selection_with_maker_buckets, EdgeQuote, EnumeratedCycleCandidate,
-    MakerBucketSeatConfig, PreparedSeatCandidate, PropAmmLegUsage, R3aSeatPrepInput,
-    SeatFilterReason, TokenMarkRate,
+    collect_cycle_pack_resources, EdgeQuote, MakerBucketSeatConfig, PreparedSeatCandidate,
+    PropAmmLegUsage, TokenMarkRate,
 };
 use mev_graph_enum::{
     FrameOverlayInput, FrameSlotOverlayInput, SlotQuote, UnifiedEnumCycle, UnifiedEnumKernel,
@@ -7250,7 +7245,8 @@ impl UnifiedOpportunityEvaluator {
         // (`frame_val != head_pre_val`) before truncating to `MAKER_RELIABILITY_MAX_PROBES_PER_MAKER`.
         // Makers whose frame only contains unchanged static slots are skipped (never false-demoted!).
         const MAKER_RELIABILITY_PREFILTER_CANDIDATES: usize = 32;
-        let mut selected_by_maker: Vec<(MakerReliabilityKey, Vec<(Address, U256, U256)>)> =
+        type MakerProbeCandidates = Vec<(MakerReliabilityKey, Vec<(Address, U256, U256)>)>;
+        let mut selected_by_maker: MakerProbeCandidates =
             Vec::with_capacity(unrecorded_indices.len());
         let mut unique_slots_set: BTreeSet<(Address, U256)> = BTreeSet::new();
         for cand_idx in unrecorded_indices {
@@ -11213,36 +11209,6 @@ impl FrameMakerMaskContext {
     }
 }
 
-#[inline]
-fn to_closure_filter_reason_eval(r: SeatFilterReason) -> R3aFilterReason {
-    match r {
-        SeatFilterReason::ScanCap => R3aFilterReason::ScanCap,
-        SeatFilterReason::DuplicatePoolSet => R3aFilterReason::DuplicatePoolSet,
-        SeatFilterReason::RejectCachePool => R3aFilterReason::RejectCachePool,
-        SeatFilterReason::RejectCacheOverlayWatermark => {
-            R3aFilterReason::RejectCacheOverlayWatermark
-        }
-        SeatFilterReason::RejectCacheRoute => R3aFilterReason::RejectCacheRoute,
-        SeatFilterReason::SeatCap => R3aFilterReason::SeatCap,
-        SeatFilterReason::DeadlineExpired => R3aFilterReason::DeadlineExpired,
-    }
-}
-
-#[inline]
-fn from_closure_filter_reason_eval(r: R3aFilterReason) -> SeatFilterReason {
-    match r {
-        R3aFilterReason::ScanCap => SeatFilterReason::ScanCap,
-        R3aFilterReason::DuplicatePoolSet => SeatFilterReason::DuplicatePoolSet,
-        R3aFilterReason::RejectCachePool => SeatFilterReason::RejectCachePool,
-        R3aFilterReason::RejectCacheOverlayWatermark => {
-            SeatFilterReason::RejectCacheOverlayWatermark
-        }
-        R3aFilterReason::RejectCacheRoute => SeatFilterReason::RejectCacheRoute,
-        R3aFilterReason::SeatCap => SeatFilterReason::SeatCap,
-        R3aFilterReason::DeadlineExpired => SeatFilterReason::DeadlineExpired,
-    }
-}
-
 /// Stamps `winner.chunk_count` from `chunk_counts_by_ci` for single or packed winners containing
 /// chunk-upgraded cycles.
 #[inline]
@@ -11368,48 +11334,13 @@ impl UnifiedOpportunityEvaluator {
         incumbent_route_edge_ids: Option<&[String]>,
         maker_ctx: Option<&FrameMakerMaskContext>,
     ) -> UnifiedSeatSelectionResult {
-        let Some(mctx) = maker_ctx.filter(|m| !m.edge_maker_mask.is_empty()) else {
-            return UnifiedSeatSelector::select(&UnifiedSeatSelectionRequest {
-                cycles,
-                index: table.topology_index(),
-                active_quotes: active_quote_map,
-                base_quotes: table.base_quotes(),
-                token_marks: table.base_marks(),
-                extra_marks: frame_extra_marks,
-                weth_address: self.config.weth_address,
-                disabled_edge_ids: effective_disabled,
-                rejected_pool_instance_keys,
-                touched_instance_keys,
-                incumbent_route_edge_ids,
-                max_cycles: self.config.max_seats,
-                distinct_scan_cap: self.config.scan_cap,
-                multi_cycle_packing_enabled: self.config.multi_cycle_packing_enabled,
-                requested_fine_top_k: None,
-                use_two_sided_capacity: false,
-            });
-        };
-
-        let raw_cycles: Vec<EnumeratedCycleCandidate> = cycles
-            .iter()
-            .map(UnifiedEnumCycle::to_enumerated_candidate)
-            .collect();
-        let scan_cap = if self.config.scan_cap == 0 {
-            DEFAULT_UNIFIED_SCAN_CAP
-        } else {
-            self.config.scan_cap
-        };
-        let ranked_candidates = bucket_and_rank_enumerated_cycles(raw_cycles, scan_cap);
-        let maker_cfg = MakerBucketSeatConfig {
-            edge_maker_mask: &mctx.edge_maker_mask,
-            maker_reliability_bps: &mctx.maker_reliability_bps,
-        };
-        let prep_input = R3aSeatPrepInput {
-            ranked_candidates: &ranked_candidates,
-            pre_filter_reasons: &[],
+        let req = UnifiedSeatSelectionRequest {
+            cycles,
             index: table.topology_index(),
             active_quotes: active_quote_map,
             base_quotes: table.base_quotes(),
             token_marks: table.base_marks(),
+            extra_marks: frame_extra_marks,
             weth_address: self.config.weth_address,
             disabled_edge_ids: effective_disabled,
             rejected_pool_instance_keys,
@@ -11419,68 +11350,15 @@ impl UnifiedOpportunityEvaluator {
             distinct_scan_cap: self.config.scan_cap,
             multi_cycle_packing_enabled: self.config.multi_cycle_packing_enabled,
             requested_fine_top_k: None,
+            use_two_sided_capacity: false,
         };
-        let prep = prepare_r3a_seat_selection_with_maker_buckets(&prep_input, Some(&maker_cfg));
-
-        let zero_cap = BigUint::from(0u32);
-        let seat_inputs: Vec<R3aSeatCandidateInput> = prep
-            .candidates
-            .iter()
-            .map(|c| R3aSeatCandidateInput {
-                edge_ids: c.edge_ids.clone(),
-                pool_set_key: c.pool_set_key.clone(),
-                spread_bps: c.spread_bps,
-                capacity_weth: zero_cap.clone(),
-                pre_filter_reason: c.pre_filter_reason.map(to_closure_filter_reason_eval),
-            })
-            .collect();
-        let synth = prep
-            .synthesized_incumbent
-            .as_ref()
-            .map(|c| R3aSeatCandidateInput {
-                edge_ids: c.edge_ids.clone(),
-                pool_set_key: c.pool_set_key.clone(),
-                spread_bps: c.spread_bps,
-                capacity_weth: zero_cap.clone(),
-                pre_filter_reason: None,
+        let maker_cfg = maker_ctx
+            .filter(|m| !m.edge_maker_mask.is_empty())
+            .map(|mctx| MakerBucketSeatConfig {
+                edge_maker_mask: &mctx.edge_maker_mask,
+                maker_reliability_bps: &mctx.maker_reliability_bps,
             });
-        let seat_out = select_r3a_seats(
-            &seat_inputs,
-            &R3aSeatSelectionConfig {
-                max_cycles: prep.max_cycles,
-                distinct_scan_cap: prep.distinct_scan_cap,
-                has_capacity: false,
-                incumbent_route_keys: prep.incumbent_route_keys.clone(),
-                synthesized_incumbent: synth,
-            },
-        );
-        let mapped_reasons: Vec<Option<SeatFilterReason>> = seat_out
-            .filter_reasons
-            .iter()
-            .map(|r| r.map(from_closure_filter_reason_eval))
-            .collect();
-        let finalized = post_process_r3a_seats(&prep, &seat_out.selected_indices, &mapped_reasons);
-        let recorded_facts: Vec<RecordedEnumCandidateFact> = finalized
-            .enum_candidate_facts
-            .iter()
-            .map(|f| RecordedEnumCandidateFact {
-                edge_ids: f.edge_ids.clone(),
-                hops: f.hops as u64,
-                in_bucket_rank: f.in_bucket_rank as u64,
-                merged_rank: f.merged_rank as u64,
-                spread_bps: f.spread_bps,
-                selected: f.selected,
-                filter_reason: f.filter_reason.map(|r| r.as_str().to_string()),
-            })
-            .collect();
-
-        UnifiedSeatSelectionResult {
-            ranked_candidates,
-            finalized,
-            recorded_facts,
-            distinct_pool_count: seat_out.distinct_pool_count,
-            incumbent_explicitly_invalidated: prep.incumbent_explicitly_invalidated,
-        }
+        UnifiedSeatSelector::select_with_maker_buckets(&req, maker_cfg.as_ref())
     }
 
     /// Returns the continuous Laplace-smoothed on-chain landing probability in basis points
@@ -34870,8 +34748,14 @@ mod tests {
             }),
             meta_by_edge_id,
             program_bindings: BTreeMap::new(),
+            learned_program_bindings: RwLock::new(HashMap::new()),
+            compiled_program_keys: RwLock::new(HashMap::new()),
             block_context: RwLock::new((0, B256::ZERO, 1)),
             compiled_cache: RwLock::new(compiled_cache),
+            static_bound_hits: AtomicUsize::new(0),
+            learned_bound_hits: AtomicUsize::new(0),
+            compiled_ok: AtomicUsize::new(0),
+            compile_failures_by_selector: RwLock::new(BTreeMap::new()),
         })
     }
 

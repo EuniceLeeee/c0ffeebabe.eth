@@ -22538,7 +22538,8 @@ mod tests {
         let selected_edges: Vec<&Vec<String>> = out
             .selected_indices
             .iter()
-            .filter_map(|&idx| (idx >= 0).then(|| &prep.candidates[idx as usize].edge_ids))
+            .filter(|&&idx| idx >= 0)
+            .map(|&idx| &prep.candidates[idx as usize].edge_ids)
             .collect();
         for i in 0..7usize {
             assert!(

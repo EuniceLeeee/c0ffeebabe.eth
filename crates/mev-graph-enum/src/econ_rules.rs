@@ -4805,9 +4805,9 @@ mod tests {
             assert!(found, "pure Goliath public pool {pool} (#{i}) MUST enter 28 seats!");
         }
         // First 7 seats are all 7 distinct Goliath public pools (Pass A1 ahead of overlapping 3-hops!).
-        for i in 0..7usize {
-            assert_eq!(finalized.selected_seats[i].edge_ids.len(), 2);
-            assert_eq!(finalized.selected_seats[i].edge_ids[0], "e_goliath_leg");
+        for seat in finalized.selected_seats.iter().take(7) {
+            assert_eq!(seat.edge_ids.len(), 2);
+            assert_eq!(seat.edge_ids[0], "e_goliath_leg");
         }
 
         // 2) Pure ElZorro `1713` (Bucket B) MUST enter 28 seats!
