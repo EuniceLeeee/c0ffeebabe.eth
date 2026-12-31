@@ -6767,10 +6767,17 @@ impl ProductionL0EdgeQuoter {
             .collect()
     }
 
-    /// Runs the 2-point follow-up conservative L0 probe (Point B = `3x`, `ts + 1`,
-    /// `keccak256(prevrandao || 1u8)`; Point C = `17x`, `ts + 2`,
-    /// `keccak256(prevrandao || 2u8)`) strictly for admitted edges that touched env-sensitive
-    /// opcodes (`C13-2`, ZERO protocol/hook blacklists).
+    /// Runs the 2-point follow-up conservative L0 probe (Point B = `ts + 1`,
+    /// `keccak256(prevrandao || 1u8)`; Point C = `ts + 2`, `keccak256(prevrandao || 2u8)`)
+    /// strictly for admitted edges that touched env-sensitive opcodes (`C13-2`, ZERO
+    /// protocol/hook blacklists).
+    ///
+    /// Plain Uniswap V2 pairs (`0x022c0d9f`) only trigger `env_sensitive_code_touched` falsely
+    /// due to ASCII `'D'` (`0x44`) in Solidity 0.5's `"INSUFFICIENT_LIQUIDITY[_BURNED]"` revert
+    /// string, so they are reprobed at `1x` (`cand.base_amount_in`) to preserve exact spot quotes
+    /// without artificial `3x`/`17x` trade-size price-impact slippage while still catching real
+    /// `ts + 1`/`ts + 2` env skims or reverts. All other `env_sensitive_code_touched` contracts
+    /// (such as `0x48c89491` hooked UniV4 pools) retain conservative `3x`/`17x` multi-point sizing.
     #[allow(clippy::too_many_arguments)]
     fn run_env_sensitive_multipoint_reprobe(
         &self,
@@ -6809,7 +6816,7 @@ impl ProductionL0EdgeQuoter {
             }));
         };
 
-        // --- Point B: 3x input, timestamp + 1, prevrandao = keccak256(base || 1u8) ---
+        // --- Point B: 1x (0x022c0d9f V2 pair) or 3x input, timestamp + 1, prevrandao = keccak256(base || 1u8) ---
         let mut target_env_b = target_env.clone();
         target_env_b.timestamp = target_env.timestamp.saturating_add(1);
         target_env_b.prevrandao = Some(derive_env_probe_prevrandao(base_prevrandao, 1));
@@ -6820,7 +6827,14 @@ impl ProductionL0EdgeQuoter {
 
         for cand in candidates {
             let req = &reqs[cand.req_idx];
-            let amount_in_b = cand.base_amount_in.saturating_mul(U256::from(3u64));
+            let is_v2_pair_swap = leg_session
+                .edge_meta(&req.edge_id)
+                .is_some_and(|m| m.selector.eq_ignore_ascii_case("0x022c0d9f"));
+            let amount_in_b = if is_v2_pair_swap {
+                cand.base_amount_in
+            } else {
+                cand.base_amount_in.saturating_mul(U256::from(3u64))
+            };
             let Some(leg) = leg_session.compile_execution_leg(&req.edge_id, executor_hex, None)
             else {
                 reject_edge(results, cand.req_idx, cand.base_amount_in, cand.base_gas_used);
@@ -6912,7 +6926,7 @@ impl ProductionL0EdgeQuoter {
             return Ok(());
         }
 
-        // --- Point C: 17x input, timestamp + 2, prevrandao = keccak256(base || 2u8) ---
+        // --- Point C: 1x (0x022c0d9f V2 pair) or 17x input, timestamp + 2, prevrandao = keccak256(base || 2u8) ---
         let mut target_env_c = target_env.clone();
         target_env_c.timestamp = target_env.timestamp.saturating_add(2);
         target_env_c.prevrandao = Some(derive_env_probe_prevrandao(base_prevrandao, 2));
@@ -6924,7 +6938,14 @@ impl ProductionL0EdgeQuoter {
 
         for (cand, amount_in_b, out_b, gas_b) in survivors_b {
             let req = &reqs[cand.req_idx];
-            let amount_in_c = cand.base_amount_in.saturating_mul(U256::from(17u64));
+            let is_v2_pair_swap = leg_session
+                .edge_meta(&req.edge_id)
+                .is_some_and(|m| m.selector.eq_ignore_ascii_case("0x022c0d9f"));
+            let amount_in_c = if is_v2_pair_swap {
+                cand.base_amount_in
+            } else {
+                cand.base_amount_in.saturating_mul(U256::from(17u64))
+            };
             let Some(leg) = leg_session.compile_execution_leg(&req.edge_id, executor_hex, None)
             else {
                 reject_edge(
@@ -22840,6 +22861,391 @@ mod tests {
             snap102.quote_overlay.edge_gas_used(&eid),
             None,
             "removed/failed edge MUST clear stale gas_used from ShardedQuoteMap"
+        );
+    }
+
+    #[test]
+    fn r1v2_a_concave_xyk_env_sensitive_pool_preserves_exact_1x_quote_and_still_catches_traps() {
+        use mev_revm::state_db::{
+            decode_compact_bytecode, encode_compact_bytecode, RethAccount,
+        };
+
+        let venues_dir = selector_native_venues_dir();
+        let catalog = Arc::new(
+            SelectorNativeCatalog::load_from_dir(&venues_dir)
+                .expect("load selector-native catalog"),
+        );
+        let weth = WETH_ADDRESS;
+        let usdc: Address = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"
+            .parse()
+            .expect("usdc");
+        let exec: Address = "0xC02FC3e648d963F146f60bcEb3C5A5488EB333e9"
+            .parse()
+            .expect("exec");
+
+        let mut base_rt = (*build_synthetic_ready_runtime_with_propamm_and_claims(&venues_dir)).clone();
+        let propamm_edge_id = "edge:propamm:0x9908fc8b:weth-usdc".to_string();
+        let v2_edge_id = "edge:v2pair:0x022c0d9f:weth-usdc".to_string();
+        let v2_pool = Address::repeat_byte(0x12);
+        let mut v2_meta = base_rt.topology.edge_meta[0].clone();
+        v2_meta.edge_id = v2_edge_id.clone();
+        v2_meta.selector = "0x022c0d9f".to_string();
+        v2_meta.adapter_id = "selector-native-0x022c0d9f".to_string();
+        v2_meta.pool_address = v2_pool;
+        v2_meta.instance_key = format!("0x022c0d9f:{v2_pool:#x}:{weth:#x}:{usdc:#x}");
+        v2_meta.state_resource_key = format!("{v2_pool:#x}");
+        v2_meta.resources = vec![format!("{v2_pool:#x}")];
+        v2_meta.conflict_key = format!("{v2_pool:#x}");
+        v2_meta.conflict_resources = vec![format!("{v2_pool:#x}")];
+        v2_meta.is_standby = false;
+        base_rt.topology.edge_meta.push(v2_meta);
+        base_rt.topology.program_bindings.insert(
+            v2_edge_id.clone(),
+            mev_core::ready::ProgramBindingEntry {
+                selector: "0x022c0d9f".to_string(),
+                program_key: "parameters:v2-swap".to_string(),
+                program_id: Some("v2-swap".to_string()),
+            },
+        );
+        let ready_rt = Arc::new(base_rt);
+
+        let parent_num = 26_747_435u64;
+        let parent_ts = 1_798_600_000u64;
+        let parent_hdr = BlockHeaderSummary {
+            number: parent_num,
+            hash: B256::repeat_byte(0x75),
+            parent_hash: B256::repeat_byte(0x74),
+            timestamp_sec: parent_ts,
+            base_fee_per_gas_wei: 1_000_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            slot: None,
+        };
+        let target_ts = parent_ts;
+
+        // Minimal ERC-20 `balanceOf(address)` -> `SLOAD(holder)`.
+        let erc20_code: Vec<u8> = vec![
+            0x60, 0x00, 0x35, 0x60, 0xe0, 0x1c, 0x63, 0x70, 0xa0, 0x82, 0x31, 0x14, 0x60, 0x1a,
+            0x57, 0x60, 0x24, 0x35, 0x60, 0x04, 0x35, 0x55, 0x00, 0x00, 0x00, 0x00, 0x5b, 0x60,
+            0x04, 0x35, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+
+        let build_exec_calling_pool = |pool_target: Address| -> Vec<u8> {
+            let recorder = l0_single_leg_recorder_address(exec);
+            let rec_sel = keccak256(b"record(uint256,uint256,uint256,uint256)");
+            let mut c: Vec<u8> = Vec::new();
+            let mut revert_patches: Vec<usize> = Vec::new();
+
+            c.extend_from_slice(&[
+                0x5f, 0x35, 0x60, 0xe0, 0x1c, 0x63, 0x09, 0xc5, 0xea, 0xbe, 0x14, 0x15,
+            ]);
+            revert_patches.push(c.len());
+            c.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+
+            c.extend_from_slice(&[0x63, 0x70, 0xa0, 0x82, 0x31, 0x60, 0xe0, 0x1b, 0x5f, 0x52]);
+            c.extend_from_slice(&[0x30, 0x60, 0x04, 0x52]);
+            c.extend_from_slice(&[0x60, 0x20, 0x60, 0x40, 0x60, 0x24, 0x5f, 0x73]);
+            c.extend_from_slice(weth.as_slice());
+            c.extend_from_slice(&[0x5a, 0xfa, 0x15]);
+            revert_patches.push(c.len());
+            c.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+
+            c.extend_from_slice(&[0x60, 0x40, 0x51, 0x15]);
+            revert_patches.push(c.len());
+            c.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+
+            c.extend_from_slice(&[0x60, 0x20, 0x60, 0x80, 0x60, 0x20, 0x60, 0x40, 0x5f, 0x73]);
+            c.extend_from_slice(pool_target.as_slice());
+            c.extend_from_slice(&[0x5a, 0xf1, 0x15]);
+            revert_patches.push(c.len());
+            c.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+
+            c.push(0x63);
+            c.extend_from_slice(&rec_sel.as_slice()[0..4]);
+            c.extend_from_slice(&[0x60, 0xe0, 0x1b, 0x61, 0x01, 0x00, 0x52]);
+            c.extend_from_slice(&[0x60, 0x40, 0x51, 0x61, 0x01, 0x04, 0x52]);
+            c.extend_from_slice(&[0x5f, 0x61, 0x01, 0x24, 0x52]);
+            c.extend_from_slice(&[0x5f, 0x61, 0x01, 0x44, 0x52]);
+            c.extend_from_slice(&[0x60, 0x80, 0x51, 0x61, 0x01, 0x64, 0x52]);
+
+            c.extend_from_slice(&[0x5f, 0x5f, 0x60, 0x84, 0x61, 0x01, 0x00, 0x5f, 0x73]);
+            c.extend_from_slice(recorder.as_slice());
+            c.extend_from_slice(&[0x5a, 0xf1, 0x15]);
+            revert_patches.push(c.len());
+            c.extend_from_slice(&[0x61, 0x00, 0x00, 0x57, 0x00]);
+
+            let rev_dest = c.len() as u16;
+            c.extend_from_slice(&[0x5b, 0x5f, 0x5f, 0xfd]);
+            for pos in revert_patches {
+                c[pos + 1] = (rev_dest >> 8) as u8;
+                c[pos + 2] = (rev_dest & 0xff) as u8;
+            }
+            c
+        };
+
+        #[derive(Clone, Copy)]
+        enum ConcaveEnvMode {
+            Clean,
+            Skim5PctOnB,
+            RevertOnB,
+        }
+
+        // Concave constant-product (`x * y = k`, `out = floor((dx * r_out) / (r_in + dx))`) pool
+        // touching `PREVRANDAO != 0` so `env_sensitive_code_touched == true`.
+        let r_in = U256::from(1_000_000_000_000_000_000u128);
+        let r_out = U256::from(1_000_000_000_000_000_000u128);
+        let build_concave_xyk_env_pool = |mode: ConcaveEnvMode| -> Vec<u8> {
+            let mut c: Vec<u8> = Vec::new();
+            let mut rev_patches: Vec<usize> = Vec::new();
+
+            // PREVRANDAO != 0 -> forces `env_sensitive_code_touched == true`
+            c.extend_from_slice(&[0x44, 0x15]);
+            rev_patches.push(c.len());
+            c.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+
+            // Denominator: r_in + dx
+            c.push(0x7f);
+            c.extend_from_slice(&r_in.to_be_bytes::<32>());
+            c.extend_from_slice(&[0x5f, 0x35, 0x01]);
+            // Numerator: dx * r_out
+            c.push(0x7f);
+            c.extend_from_slice(&r_out.to_be_bytes::<32>());
+            c.extend_from_slice(&[0x5f, 0x35, 0x02]);
+            // Stack: [out] = [(dx * r_out) / (r_in + dx)]
+            c.push(0x04);
+
+            match mode {
+                ConcaveEnvMode::Clean => {
+                    c.extend_from_slice(&[0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
+                }
+                ConcaveEnvMode::RevertOnB => {
+                    c.push(0x7f);
+                    c.extend_from_slice(&U256::from(target_ts + 1).to_be_bytes::<32>());
+                    c.extend_from_slice(&[0x42, 0x14]);
+                    rev_patches.push(c.len());
+                    c.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+                    c.extend_from_slice(&[0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
+                }
+                ConcaveEnvMode::Skim5PctOnB => {
+                    c.push(0x7f);
+                    c.extend_from_slice(&U256::from(target_ts + 1).to_be_bytes::<32>());
+                    c.extend_from_slice(&[0x42, 0x14]);
+                    let skim_patch = c.len();
+                    c.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+                    c.extend_from_slice(&[0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
+
+                    let skim_dest = c.len() as u16;
+                    // [out] -> [100, out, 95] -> [100, out * 95] -> [out * 95 / 100]
+                    c.extend_from_slice(&[
+                        0x5b, 0x60, 0x64, 0x90, 0x60, 0x5f, 0x02, 0x04, 0x5f, 0x52, 0x60, 0x20,
+                        0x5f, 0xf3,
+                    ]);
+                    c[skim_patch + 1] = (skim_dest >> 8) as u8;
+                    c[skim_patch + 2] = (skim_dest & 0xff) as u8;
+                }
+            }
+
+            let rev_dest = c.len() as u16;
+            c.extend_from_slice(&[0x5b, 0x5f, 0x5f, 0xfd]);
+            for pos in rev_patches {
+                c[pos + 1] = (rev_dest >> 8) as u8;
+                c[pos + 2] = (rev_dest & 0xff) as u8;
+            }
+            c
+        };
+
+        let amount_in = U256::from(20_000_000_000_000_000u128);
+        let expected_1x_out = (amount_in * r_out) / (r_in + amount_in);
+        let poisoned_17x_rate_out =
+            ((amount_in * U256::from(17u64) * r_out) / (r_in + amount_in * U256::from(17u64)))
+                / U256::from(17u64);
+        assert!(
+            poisoned_17x_rate_out < expected_1x_out,
+            "sanity: concave x*y=k MUST have strictly worse 17x marginal rate than 1x spot rate"
+        );
+
+        let run_case = |edge_id: &str, pool_addr: Address, mode: ConcaveEnvMode| {
+            let pool_code = build_concave_xyk_env_pool(mode);
+            let exec_code = build_exec_calling_pool(pool_addr);
+            let exec_hash = keccak256(&exec_code);
+            let pool_hash = keccak256(&pool_code);
+            let erc20_hash = keccak256(&erc20_code);
+            let exec_bc =
+                decode_compact_bytecode(&encode_compact_bytecode(&exec_code)).expect("exec bc");
+            let pool_bc =
+                decode_compact_bytecode(&encode_compact_bytecode(&pool_code)).expect("pool bc");
+            let erc20_bc =
+                decode_compact_bytecode(&encode_compact_bytecode(&erc20_code)).expect("erc20 bc");
+
+            let state_db = Arc::new(StateDb::new_memory_only(StateDbConfig::default()));
+            state_db.seed_verified_block_state(
+                parent_num,
+                parent_hdr.hash,
+                vec![
+                    (
+                        exec,
+                        Some(
+                            RethAccount {
+                                nonce: 1,
+                                balance: U256::ZERO,
+                                code_hash: exec_hash,
+                            }
+                            .to_account_info(),
+                        ),
+                    ),
+                    (
+                        pool_addr,
+                        Some(
+                            RethAccount {
+                                nonce: 1,
+                                balance: U256::ZERO,
+                                code_hash: pool_hash,
+                            }
+                            .to_account_info(),
+                        ),
+                    ),
+                    (
+                        weth,
+                        Some(
+                            RethAccount {
+                                nonce: 1,
+                                balance: U256::ZERO,
+                                code_hash: erc20_hash,
+                            }
+                            .to_account_info(),
+                        ),
+                    ),
+                    (
+                        usdc,
+                        Some(
+                            RethAccount {
+                                nonce: 1,
+                                balance: U256::ZERO,
+                                code_hash: erc20_hash,
+                            }
+                            .to_account_info(),
+                        ),
+                    ),
+                ],
+                vec![],
+                vec![
+                    (exec_hash, exec_bc),
+                    (pool_hash, pool_bc),
+                    (erc20_hash, erc20_bc),
+                ],
+                &[],
+            );
+            let revm_core = Arc::new(RevmCoreInner::new_inproc(state_db, 2).expect("revm core"));
+            let (_, leg_session) = build_backrun_route_compiler_from_ready(
+                exec,
+                FALLBACK_NONZERO_L0_PROBE_ORIGIN,
+                None,
+                Arc::clone(&catalog),
+                &ready_rt,
+                64,
+            );
+            let shared_slots: SharedErc20BalanceSlotMap = Arc::new(RwLock::new(HashMap::from([(
+                (weth, exec),
+                (weth, U256::from_be_slice(exec.into_word().as_slice())),
+            )])));
+            let quoter = ProductionL0EdgeQuoter::new(
+                Arc::clone(&revm_core),
+                false,
+                Some(Arc::clone(&leg_session)),
+                exec,
+                Address::repeat_byte(0xbb),
+                RevmBlockContext {
+                    number: 0,
+                    timestamp: 0,
+                    gas_limit: 30_000_000,
+                    basefee: 0,
+                    coinbase: Address::ZERO,
+                    prevrandao: B256::ZERO,
+                    spec_id: RevmBlockContext::mainnet_spec_for_timestamp(0),
+                },
+                shared_slots,
+            );
+            quoter.set_active_header(&parent_hdr);
+            let req = EdgeProbeRequest {
+                edge_id: edge_id.to_string(),
+                instance_key: "inst".to_string(),
+                pool_address: pool_addr,
+                token_in: weth,
+                token_out: usdc,
+                amount_in_raw: amount_in,
+                block_number: parent_num,
+                block_hash: parent_hdr.hash,
+            };
+            let clock = mev_contracts::VirtualClock::new(parent_ts * 1_000);
+            let res = quoter
+                .probe_edge_typed(&req, &clock)
+                .expect("probe must return Ok");
+            let batches = quoter.take_recorded_dirty_batch_sizes();
+            (res, batches)
+        };
+
+        // 1. Clean 0x022c0d9f (plain V2 pair) concave x*y=k pool touching PREVRANDAO -> retains
+        //    exact 1x spot quote (ZERO 17x slippage poisoning!) while executing Point B + Point C.
+        let (clean_res, clean_batches) =
+            run_case(&v2_edge_id, Address::repeat_byte(0x51), ConcaveEnvMode::Clean);
+        assert_eq!(
+            clean_res.amount_out_raw,
+            Some(expected_1x_out),
+            "0x022c0d9f concave x*y=k env-sensitive pool MUST retain exact 1x spot quote with zero 17x poisoning"
+        );
+        assert!(!clean_res.evm_revert_observed);
+        assert_eq!(
+            clean_batches.len(),
+            4,
+            "clean 0x022c0d9f env-sensitive pool must still run balance + primary + Point B(1x) + Point C(1x), got {clean_batches:?}"
+        );
+
+        // 2. 0x022c0d9f concave x*y=k pool with 5% skim on Point B (ts + 1) -> 5% skim still exposed!
+        let (skim_res, skim_batches) = run_case(
+            &v2_edge_id,
+            Address::repeat_byte(0x52),
+            ConcaveEnvMode::Skim5PctOnB,
+        );
+        let expected_skimmed = (expected_1x_out * U256::from(95u64)) / U256::from(100u64);
+        assert_eq!(
+            skim_res.amount_out_raw,
+            Some(expected_skimmed),
+            "5% ts+1 skim trap on 0x022c0d9f MUST still be caught at 1x probe"
+        );
+        assert!(!skim_res.evm_revert_observed);
+        assert_eq!(skim_batches.len(), 4, "got {skim_batches:?}");
+
+        // 3. 0x022c0d9f concave x*y=k pool reverting on Point B (ts + 1) -> still rejected fail-closed!
+        let (rev_res, rev_batches) = run_case(
+            &v2_edge_id,
+            Address::repeat_byte(0x53),
+            ConcaveEnvMode::RevertOnB,
+        );
+        assert_eq!(rev_res.amount_out_raw, Some(U256::ZERO));
+        assert!(rev_res.evm_revert_observed);
+        assert_eq!(rev_batches.len(), 3, "got {rev_batches:?}");
+
+        // 4. Non-0x022c0d9f (0x9908fc8b) concave x*y=k pool touching PREVRANDAO -> STILL gets
+        //    conservative 3x/17x multi-point damping (`ao(17x)/17 < ao(1x)`).
+        let (non_v2_res, non_v2_batches) = run_case(
+            &propamm_edge_id,
+            Address::repeat_byte(0x54),
+            ConcaveEnvMode::Clean,
+        );
+        assert_eq!(
+            non_v2_res.amount_out_raw,
+            Some(poisoned_17x_rate_out),
+            "non-0x022c0d9f env-sensitive concave pool MUST retain conservative 3x/17x damping"
+        );
+        assert!(
+            non_v2_res.amount_out_raw.expect("non-v2 out") < expected_1x_out,
+            "non-0x022c0d9f env-sensitive concave pool must satisfy ao(17x)/17 < ao(1x)"
+        );
+        assert!(!non_v2_res.evm_revert_observed);
+        assert_eq!(
+            non_v2_batches.len(),
+            4,
+            "non-0x022c0d9f env-sensitive pool must run balance + primary + Point B(3x) + Point C(17x), got {non_v2_batches:?}"
         );
     }
 

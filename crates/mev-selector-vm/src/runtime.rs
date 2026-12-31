@@ -184,6 +184,7 @@ pub struct CompiledSelectorProgramRuntime {
     pub resources: CompiledDeclarativeValues,
     pub runtime_math: Option<BoundRuntimeMath>,
     pub execution_def: Option<DeclVal>,
+    pub projection_descriptor: Option<IndexMap<String, DeclVal>>,
     pub raw_program: DeclVal,
 }
 
@@ -227,6 +228,12 @@ impl CompiledSelectorProgramRuntime {
         } else {
             None
         };
+        let projection_descriptor = pm
+            .get("projection")
+            .and_then(DeclVal::as_object)
+            .and_then(|proj| proj.get("descriptor"))
+            .and_then(DeclVal::as_object)
+            .cloned();
         Ok(Self {
             selector: family.selector.clone(),
             signature: family.signature.clone(),
@@ -237,15 +244,58 @@ impl CompiledSelectorProgramRuntime {
             resources,
             runtime_math,
             execution_def,
+            projection_descriptor,
             raw_program: program.raw.clone(),
         })
     }
 
-    /// Build the declarative [`DeclarativeRuntimeAmountProgram`] for this program given a bound environment.
-    pub fn build_execution_program(
+    /// Apply missing default fields from `projection.descriptor` into `input["descriptor"]`
+    /// without ever overwriting caller-supplied or `observed_params` descriptor keys.
+    pub fn apply_projection_descriptor_defaults(
+        &self,
+        input: &IndexMap<String, DeclVal>,
+    ) -> IndexMap<String, DeclVal> {
+        let Some(proj_desc) = self.projection_descriptor.as_ref() else {
+            return input.clone();
+        };
+        let mut effective_input = input.clone();
+        let mut desc_map = effective_input
+            .get("descriptor")
+            .and_then(DeclVal::as_object)
+            .cloned()
+            .unwrap_or_default();
+
+        let mut proj_env = input.clone();
+        if !proj_env.contains_key("scope")
+            && let Some(pool_id) = desc_map.get("poolId").cloned()
+        {
+            let mut scope_map = IndexMap::new();
+            scope_map.insert("poolId".to_string(), pool_id);
+            proj_env.insert("scope".to_string(), DeclVal::Object(scope_map));
+        }
+
+        for (k, expr) in proj_desc {
+            if desc_map.contains_key(k) {
+                continue;
+            }
+            if let Ok(val) = self.values.evaluate(expr, &proj_env)
+                && !matches!(val, DeclVal::Undefined)
+            {
+                desc_map.insert(k.clone(), val);
+            }
+        }
+
+        effective_input.insert("descriptor".to_string(), DeclVal::Object(desc_map));
+        effective_input
+    }
+
+    /// Build the declarative [`DeclarativeRuntimeAmountProgram`] for this program given a bound
+    /// environment, optionally applying missing `projection.descriptor` defaults first.
+    pub fn build_execution_program_with_options(
         &self,
         input: &IndexMap<String, DeclVal>,
         extra_options: Option<&DeclarativeExecutionOptions>,
+        apply_projection_defaults: bool,
     ) -> Result<DeclarativeRuntimeAmountProgram, String> {
         let exec = self
             .execution_def
@@ -255,7 +305,21 @@ impl CompiledSelectorProgramRuntime {
         if opts.math.is_none() {
             opts.math = self.runtime_math.clone();
         }
-        build_declarative_execution_program(exec, input, &self.values, &opts)
+        if apply_projection_defaults && self.projection_descriptor.is_some() {
+            let effective_input = self.apply_projection_descriptor_defaults(input);
+            build_declarative_execution_program(exec, &effective_input, &self.values, &opts)
+        } else {
+            build_declarative_execution_program(exec, input, &self.values, &opts)
+        }
+    }
+
+    /// Build the declarative [`DeclarativeRuntimeAmountProgram`] for this program given a bound environment.
+    pub fn build_execution_program(
+        &self,
+        input: &IndexMap<String, DeclVal>,
+        extra_options: Option<&DeclarativeExecutionOptions>,
+    ) -> Result<DeclarativeRuntimeAmountProgram, String> {
+        self.build_execution_program_with_options(input, extra_options, true)
     }
 
     /// Build `execSubscript(runtimeProgramScript(program, amount_in))` calldata bytes.
@@ -897,4 +961,403 @@ where
 /// Format an address string into EIP-55 checksum form.
 pub fn normalize_checksum_address(raw: &str) -> Result<String, String> {
     checksum_address(raw)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::definition::{SelectorFamilyDomain, SelectorNativeCatalog};
+    use crate::json_bridge::json_to_decl;
+    use serde_json::json;
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    const TEST_EXECUTOR: &str = "0xc02fc3e648d963f146f60bceb3c5a5488eb333e9";
+    const TEST_POOL: &str = "0xb4e16d0168e52d35cacd2c6185b44281ec28c9dc";
+    const TEST_USDC: &str = "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48";
+    const TEST_WETH: &str = "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2";
+
+    fn selector_native_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("crates/mev-selector-vm -> workspace root")
+            .join("listener/src/searcher/venues/selector-native")
+    }
+
+    fn load_v2_family() -> SelectorNativeFamilyBundle {
+        let catalog = SelectorNativeCatalog::load_from_dir(selector_native_dir())
+            .expect("load selector-native catalog");
+        catalog
+            .families
+            .get("0x022c0d9f")
+            .expect("0x022c0d9f family present")
+            .clone()
+    }
+
+    fn compile_v2_program(
+        family: &SelectorNativeFamilyBundle,
+        program_id: &str,
+    ) -> CompiledSelectorProgramRuntime {
+        let prog = family
+            .execution_programs()
+            .into_iter()
+            .find(|p| p.program_id == program_id)
+            .unwrap_or_else(|| panic!("missing program {program_id} in 0x022c0d9f"));
+        CompiledSelectorProgramRuntime::compile(family, prog)
+            .unwrap_or_else(|e| panic!("compile {program_id}: {e}"))
+    }
+
+    fn build_v2_runtime_input() -> IndexMap<String, DeclVal> {
+        let mut route = IndexMap::new();
+        route.insert("tokenIn".to_string(), DeclVal::String(TEST_WETH.to_string()));
+        route.insert(
+            "tokenOut".to_string(),
+            DeclVal::String(TEST_USDC.to_string()),
+        );
+        route.insert("target".to_string(), DeclVal::String(TEST_POOL.to_string()));
+        route.insert("pool".to_string(), DeclVal::String(TEST_POOL.to_string()));
+        route.insert(
+            "direction".to_string(),
+            DeclVal::String("one-for-zero".to_string()),
+        );
+
+        let mut descriptor = IndexMap::new();
+        descriptor.insert("pool".to_string(), DeclVal::String(TEST_POOL.to_string()));
+        descriptor.insert("token0".to_string(), DeclVal::String(TEST_USDC.to_string()));
+        descriptor.insert("token1".to_string(), DeclVal::String(TEST_WETH.to_string()));
+
+        let mut source = IndexMap::new();
+        source.insert("number".to_string(), DeclVal::Number(26_708_683.0));
+        source.insert("generation".to_string(), DeclVal::Number(1.0));
+        source.insert(
+            "hash".to_string(),
+            DeclVal::String(format!("0x{}", "aa".repeat(32))),
+        );
+
+        let mut input = IndexMap::new();
+        input.insert(
+            "executor".to_string(),
+            DeclVal::String(TEST_EXECUTOR.to_string()),
+        );
+        input.insert(
+            "recipient".to_string(),
+            DeclVal::String(TEST_EXECUTOR.to_string()),
+        );
+        input.insert("target".to_string(), DeclVal::String(TEST_POOL.to_string()));
+        input.insert(
+            "minAmountOut".to_string(),
+            DeclVal::BigInt(BigInt::from(0u8)),
+        );
+        input.insert("externalRecipient".to_string(), DeclVal::Bool(false));
+        input.insert("directSettlement".to_string(), DeclVal::Bool(false));
+        input.insert("deferredSettlement".to_string(), DeclVal::Bool(false));
+        input.insert("settlementRequested".to_string(), DeclVal::Bool(false));
+        input.insert("route".to_string(), DeclVal::Object(route));
+        input.insert("descriptor".to_string(), DeclVal::Object(descriptor));
+        input.insert("source".to_string(), DeclVal::Object(source));
+        input
+    }
+
+    fn u256_be_word(value: u8) -> [u8; 32] {
+        let mut word = [0u8; 32];
+        word[31] = value;
+        word
+    }
+
+    fn synthetic_runtime(raw_program: serde_json::Value) -> CompiledSelectorProgramRuntime {
+        let family = SelectorNativeFamilyBundle {
+            selector: "0xdeadbeef".to_string(),
+            selector_hex: "deadbeef".to_string(),
+            signature: "function synthetic()".to_string(),
+            family_id: "execution:0xdeadbeef:synthetic".to_string(),
+            domain: SelectorFamilyDomain::Swap,
+            format: "selector-family/v2".to_string(),
+            family_dir: PathBuf::new(),
+            activation: None,
+            unsupported_reason: None,
+            semantic_digest: "00".repeat(32),
+            raw_definition: DeclVal::Object(IndexMap::new()),
+            touched_json: None,
+            execution_source: None,
+            identity_source: None,
+            edge_discovery: None,
+            programs: Vec::new(),
+            program_sources: BTreeMap::new(),
+        };
+        let program = LoadedSelectorProgram {
+            program_id: "synthetic-prog".to_string(),
+            program_file: None,
+            program_type: Some("execution".to_string()),
+            program_key: "parameters:synthetic".to_string(),
+            program_hash: None,
+            raw: json_to_decl(&raw_program),
+        };
+        CompiledSelectorProgramRuntime::compile(&family, &program)
+            .expect("compile synthetic runtime")
+    }
+
+    #[test]
+    fn projection_descriptor_defaults_compile_v2_and_solidly_programs() {
+        let family = load_v2_family();
+        let rt_v2_30 = compile_v2_program(&family, "v2-swap");
+        let rt_v2_25 = compile_v2_program(&family, "v2-swap-25bps");
+        let rt_solidly = compile_v2_program(&family, "solidly-stable-swap");
+
+        assert!(rt_v2_30.projection_descriptor.is_some());
+        assert!(rt_v2_25.projection_descriptor.is_some());
+        assert!(rt_solidly.projection_descriptor.is_some());
+
+        let input = build_v2_runtime_input();
+
+        // Without projection defaults, all three fail cleanly due to missing quoteModel/feeRule.
+        assert!(
+            rt_v2_30
+                .build_execution_program_with_options(&input, None, false)
+                .is_err(),
+            "v2-swap must fail without projection defaults when quoteModel/feeRule are absent"
+        );
+        assert!(
+            rt_v2_25
+                .build_execution_program_with_options(&input, None, false)
+                .is_err(),
+            "v2-swap-25bps must fail without projection defaults when quoteModel/feeRule are absent"
+        );
+        assert!(
+            rt_solidly
+                .build_execution_program_with_options(&input, None, false)
+                .is_err(),
+            "solidly-stable-swap must fail without projection defaults when quoteModel is absent"
+        );
+
+        // With projection defaults enabled, all three compile cleanly to distinct non-empty bytes.
+        let bytes_30 = rt_v2_30
+            .build_execution_program_with_options(&input, None, true)
+            .expect("v2-swap compiles with projection defaults")
+            .bytes()
+            .expect("v2-swap bytes");
+        let bytes_30_default = rt_v2_30
+            .build_execution_program(&input, None)
+            .expect("build_execution_program defaults to apply_projection_defaults = true")
+            .bytes()
+            .expect("v2-swap default bytes");
+        assert_eq!(bytes_30, bytes_30_default);
+
+        let bytes_25 = rt_v2_25
+            .build_execution_program_with_options(&input, None, true)
+            .expect("v2-swap-25bps compiles with projection defaults")
+            .bytes()
+            .expect("v2-swap-25bps bytes");
+        let bytes_solidly = rt_solidly
+            .build_execution_program_with_options(&input, None, true)
+            .expect("solidly-stable-swap compiles with projection defaults")
+            .bytes()
+            .expect("solidly-stable-swap bytes");
+
+        assert!(!bytes_30.is_empty());
+        assert!(!bytes_25.is_empty());
+        assert!(!bytes_solidly.is_empty());
+        assert_ne!(bytes_30, bytes_25, "30 bps vs 25 bps must emit distinct bytes");
+        assert_ne!(bytes_30, bytes_solidly);
+        assert_ne!(bytes_25, bytes_solidly);
+
+        // Verify exact 30 bps vs 25 bps fee constant words are embedded.
+        let word_30 = u256_be_word(30);
+        let word_25 = u256_be_word(25);
+        assert!(
+            bytes_30.windows(32).any(|w| w == word_30.as_slice()),
+            "v2-swap must embed feeBps = 30"
+        );
+        assert!(
+            !bytes_30.windows(32).any(|w| w == word_25.as_slice()),
+            "v2-swap must not embed feeBps = 25"
+        );
+        assert!(
+            bytes_25.windows(32).any(|w| w == word_25.as_slice()),
+            "v2-swap-25bps must embed feeBps = 25"
+        );
+        assert!(
+            !bytes_25.windows(32).any(|w| w == word_30.as_slice()),
+            "v2-swap-25bps must not embed feeBps = 30"
+        );
+    }
+
+    #[test]
+    fn projection_descriptor_never_overwrites_caller_supplied_keys() {
+        let family = load_v2_family();
+        let rt_v2_30 = compile_v2_program(&family, "v2-swap");
+        let base_input = build_v2_runtime_input();
+        let default_bytes_30 = rt_v2_30
+            .build_execution_program_with_options(&base_input, None, true)
+            .expect("default 30 bps compile")
+            .bytes()
+            .expect("default 30 bps bytes");
+
+        // Supply custom descriptor.feeRule (100 bps) and descriptor.poolKey.
+        let mut custom_input = base_input;
+        let mut custom_fee_rule = IndexMap::new();
+        custom_fee_rule.insert(
+            "kind".to_string(),
+            DeclVal::String("constant-bps".to_string()),
+        );
+        custom_fee_rule.insert("feeBps".to_string(), DeclVal::BigInt(BigInt::from(100u32)));
+
+        let mut custom_pool_key = IndexMap::new();
+        custom_pool_key.insert(
+            "currency0".to_string(),
+            DeclVal::String(TEST_USDC.to_string()),
+        );
+        custom_pool_key.insert(
+            "currency1".to_string(),
+            DeclVal::String(TEST_WETH.to_string()),
+        );
+        custom_pool_key.insert("fee".to_string(), DeclVal::BigInt(BigInt::from(500u32)));
+
+        if let Some(DeclVal::Object(desc)) = custom_input.get_mut("descriptor") {
+            desc.insert("feeRule".to_string(), DeclVal::Object(custom_fee_rule.clone()));
+            desc.insert("poolKey".to_string(), DeclVal::Object(custom_pool_key.clone()));
+        }
+
+        let effective = rt_v2_30.apply_projection_descriptor_defaults(&custom_input);
+        let eff_desc = effective
+            .get("descriptor")
+            .and_then(DeclVal::as_object)
+            .expect("effective descriptor");
+        assert_eq!(
+            eff_desc.get("feeRule"),
+            Some(&DeclVal::Object(custom_fee_rule)),
+            "caller-supplied descriptor.feeRule must never be overwritten"
+        );
+        assert_eq!(
+            eff_desc.get("poolKey"),
+            Some(&DeclVal::Object(custom_pool_key.clone())),
+            "caller-supplied descriptor.poolKey must never be overwritten"
+        );
+        assert_eq!(
+            eff_desc
+                .get("quoteModel")
+                .and_then(DeclVal::as_object)
+                .and_then(|qm| qm.get("kind")),
+            Some(&DeclVal::String("constant-product".to_string())),
+            "missing projection keys must still be filled"
+        );
+
+        let custom_bytes = rt_v2_30
+            .build_execution_program_with_options(&custom_input, None, true)
+            .expect("custom feeRule compile")
+            .bytes()
+            .expect("custom feeRule bytes");
+        let word_100 = u256_be_word(100);
+        assert_ne!(custom_bytes, default_bytes_30);
+        assert!(
+            custom_bytes.windows(32).any(|w| w == word_100.as_slice()),
+            "compiled bytes must keep caller-supplied 100 bps fee constant"
+        );
+
+        // Also verify a projection.descriptor that explicitly defines `poolKey` & `feeRule`
+        // never overwrites caller-supplied values.
+        let rt_synth = synthetic_runtime(json!({
+            "projection": {
+                "descriptor": {
+                    "poolKey": { "fee": "9999" },
+                    "feeRule": { "kind": "constant-bps", "feeBps": { "op": "uint", "args": ["30"] } },
+                    "extraDefault": "filled"
+                }
+            }
+        }));
+        let synth_eff = rt_synth.apply_projection_descriptor_defaults(&custom_input);
+        let synth_desc = synth_eff
+            .get("descriptor")
+            .and_then(DeclVal::as_object)
+            .expect("synthetic effective descriptor");
+        assert_eq!(
+            synth_desc.get("poolKey"),
+            Some(&DeclVal::Object(custom_pool_key)),
+            "projection.descriptor.poolKey must never overwrite caller-supplied poolKey"
+        );
+        assert_eq!(
+            synth_desc.get("extraDefault"),
+            Some(&DeclVal::String("filled".to_string()))
+        );
+    }
+
+    #[test]
+    fn projection_descriptor_skips_unresolvable_binding_and_resolves_scope_pool_id() {
+        let rt = synthetic_runtime(json!({
+            "projection": {
+                "descriptor": {
+                    "brokenDirect": "$binding.foo",
+                    "brokenExpr": {
+                        "op": "address",
+                        "args": ["$binding.foo"]
+                    },
+                    "brokenSqlEdge": {
+                        "op": "address",
+                        "args": ["$sqlEdge.tokenIn"]
+                    },
+                    "okConstant": "kept",
+                    "okTarget": {
+                        "op": "lower",
+                        "args": [
+                            {
+                                "op": "address",
+                                "args": ["$target"]
+                            }
+                        ]
+                    },
+                    "okScopePoolId": {
+                        "op": "lower",
+                        "args": ["$scope.poolId"]
+                    }
+                }
+            }
+        }));
+
+        let upper_pool_id = format!("0x{}", "AB".repeat(32));
+        let mut descriptor = IndexMap::new();
+        descriptor.insert("poolId".to_string(), DeclVal::String(upper_pool_id));
+
+        let mut input = IndexMap::new();
+        input.insert(
+            "target".to_string(),
+            DeclVal::String("0xB4E16D0168E52D35CACD2C6185B44281EC28C9DC".to_string()),
+        );
+        input.insert("descriptor".to_string(), DeclVal::Object(descriptor));
+
+        let effective = rt.apply_projection_descriptor_defaults(&input);
+        let desc = effective
+            .get("descriptor")
+            .and_then(DeclVal::as_object)
+            .expect("effective descriptor");
+
+        assert!(
+            !desc.contains_key("brokenDirect"),
+            "unresolvable $binding.foo must be skipped"
+        );
+        assert!(
+            !desc.contains_key("brokenExpr"),
+            "unresolvable op referencing $binding.foo must be skipped"
+        );
+        assert!(
+            !desc.contains_key("brokenSqlEdge"),
+            "unresolvable $sqlEdge reference must be skipped"
+        );
+        assert_eq!(
+            desc.get("okConstant"),
+            Some(&DeclVal::String("kept".to_string()))
+        );
+        assert_eq!(
+            desc.get("okTarget"),
+            Some(&DeclVal::String(TEST_POOL.to_string()))
+        );
+        assert_eq!(
+            desc.get("okScopePoolId"),
+            Some(&DeclVal::String(format!("0x{}", "ab".repeat(32))))
+        );
+
+        // When projection_descriptor is None, input is returned unchanged.
+        let rt_no_proj = synthetic_runtime(json!({}));
+        assert!(rt_no_proj.projection_descriptor.is_none());
+        assert_eq!(rt_no_proj.apply_projection_descriptor_defaults(&input), input);
+    }
 }

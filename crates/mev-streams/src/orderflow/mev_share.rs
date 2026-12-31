@@ -4,12 +4,12 @@
 //! - `#![forbid(unsafe_code)]`, ZERO OpenSSL (`rustls` + `ring` only), ZERO `SystemTime::now()`.
 //! - Physical domain allowlist (`mev-share.flashbots.net`, plus loopback when
 //!   `allow_localhost_for_tests == true`).
-//! - Incremental bounded SSE parsing via `SseFrameParser`, bounded FIFO dedup, exponential
-//!   backoff reconnect, and clean `stop_ingress()`.
+//! - Incremental bounded SSE parsing via `SseFrameParser`, bounded short-TTL FIFO dedup,
+//!   exponential backoff reconnect, and clean `stop_ingress()`.
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -36,6 +36,7 @@ pub const DEFAULT_MEV_SHARE_SSE_URL: &str = "https://mev-share.flashbots.net";
 const ALLOWED_MEV_SHARE_HOSTS: &[&str] = &["mev-share.flashbots.net"];
 const DEFAULT_HIGH_WATERMARK: usize = 256;
 const DEFAULT_MAX_SEEN_HASHES: usize = 16_384;
+const MEV_SHARE_DEDUP_TTL_MS: u64 = 200;
 
 #[inline]
 fn lock_ok<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -133,13 +134,19 @@ pub struct MevShareFeedMetrics {
     pub emitted: u64,
 }
 
+#[derive(Default)]
+struct SeenHintDedup {
+    queue: VecDeque<(B256, u64)>,
+    seen_map: HashMap<B256, u64>,
+}
+
 struct MevShareShared {
     clock: Arc<dyn RuntimeClock>,
     input_journal: Option<Arc<AsyncInputJournalWriter>>,
     high_watermark: usize,
     max_seen_hashes: usize,
     queue: Mutex<VecDeque<OrderflowEvent>>,
-    seen: Mutex<(VecDeque<B256>, HashSet<B256>)>,
+    seen: Mutex<SeenHintDedup>,
     event_notify: Arc<Notify>,
     stopped: Arc<AtomicBool>,
     connected: AtomicBool,
@@ -173,14 +180,20 @@ impl MevShareShared {
 
         {
             let mut seen = lock_ok(&self.seen);
-            if !seen.1.insert(hint_hash) {
+            if seen.seen_map.get(&hint_hash).is_some_and(|&prev_ms| {
+                received_at_ms.saturating_sub(prev_ms) < MEV_SHARE_DEDUP_TTL_MS
+            }) {
                 self.duplicates_dropped.fetch_add(1, Ordering::Relaxed);
                 return false;
             }
-            seen.0.push_back(hint_hash);
-            while seen.0.len() > self.max_seen_hashes {
-                if let Some(old) = seen.0.pop_front() {
-                    seen.1.remove(&old);
+            seen.seen_map.insert(hint_hash, received_at_ms);
+            seen.queue.push_back((hint_hash, received_at_ms));
+            while seen.queue.len() > self.max_seen_hashes {
+                let Some((old_hash, old_ms)) = seen.queue.pop_front() else {
+                    break;
+                };
+                if seen.seen_map.get(&old_hash).copied() == Some(old_ms) {
+                    seen.seen_map.remove(&old_hash);
                 }
             }
         }
@@ -301,7 +314,7 @@ impl MevShareOrderflowFeed {
             high_watermark,
             max_seen_hashes: max_seen,
             queue: Mutex::new(VecDeque::with_capacity(high_watermark.min(256))),
-            seen: Mutex::new((VecDeque::new(), HashSet::new())),
+            seen: Mutex::new(SeenHintDedup::default()),
             event_notify: Arc::new(Notify::new()),
             stopped: Arc::new(AtomicBool::new(false)),
             connected: AtomicBool::new(false),
@@ -561,5 +574,138 @@ async fn run_mev_share_sse_loop(
             return;
         }
         backoff_ms = backoff_ms.saturating_mul(2).min(max_backoff_ms);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mev_contracts::VirtualClock;
+
+    fn make_hint_json(hint_hash: B256) -> String {
+        format!(r#"{{"hash":"{hint_hash:#x}","logs":[]}}"#)
+    }
+
+    fn make_test_feed(max_seen_hashes: usize) -> MevShareOrderflowFeed {
+        let clock: Arc<dyn RuntimeClock> = Arc::new(VirtualClock::new(1_798_500_000_000));
+        MevShareOrderflowFeed::new(
+            MevShareFeedConfig {
+                max_seen_hashes,
+                ..MevShareFeedConfig::default()
+            },
+            clock,
+        )
+        .expect("construct test MevShareOrderflowFeed")
+    }
+
+    #[test]
+    fn dedup_drops_immediate_and_sub_ttl_duplicates_and_admits_redelivery_at_ttl() {
+        let feed = make_test_feed(DEFAULT_MAX_SEEN_HASHES);
+        let hint_hash = B256::repeat_byte(0xab);
+        let payload = make_hint_json(hint_hash);
+        let base_ms = 1_798_500_000_000u64;
+
+        // First delivery at dt = 0ms is admitted.
+        assert!(feed.ingest_raw_sse_data(&payload, base_ms));
+        assert_eq!(feed.metrics().hints_received, 1);
+        assert_eq!(feed.metrics().duplicates_dropped, 0);
+
+        // Immediate duplicate (dt = 0ms) is dropped.
+        assert!(!feed.ingest_raw_sse_data(&payload, base_ms));
+        assert_eq!(feed.metrics().hints_received, 1);
+        assert_eq!(feed.metrics().duplicates_dropped, 1);
+
+        // Sub-TTL duplicate (dt = 199ms) is dropped without extending TTL.
+        assert!(!feed.ingest_raw_sse_data(&payload, base_ms + MEV_SHARE_DEDUP_TTL_MS - 1));
+        assert_eq!(feed.metrics().hints_received, 1);
+        assert_eq!(feed.metrics().duplicates_dropped, 2);
+
+        // Re-delivery at dt = 200ms IS admitted cleanly.
+        let redeliver_ms = base_ms + MEV_SHARE_DEDUP_TTL_MS;
+        assert!(feed.ingest_raw_sse_data(&payload, redeliver_ms));
+        assert_eq!(feed.metrics().hints_received, 2);
+        assert_eq!(feed.metrics().duplicates_dropped, 2);
+
+        // Duplicate within 200ms of the refreshed admission is dropped again.
+        assert!(!feed.ingest_raw_sse_data(&payload, redeliver_ms + MEV_SHARE_DEDUP_TTL_MS - 1));
+        assert_eq!(feed.metrics().hints_received, 2);
+        assert_eq!(feed.metrics().duplicates_dropped, 3);
+
+        // Cutover-delayed re-delivery 228ms after refreshed admission IS admitted cleanly.
+        let cutover_ms = redeliver_ms + 228;
+        assert!(feed.ingest_raw_sse_data(&payload, cutover_ms));
+        assert_eq!(feed.metrics().hints_received, 3);
+        assert_eq!(feed.metrics().duplicates_dropped, 3);
+
+        let ev1 = feed.try_pop_event().expect("first admitted event");
+        let ev2 = feed.try_pop_event().expect("redelivered event at +200ms");
+        let ev3 = feed.try_pop_event().expect("cutover redelivered event");
+        assert!(feed.try_pop_event().is_none());
+
+        assert_eq!(ev1.seq, 1);
+        assert_eq!(ev1.received_at_ms, base_ms);
+        assert_eq!(ev2.seq, 2);
+        assert_eq!(ev2.received_at_ms, redeliver_ms);
+        assert_eq!(ev3.seq, 3);
+        assert_eq!(ev3.received_at_ms, cutover_ms);
+        assert!(matches!(
+            &ev2.payload,
+            OrderflowPayload::MevShare { hint_hash: h, .. } if *h == hint_hash
+        ));
+    }
+
+    #[test]
+    fn dedup_bounded_fifo_eviction_preserves_refreshed_entry_and_caps_memory() {
+        let cap = 64usize;
+        let feed = make_test_feed(cap);
+        let base_ms = 1_798_500_000_000u64;
+        let hot_hash = B256::repeat_byte(0xff);
+        let hot_payload = make_hint_json(hot_hash);
+
+        let hash_for = |id: u64| -> B256 {
+            let mut bytes = [0u8; 32];
+            bytes[24..32].copy_from_slice(&id.to_be_bytes());
+            B256::from(bytes)
+        };
+
+        // Fill FIFO to exact cap with `hot_hash` at front + 63 distinct hashes.
+        assert!(feed.ingest_raw_sse_data(&hot_payload, base_ms));
+        for id in 1u64..64 {
+            assert!(feed.ingest_raw_sse_data(&make_hint_json(hash_for(id)), base_ms + id));
+        }
+
+        // Re-deliver `hot_hash` at +200ms: pops stale `(hot_hash, base_ms)` from FIFO front
+        // without deleting the refreshed `(hot_hash, refreshed_ms)` entry from `seen_map`.
+        let refreshed_ms = base_ms + MEV_SHARE_DEDUP_TTL_MS;
+        assert!(feed.ingest_raw_sse_data(&hot_payload, refreshed_ms));
+        {
+            let seen = lock_ok(&feed.shared.seen);
+            assert_eq!(seen.queue.len(), cap);
+            assert_eq!(seen.seen_map.len(), cap);
+            assert_eq!(seen.seen_map.get(&hot_hash).copied(), Some(refreshed_ms));
+        }
+
+        // Duplicate within TTL of refreshed timestamp MUST still be dropped!
+        assert!(!feed.ingest_raw_sse_data(&hot_payload, refreshed_ms + 50));
+        assert_eq!(feed.metrics().duplicates_dropped, 1);
+
+        // Push 64 more distinct hashes to roll the entire FIFO over and evict `(hot_hash, refreshed_ms)`.
+        for id in 64u64..128 {
+            assert!(feed.ingest_raw_sse_data(&make_hint_json(hash_for(id)), refreshed_ms + 100));
+        }
+        {
+            let seen = lock_ok(&feed.shared.seen);
+            assert_eq!(seen.queue.len(), cap);
+            assert_eq!(seen.seen_map.len(), cap);
+            assert!(!seen.seen_map.contains_key(&hot_hash));
+        }
+
+        // Once evicted by the bounded FIFO cap, `hot_hash` is admitted again even within < 200ms.
+        assert!(feed.ingest_raw_sse_data(&hot_payload, refreshed_ms + 150));
+        {
+            let seen = lock_ok(&feed.shared.seen);
+            assert_eq!(seen.queue.len(), cap);
+            assert_eq!(seen.seen_map.len(), cap);
+        }
     }
 }

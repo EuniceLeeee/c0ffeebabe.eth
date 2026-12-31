@@ -433,6 +433,11 @@ pub trait OpportunityEvaluator: Send + Sync {
     fn source_execution_profiles(&self) -> Option<SourceExecutionProfileTable> {
         None
     }
+
+    /// Lightweight O(1) metadata observation invoked when a `BestEffort` task (e.g.
+    /// `PublicMempool`) is shed by R-29 before evaluation, keeping sender caches warm
+    /// across live and replay with zero R-29 policy change (`VG-5`).
+    fn observe_shed_opportunity(&self, _task: &OpportunityTask) {}
 }
 
 /// Alias trait matching `D2` `OpportunityTaskSink` / `OpportunityEvaluator` naming.
@@ -936,6 +941,10 @@ impl<E: OpportunityEvaluator + ?Sized> OpportunityEvaluator for ArcEvaluatorAdap
     fn source_execution_profiles(&self) -> Option<SourceExecutionProfileTable> {
         self.0.source_execution_profiles()
     }
+
+    fn observe_shed_opportunity(&self, task: &OpportunityTask) {
+        self.0.observe_shed_opportunity(task);
+    }
 }
 
 /// Non-generic unified dispatch state shared identically by [`DispatchExecutionMode::SerialDrain`]
@@ -1403,19 +1412,20 @@ impl UnifiedDispatchCore {
     /// - Tier 3 `BlockScan`: strictly AFTER BOTH Tier 1 and Tier 2 (defers when Tier 1 OR Tier 2
     ///   is in flight, subject to bounded 1-yield anti-starvation per block; cancels immediately
     ///   on new head).
-    fn admit_task(&self, task: OpportunityTask) -> Option<CoordJob> {
+    fn admit_task(&self, task: OpportunityTask) -> Result<CoordJob, Option<Box<OpportunityTask>>> {
         match self.scheduler.tier_for_opportunity(task.source) {
             ComputePriorityTier::HighPriority => {
-                if task.source == OpportunitySource::StateStream {
+                let opt = if task.source == OpportunitySource::StateStream {
                     self.admit_state_stream_slot(task)
                 } else {
                     self.admit_independent_tier1_task(task)
-                }
+                };
+                opt.ok_or(None)
             }
             ComputePriorityTier::BestEffort => self.admit_best_effort_task(task),
             ComputePriorityTier::BlockScan
             | ComputePriorityTier::CriticalCutover
-            | ComputePriorityTier::BackgroundBulk => self.admit_block_scan_slot(task),
+            | ComputePriorityTier::BackgroundBulk => self.admit_block_scan_slot(task).ok_or(None),
         }
     }
 
@@ -1698,9 +1708,15 @@ impl UnifiedDispatchCore {
     ///   ENTIRE task evaluation (ZERO drop-and-reacquire!);
     /// - Sheds immediately via R-29 whenever ANY Tier 1 (`HighPriority`) task is active or Tier 2
     ///   permits are saturated, recording separate per-source metrics (`PublicMempool` vs `Claim`).
-    fn admit_best_effort_task(&self, mut task: OpportunityTask) -> Option<CoordJob> {
+    fn admit_best_effort_task(
+        &self,
+        mut task: OpportunityTask,
+    ) -> Result<CoordJob, Option<Box<OpportunityTask>>> {
         task.tier = HotPoolTier::BestEffortMempool;
         let source = task.source;
+        let box_if_mempool = |t: OpportunityTask| {
+            (source == OpportunitySource::PublicMempool).then(|| Box::new(t))
+        };
 
         if self.mode == DispatchExecutionMode::ConcurrentLive {
             // R-29 fast path (< 500 ns): shed immediately if ANY Tier 1 task is active OR fatal!
@@ -1709,13 +1725,13 @@ impl UnifiedDispatchCore {
             {
                 task.cancel_token.store(true, Ordering::Release);
                 self.record_best_effort_drop(source);
-                return None;
+                return Err(box_if_mempool(task));
             }
             let sched_req = self.build_scheduler_request(&task);
             let Ok(lease) = self.scheduler.try_acquire_lease(sched_req) else {
                 task.cancel_token.store(true, Ordering::Release);
                 self.record_best_effort_drop(source);
-                return None;
+                return Err(box_if_mempool(task));
             };
             let Ok(permit) =
                 shared_hot_pool_dispatcher().try_acquire(HotPoolTier::BestEffortMempool)
@@ -1723,7 +1739,7 @@ impl UnifiedDispatchCore {
                 drop(lease);
                 task.cancel_token.store(true, Ordering::Release);
                 self.record_best_effort_drop(source);
-                return None;
+                return Err(box_if_mempool(task));
             };
 
             let admitted = {
@@ -1753,7 +1769,7 @@ impl UnifiedDispatchCore {
                 drop(lease);
                 task.cancel_token.store(true, Ordering::Release);
                 self.record_best_effort_drop(source);
-                return None;
+                return Err(box_if_mempool(task));
             }
 
             self.record_best_effort_admitted(source);
@@ -1761,7 +1777,7 @@ impl UnifiedDispatchCore {
             // Single-admission hold (`C12.2A`): keep `AdmissionLease` (+ bridge permit) HELD in
             // `CoordJob` for the ENTIRE task lifetime; `evaluator.rs` honors
             // `ctx.admission_pre_verified == true` and skips acquiring a redundant second permit!
-            Some(CoordJob {
+            Ok(CoordJob {
                 kind: CoordJobKind::BestEffort { task_id, source },
                 task,
                 admission: HeldTaskAdmission {
@@ -1795,11 +1811,11 @@ impl UnifiedDispatchCore {
             };
             if !admitted {
                 task.cancel_token.store(true, Ordering::Release);
-                return None;
+                return Err(box_if_mempool(task));
             }
             self.record_best_effort_admitted(source);
             let task_id = task.task_id;
-            Some(CoordJob {
+            Ok(CoordJob {
                 kind: CoordJobKind::BestEffort { task_id, source },
                 task,
                 admission: HeldTaskAdmission::default(),
@@ -2133,6 +2149,9 @@ impl UnifiedDispatchCore {
                     let eval_res = if self.tier1_active_atomic.load(Ordering::Acquire) > 0 {
                         task.cancel_token.store(true, Ordering::Release);
                         self.record_best_effort_drop(source);
+                        if source == OpportunitySource::PublicMempool {
+                            evaluator.observe_shed_opportunity(&task);
+                        }
                         None
                     } else {
                         Some(evaluate_opportunity_task_inner(
@@ -2748,8 +2767,24 @@ impl<'a> UnifiedEvalDispatcher<'a> {
     /// - In `ConcurrentLive`: hands the admitted `CoordJob` (with its single held permit) to the
     ///   persistent `mev-coord-*` coordinator worker pool non-blockingly.
     fn dispatch_task(&self, task: OpportunityTask) {
-        let Some(job) = self.core.admit_task(task) else {
-            return;
+        let job = match self.core.admit_task(task) {
+            Ok(job) => job,
+            Err(Some(shed_task)) => {
+                // VG-5: Zero-clone lightweight sender metadata observation for R-29 shed
+                // PublicMempool tasks across both SerialDrain and ConcurrentLive.
+                if shed_task.source == OpportunitySource::PublicMempool {
+                    match &self.runner {
+                        EvalRunner::Serial(evaluator) => {
+                            evaluator.observe_shed_opportunity(shed_task.as_ref());
+                        }
+                        EvalRunner::Concurrent(workers) => {
+                            workers.evaluator.observe_shed_opportunity(shed_task.as_ref());
+                        }
+                    }
+                }
+                return;
+            }
+            Err(None) => return,
         };
         match &self.runner {
             EvalRunner::Serial(evaluator) => {
@@ -11767,6 +11802,203 @@ mod tests {
         assert!(
             !executed.contains(&(OpportunitySource::Servo, 4)),
             "Servo expired task (id=4) must be pruned; executed={executed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn r1_fix4_r29_shed_public_mempool_invokes_observe_shed_opportunity_without_evaluating() {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.lock().await;
+        let vclock = Arc::new(VirtualClock::new(1_799_060_000_000));
+        let topo = StaticTopology::build(1, "r1-fix4-shed", B256::repeat_byte(0xf4), Vec::new());
+        let snap = mk_snap_at(Arc::clone(&topo), 26_747_506, 0xf4, 1, 1);
+        let snapshots = Arc::new(BlockSnapshotStore::new(Arc::clone(&snap)));
+        let r2 = Arc::new(R2OverlayCoordinator::new(Arc::clone(&snapshots)));
+        r2.commit_block_snapshot(Arc::clone(&snap), CommitSnapshotMeta::default())
+            .expect("commit snap");
+
+        struct ShedObserverEval {
+            ss_started: AtomicBool,
+            release_ss: AtomicBool,
+            mempool_evaluated: AtomicUsize,
+            shed_observed: Mutex<Vec<(OpportunitySource, B256)>>,
+        }
+
+        impl OpportunityEvaluator for ShedObserverEval {
+            fn evaluate_opportunity_task(
+                &self,
+                task: &OpportunityTask,
+                _ctx: &OpportunityEvalContext<'_>,
+            ) -> Result<OpportunityEvalOutcome, String> {
+                match task.source {
+                    OpportunitySource::StateStream => {
+                        self.ss_started.store(true, Ordering::Release);
+                        let dl = Instant::now() + Duration::from_secs(2);
+                        while !self.release_ss.load(Ordering::Acquire) && Instant::now() < dl {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                    OpportunitySource::PublicMempool => {
+                        self.mempool_evaluated.fetch_add(1, Ordering::AcqRel);
+                    }
+                    _ => {}
+                }
+                Ok(OpportunityEvalOutcome {
+                    evaluated: true,
+                    skipped_cancelled: false,
+                    waves_submitted: 0,
+                    reason: None,
+                })
+            }
+
+            fn observe_shed_opportunity(&self, task: &OpportunityTask) {
+                let tx_hash = match task.victim_context.as_ref() {
+                    Some(OrderflowPayload::PublicMempool { tx_hash, .. }) => *tx_hash,
+                    _ => B256::ZERO,
+                };
+                self.shed_observed
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((task.source, tx_hash));
+            }
+        }
+
+        let eval = Arc::new(ShedObserverEval {
+            ss_started: AtomicBool::new(false),
+            release_ss: AtomicBool::new(false),
+            mempool_evaluated: AtomicUsize::new(0),
+            shed_observed: Mutex::new(Vec::new()),
+        });
+        let rt = SharedEvalRuntime {
+            entry_mode: EntryMode::Live,
+            clock: Arc::clone(&vclock) as Arc<dyn RuntimeClock>,
+            r2_overlay: Arc::clone(&r2),
+            wave_sink: Arc::new(MockWaveSink {
+                tag: AtomicUsize::new(0),
+            }),
+            telemetry: Arc::new(MockTelemetry::default()),
+        };
+        let disp = UnifiedEvalDispatcher::new_concurrent(rt, Arc::clone(&eval));
+        let now = vclock.now_unix_ms();
+
+        // 1. Occupy Tier 1 with an active StateStream task (`tier1_active_atomic > 0`).
+        let ss_task = OpportunityTask {
+            task_id: 1,
+            source: OpportunitySource::StateStream,
+            stream_name: "titan-eu".into(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&snap),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::StateStream(Box::new(StreamFrameSnapshot {
+                stream_name: "titan-eu".into(),
+                ws_url: "wss://example.invalid".into(),
+                connection_epoch: 1,
+                seq: 1,
+                target_block: Some(26_747_507),
+                target_slot: None,
+                fee_recipient: None,
+                has_trusted_metadata: true,
+                received_at_ms: now as f64,
+                earliest_expires_at_ms: (now + 5_000) as f64,
+                active_venue_count: 1,
+                venues: Vec::new(),
+                priced_addresses: Vec::new(),
+                state_diff_addresses: Vec::new(),
+                withdrawn_addresses: Vec::new(),
+                conflicting_addresses: Vec::new(),
+                merged_state_diff: BTreeMap::new(),
+                state_diff_digest: format!("{:#x}", B256::repeat_byte(0x01)),
+                slot_count: 0,
+                venue_input_digests: None,
+            }))),
+            channel_hint: None,
+            target_block: Some(26_747_507),
+            received_at_ms: now,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        disp.dispatch_task(ss_task);
+        let dl = Instant::now() + Duration::from_secs(2);
+        while !eval.ss_started.load(Ordering::Acquire) && Instant::now() < dl {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(eval.ss_started.load(Ordering::Acquire));
+
+        // 2. While Tier 1 is active, dispatch a PublicMempool task and a Claim task:
+        //    BOTH must shed via R-29, neither evaluates, and ONLY PublicMempool triggers
+        //    `observe_shed_opportunity`!
+        let shed_tx_hash = B256::repeat_byte(0x5f);
+        let pm_task = OpportunityTask {
+            task_id: 2,
+            source: OpportunitySource::PublicMempool,
+            stream_name: "public-mempool".into(),
+            tier: HotPoolTier::BestEffortMempool,
+            block_snapshot: Arc::clone(&snap),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::PublicMempool {
+                tx_hash: shed_tx_hash,
+                from: Address::ZERO,
+                to: Some(POOL_A),
+                raw_tx: Bytes::from_static(&[0x02, 0xf8, 0x05]),
+            }),
+            channel_hint: None,
+            target_block: Some(26_747_507),
+            received_at_ms: now,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        let pm_cancel = Arc::clone(&pm_task.cancel_token);
+        disp.dispatch_task(pm_task);
+
+        let claim_task = OpportunityTask {
+            task_id: 3,
+            source: OpportunitySource::Claim,
+            stream_name: "claim".into(),
+            tier: HotPoolTier::BestEffortMempool,
+            block_snapshot: Arc::clone(&snap),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::Claim {
+                claim_id: "claim-shed".into(),
+                target_contract: CLAIM_TARGET,
+                target_block: 26_747_507,
+            }),
+            channel_hint: None,
+            target_block: Some(26_747_507),
+            received_at_ms: now,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        disp.dispatch_task(claim_task);
+
+        eval.release_ss.store(true, Ordering::Release);
+        disp.drain_all_on_eof().await;
+
+        let be_metrics = disp.core.best_effort_metrics();
+        assert_eq!(
+            be_metrics.mempool_dropped_r29, 1,
+            "PublicMempool task MUST still shed under R-29 when Tier 1 is active"
+        );
+        assert_eq!(
+            be_metrics.claim_dropped_r29, 1,
+            "Claim task MUST still shed under R-29 when Tier 1 is active"
+        );
+        assert!(pm_cancel.load(Ordering::Acquire));
+        assert_eq!(
+            eval.mempool_evaluated.load(Ordering::Acquire),
+            0,
+            "R-29 shed PublicMempool task MUST NOT run evaluate_opportunity_task"
+        );
+        let observed = eval
+            .shed_observed
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        assert_eq!(
+            observed,
+            vec![(OpportunitySource::PublicMempool, shed_tx_hash)],
+            "R-29 shed PublicMempool MUST invoke observe_shed_opportunity with exact payload"
         );
     }
 }
