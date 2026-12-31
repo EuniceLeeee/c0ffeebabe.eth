@@ -1727,6 +1727,37 @@ impl SettlementAndPacker {
         candidates: &[SettlementCandidateInput],
         clock: &dyn RuntimeClock,
     ) -> Result<WaveSettlementOutcome, String> {
+        self.settle_and_pack_wave_with_session_and_compute_and_resizer(
+            revm_core,
+            session,
+            ctx,
+            compute_ctx,
+            candidates,
+            clock,
+            None::<fn(&SettlementCandidateInput, U256) -> Option<String>>,
+        )
+    }
+
+    /// Additive `R001` variant of [`Self::settle_and_pack_wave_with_session_and_compute`] that
+    /// accepts an optional child-resizer closure `recompile_child_at_amount(&cand, scaled_amount)`
+    /// (returning `None` for already-chunked cycles). When adding the 2nd/3rd+ same-maker cycle to
+    /// a `0x16` bundle fails to lift profit due to cumulative slippage on a shared PropAMM pool,
+    /// retries once at 50% residual size on the warm [`R3aFrameSession`] and admits the child ONLY
+    /// when real sequential REVM marginal net profit is strictly `> 0`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn settle_and_pack_wave_with_session_and_compute_and_resizer<F>(
+        &self,
+        revm_core: Option<&RevmCoreInner>,
+        session: Option<&R3aFrameSession>,
+        ctx: &SettlementExecutionContext,
+        compute_ctx: SettlementComputeContext,
+        candidates: &[SettlementCandidateInput],
+        clock: &dyn RuntimeClock,
+        mut recompile_child_at_amount: Option<F>,
+    ) -> Result<WaveSettlementOutcome, String>
+    where
+        F: FnMut(&SettlementCandidateInput, U256) -> Option<String>,
+    {
         if ctx.is_cancelled_or_expired(clock) {
             return Ok(WaveSettlementOutcome {
                 winner: None,
@@ -1897,22 +1928,29 @@ impl SettlementAndPacker {
                 let mut best_packed_winner: Option<SettledWaveResult> = None;
                 let mut last_reject_reason: Option<String> = None;
 
-                for next_cand in selected.iter().skip(1) {
+                enum PackStepOutcome {
+                    Accepted(Vec<PackableCycleCandidate>, SettledWaveResult),
+                    Cancelled(String),
+                    StaleTip,
+                    NoRevmBackend,
+                    SlippageOrNoImprovement(String),
+                    HardReject(String),
+                }
+
+                let try_pack_step = |cur_accepted: &[PackableCycleCandidate],
+                                     cur_best: Option<&SettledWaveResult>,
+                                     trial_cand: &PackableCycleCandidate,
+                                     require_strict_marginal_net: bool,
+                                     packed_revm_verified_flag: &mut bool|
+                 -> Result<PackStepOutcome, String> {
                     if ctx.is_cancelled_or_expired(clock) {
-                        return Ok(WaveSettlementOutcome {
-                            winner: None,
-                            cancelled: true,
-                            rejected_reason: Some("cancelled_or_deadline_expired".to_string()),
-                            packed_attempted: true,
-                            packed_revm_verified,
-                            packed_rejected_reason: Some(
-                                "cancelled_before_pack_step".to_string(),
-                            ),
-                        });
+                        return Ok(PackStepOutcome::Cancelled(
+                            "cancelled_before_pack_step".to_string(),
+                        ));
                     }
-                    let mut trial_selected = Vec::with_capacity(accepted_pack.len() + 1);
-                    trial_selected.extend(accepted_pack.iter().cloned());
-                    trial_selected.push(next_cand.clone());
+                    let mut trial_selected = Vec::with_capacity(cur_accepted.len() + 1);
+                    trial_selected.extend(cur_accepted.iter().cloned());
+                    trial_selected.push(trial_cand.clone());
 
                     let payload = match disjoint_cycle_packer::build_packed_multi_cycle_payload(
                         &trial_selected,
@@ -1920,8 +1958,9 @@ impl SettlementAndPacker {
                     ) {
                         Ok(p) => p,
                         Err(e) => {
-                            last_reject_reason = Some(format!("pack_payload_error: {e}"));
-                            continue;
+                            return Ok(PackStepOutcome::HardReject(format!(
+                                "pack_payload_error: {e}"
+                            )));
                         }
                     };
 
@@ -1933,8 +1972,9 @@ impl SettlementAndPacker {
                         &base_fee_bi,
                         &u256_to_bigint(self.config.min_net_profit_wei),
                     ) {
-                        last_reject_reason = Some("packed_failed_gate2_precheck".to_string());
-                        continue;
+                        return Ok(PackStepOutcome::HardReject(
+                            "packed_failed_gate2_precheck".to_string(),
+                        ));
                     }
 
                     let sim_result = match revm_core {
@@ -1955,27 +1995,19 @@ impl SettlementAndPacker {
                                 Ok(res) => Some(res),
                                 Err(e) => {
                                     if e == "cancelled_or_deadline_expired" {
-                                        return Ok(WaveSettlementOutcome {
-                                            winner: None,
-                                            cancelled: true,
-                                            rejected_reason: Some(e),
-                                            packed_attempted: true,
-                                            packed_revm_verified,
-                                            packed_rejected_reason: Some(
-                                                "cancelled_during_revm_verify".to_string(),
-                                            ),
-                                        });
+                                        return Ok(PackStepOutcome::Cancelled(
+                                            "cancelled_during_revm_verify".to_string(),
+                                        ));
                                     }
-                                    last_reject_reason = Some(format!("revm_verify_error: {e}"));
-                                    None
+                                    return Ok(PackStepOutcome::HardReject(format!(
+                                        "revm_verify_error: {e}"
+                                    )));
                                 }
                             }
                         }
                         None => {
                             if self.config.require_revm_verification_for_packed {
-                                last_reject_reason =
-                                    Some("revm_backend_unavailable_for_packed".to_string());
-                                None
+                                return Ok(PackStepOutcome::NoRevmBackend);
                             } else {
                                 let sum_gross: U256 = trial_selected
                                     .iter()
@@ -2001,25 +2033,23 @@ impl SettlementAndPacker {
                     };
 
                     let Some(ver) = sim_result else {
-                        if revm_core.is_none() && self.config.require_revm_verification_for_packed {
-                            break;
-                        }
-                        continue;
+                        return Ok(PackStepOutcome::HardReject(
+                            "revm_verify_none".to_string(),
+                        ));
                     };
                     if ver.stale_tip {
-                        last_reject_reason = Some("stale_tip".to_string());
-                        break;
+                        return Ok(PackStepOutcome::StaleTip);
                     }
                     if !ver.ok || ver.gross_profit_wei.is_zero() {
-                        last_reject_reason = Some(
+                        return Ok(PackStepOutcome::SlippageOrNoImprovement(
                             ver.evm_error
                                 .clone()
                                 .unwrap_or_else(|| "packed_revm_failed".to_string()),
-                        );
-                        continue;
+                        ));
                     }
 
-                    packed_revm_verified = packed_revm_verified || revm_core.is_some();
+                    *packed_revm_verified_flag =
+                        *packed_revm_verified_flag || revm_core.is_some();
                     let eval_inp = EvaluatePackedMultiCycleInput {
                         payload,
                         packed_gross_weth: u256_to_bigint(ver.gross_profit_wei),
@@ -2051,8 +2081,9 @@ impl SettlementAndPacker {
                     let Some(packed_res) =
                         disjoint_cycle_packer::evaluate_packed_multi_cycle_settlement(&eval_inp)?
                     else {
-                        last_reject_reason = Some("packed_failed_gate1_gate2_or_gate3".to_string());
-                        continue;
+                        return Ok(PackStepOutcome::SlippageOrNoImprovement(
+                            "packed_failed_gate1_gate2_or_gate3".to_string(),
+                        ));
                     };
 
                     // P1-08: Fail-closed narrowing BEFORE final REVM verification!
@@ -2063,8 +2094,9 @@ impl SettlementAndPacker {
                         ),
                         bigint_to_u64_checked(&packed_res.resolved_pre_refund_inner_gas),
                     ) else {
-                        last_reject_reason = Some("packed_economic_narrowing_overflow".to_string());
-                        continue;
+                        return Ok(PackStepOutcome::HardReject(
+                            "packed_economic_narrowing_overflow".to_string(),
+                        ));
                     };
 
                     // P0-02: Fail-closed exact union of `(pinned_venue_versions, shared_state_versions)`
@@ -2077,14 +2109,16 @@ impl SettlementAndPacker {
                         .filter(|&i| i < candidates.len())
                         .collect();
                     if selected_indices.len() != trial_selected.len() {
-                        last_reject_reason = Some("packed_selected_index_mismatch".to_string());
-                        continue;
+                        return Ok(PackStepOutcome::HardReject(
+                            "packed_selected_index_mismatch".to_string(),
+                        ));
                     }
                     let Some(deps_union) = WaveDependencyVersions::try_union_all(
                         selected_indices.iter().map(|&i| &candidates[i].dependencies),
                     ) else {
-                        last_reject_reason = Some("packed_quote_version_conflict".to_string());
-                        continue;
+                        return Ok(PackStepOutcome::HardReject(
+                            "packed_quote_version_conflict".to_string(),
+                        ));
                     };
 
                     // P0-11: Mandatory final REVM verification on EXACT final `0x17` calldata,
@@ -2108,20 +2142,12 @@ impl SettlementAndPacker {
                         ) {
                         Ok(Ok(triple)) => triple,
                         Ok(Err(err_reason)) => {
-                            last_reject_reason = Some(err_reason);
-                            continue;
+                            return Ok(PackStepOutcome::SlippageOrNoImprovement(err_reason));
                         }
                         Err(e) if e == "cancelled_or_deadline_expired" => {
-                            return Ok(WaveSettlementOutcome {
-                                winner: None,
-                                cancelled: true,
-                                rejected_reason: Some(e),
-                                packed_attempted: true,
-                                packed_revm_verified,
-                                packed_rejected_reason: Some(
-                                    "cancelled_during_final_verify".to_string(),
-                                ),
-                            });
+                            return Ok(PackStepOutcome::Cancelled(
+                                "cancelled_during_final_verify".to_string(),
+                            ));
                         }
                         Err(e) => return Err(e),
                     };
@@ -2132,18 +2158,29 @@ impl SettlementAndPacker {
 
                     // U2 Guard 3: ONLY accept/replace if actual REVM-verified gross/bid/net
                     // strictly dominate BOTH primary single-cycle AND any prior accepted prefix!
+                    // For a 50% scale-down retry, require STRICT positive marginal net profit
+                    // (`verified_net_wei > prev_net`)!
                     let beats_primary = ver.gross_profit_wei
                         > primary_settled.economics.gross_profit_wei
                         && narrowed.coinbase_bid_wei > primary_settled.economics.coinbase_bid_wei
-                        && verified_net_wei >= primary_settled.economics.expected_net_profit_wei;
-                    let beats_prev = best_packed_winner.as_ref().is_none_or(|prev| {
+                        && if require_strict_marginal_net {
+                            verified_net_wei > primary_settled.economics.expected_net_profit_wei
+                        } else {
+                            verified_net_wei >= primary_settled.economics.expected_net_profit_wei
+                        };
+                    let beats_prev = cur_best.is_none_or(|prev| {
                         ver.gross_profit_wei > prev.economics.gross_profit_wei
                             && narrowed.coinbase_bid_wei > prev.economics.coinbase_bid_wei
-                            && verified_net_wei >= prev.economics.expected_net_profit_wei
+                            && if require_strict_marginal_net {
+                                verified_net_wei > prev.economics.expected_net_profit_wei
+                            } else {
+                                verified_net_wei >= prev.economics.expected_net_profit_wei
+                            }
                     });
                     if !beats_primary || !beats_prev {
-                        last_reject_reason = Some("packed_revm_net_or_bid_no_improvement".to_string());
-                        continue;
+                        return Ok(PackStepOutcome::SlippageOrNoImprovement(
+                            "packed_revm_net_or_bid_no_improvement".to_string(),
+                        ));
                     }
 
                     let selected_cycle_indices: Vec<u32> = selected_indices
@@ -2196,32 +2233,154 @@ impl SettlementAndPacker {
                         received_at_ms: ctx.received_at_ms,
                         eval_started_at_ms: ctx.eval_started_at_ms,
                     };
-
-                    accepted_pack = trial_selected;
                     let packed_amount_in_raw =
                         bigint_to_u256_checked(&packed_res.payload.total_amount_in_weth)
                             .unwrap_or(primary_cand.amount_in_raw);
-                    best_packed_winner = Some(SettledWaveResult {
-                        kind: WaveSettlementWinnerKind::PackedMultiCycle0x16,
-                        economics,
-                        optimal_amount_in_raw: packed_amount_in_raw,
-                        wave_candidate,
-                        bribe_mode: packed_res.decision.bribe_mode,
-                        sweep_mode: Some(packed_res.sweep_mode),
-                        selected_cycle_indices,
-                        packed_cycle_count: packed_res.payload.selected.len(),
-                        packed_verification: Some(ver),
-                        final_sweep_verification: final_ver,
-                        on_chain_floor_payout_wei,
-                        packed_safe_raw_swap_gas: bigint_to_u64_checked(
-                            &packed_res.safe_packed_raw_swap_gas,
-                        ),
-                        secondary_evaporable_refund: bigint_to_u64_checked(
-                            &packed_res.secondary_evaporable_refund,
-                        ),
-                        chunk_count: None,
-                        scale_down_bps: None,
-                    });
+                    Ok(PackStepOutcome::Accepted(
+                        trial_selected,
+                        SettledWaveResult {
+                            kind: WaveSettlementWinnerKind::PackedMultiCycle0x16,
+                            economics,
+                            optimal_amount_in_raw: packed_amount_in_raw,
+                            wave_candidate,
+                            bribe_mode: packed_res.decision.bribe_mode,
+                            sweep_mode: Some(packed_res.sweep_mode),
+                            selected_cycle_indices,
+                            packed_cycle_count: packed_res.payload.selected.len(),
+                            packed_verification: Some(ver),
+                            final_sweep_verification: final_ver,
+                            on_chain_floor_payout_wei,
+                            packed_safe_raw_swap_gas: bigint_to_u64_checked(
+                                &packed_res.safe_packed_raw_swap_gas,
+                            ),
+                            secondary_evaporable_refund: bigint_to_u64_checked(
+                                &packed_res.secondary_evaporable_refund,
+                            ),
+                            chunk_count: None,
+                            scale_down_bps: None,
+                        },
+                    ))
+                };
+
+                for next_cand in selected.iter().skip(1) {
+                    match try_pack_step(
+                        &accepted_pack,
+                        best_packed_winner.as_ref(),
+                        next_cand,
+                        false,
+                        &mut packed_revm_verified,
+                    )? {
+                        PackStepOutcome::Accepted(new_pack, winner) => {
+                            accepted_pack = new_pack;
+                            best_packed_winner = Some(winner);
+                        }
+                        PackStepOutcome::Cancelled(reason) => {
+                            return Ok(WaveSettlementOutcome {
+                                winner: None,
+                                cancelled: true,
+                                rejected_reason: Some("cancelled_or_deadline_expired".to_string()),
+                                packed_attempted: true,
+                                packed_revm_verified,
+                                packed_rejected_reason: Some(reason),
+                            });
+                        }
+                        PackStepOutcome::StaleTip => {
+                            last_reject_reason = Some("stale_tip".to_string());
+                            break;
+                        }
+                        PackStepOutcome::NoRevmBackend => {
+                            last_reject_reason =
+                                Some("revm_backend_unavailable_for_packed".to_string());
+                            break;
+                        }
+                        PackStepOutcome::HardReject(reason) => {
+                            last_reject_reason = Some(reason);
+                        }
+                        PackStepOutcome::SlippageOrNoImprovement(reason) => {
+                            last_reject_reason = Some(reason);
+                            // R001 Cut 3: When a 2nd/3rd+ same-maker unchunked child fails to lift
+                            // net profit due to cumulative slippage on a shared PropAMM pool, try
+                            // ONE 50% residual scale-down recompile on the warm `R3aFrameSession`
+                            // and admit ONLY if real sequential REVM marginal net profit is `> 0`.
+                            if revm_core.is_some() && !ctx.is_cancelled_or_expired(clock) {
+                                if let Some(ref mut resizer) = recompile_child_at_amount {
+                                    if let Some(orig_cand) = usize::try_from(next_cand.cycle_index)
+                                        .ok()
+                                        .and_then(|i| candidates.get(i))
+                                    {
+                                        let half_amount = orig_cand.amount_in_raw / U256::from(2u64);
+                                        if !half_amount.is_zero()
+                                            && half_amount < orig_cand.amount_in_raw
+                                        {
+                                            if let Some(scaled_cd_hex) =
+                                                resizer(orig_cand, half_amount)
+                                            {
+                                                if scaled_cd_hex != next_cand.execute_calldata_hex {
+                                                    let mut scaled_cand = next_cand.clone();
+                                                    scaled_cand.execute_calldata_hex =
+                                                        scaled_cd_hex;
+                                                    scaled_cand.amount_in_weth =
+                                                        u256_to_bigint(half_amount);
+                                                    let half_gross =
+                                                        &next_cand.gross_profit_weth / BigInt::from(2u8);
+                                                    let gas_cost =
+                                                        &next_cand.gas_used * &base_fee_bi;
+                                                    scaled_cand.gross_profit_weth =
+                                                        half_gross.clone();
+                                                    scaled_cand.est_net_wei =
+                                                        if half_gross > gas_cost {
+                                                            half_gross - gas_cost
+                                                        } else {
+                                                            BigInt::from(0u8)
+                                                        };
+                                                    match try_pack_step(
+                                                        &accepted_pack,
+                                                        best_packed_winner.as_ref(),
+                                                        &scaled_cand,
+                                                        true,
+                                                        &mut packed_revm_verified,
+                                                    )? {
+                                                        PackStepOutcome::Accepted(
+                                                            new_pack,
+                                                            winner,
+                                                        ) => {
+                                                            accepted_pack = new_pack;
+                                                            best_packed_winner = Some(winner);
+                                                        }
+                                                        PackStepOutcome::Cancelled(c_reason) => {
+                                                            return Ok(WaveSettlementOutcome {
+                                                                winner: None,
+                                                                cancelled: true,
+                                                                rejected_reason: Some(
+                                                                    "cancelled_or_deadline_expired"
+                                                                        .to_string(),
+                                                                ),
+                                                                packed_attempted: true,
+                                                                packed_revm_verified,
+                                                                packed_rejected_reason: Some(
+                                                                    c_reason,
+                                                                ),
+                                                            });
+                                                        }
+                                                        PackStepOutcome::StaleTip => {
+                                                            last_reject_reason =
+                                                                Some("stale_tip".to_string());
+                                                            break;
+                                                        }
+                                                        PackStepOutcome::NoRevmBackend
+                                                        | PackStepOutcome::HardReject(_)
+                                                        | PackStepOutcome::SlippageOrNoImprovement(
+                                                            _,
+                                                        ) => {}
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 if let Some(winner) = best_packed_winner {

@@ -6353,8 +6353,13 @@ impl ProductionL0EdgeQuoter {
             let mut cached_slot_retry_tokens: Vec<Address> = Vec::new();
             let mut seen_retry_tokens: HashSet<Address> = HashSet::new();
             let mut env_sensitive_candidates: Vec<EnvSensitiveCandidate> = Vec::new();
+            let mut unbound_variant_retry_candidates: Vec<(
+                usize,
+                Vec<WireMdbxAccountOverride>,
+                bool,
+            )> = Vec::new();
 
-            for ((req_idx, cd, _, used_cached), det) in executed_pairs {
+            for ((req_idx, cd, extra_ov, used_cached), det) in executed_pairs {
                 let req = &reqs[req_idx];
                 if !det.wire.ok {
                     let msg = det
@@ -6371,6 +6376,11 @@ impl ProductionL0EdgeQuoter {
                         if !det.wire.witnessed_slots.is_empty() && collector.is_target_edge(req) {
                             collector.record_edge_witnessed_slots(req, &det.wire.witnessed_slots);
                         }
+                    }
+                    if !leg_session.has_static_or_learned_binding(&req.edge_id)
+                        && leg_session.is_multi_variant_family_edge(&req.edge_id)
+                    {
+                        unbound_variant_retry_candidates.push((req_idx, extra_ov, used_cached));
                     }
                     results[req_idx] = Some(Ok(EdgeProbeResult {
                         amount_in_raw: req.amount_in_raw,
@@ -6393,6 +6403,22 @@ impl ProductionL0EdgeQuoter {
                         let amount_spent = pre_in.saturating_sub(post_in);
                         let amount_out = post_out.saturating_sub(pre_out);
                         if !amount_out.is_zero() && !amount_spent.is_zero() {
+                            // R001 Cut 1: If an unbound multi-variant edge succeeds immediately on
+                            // its default 0th candidate (e.g. 30bps `v2-swap`), lock it right away!
+                            if !leg_session.has_static_or_learned_binding(&req.edge_id)
+                                && leg_session.is_multi_variant_family_edge(&req.edge_id)
+                            {
+                                if let Some((pk, pid, leg)) =
+                                    leg_session.default_compiled_variant_info(&req.edge_id)
+                                {
+                                    leg_session.record_learned_program_binding(
+                                        &req.edge_id,
+                                        pk,
+                                        pid,
+                                        leg,
+                                    );
+                                }
+                            }
                             if !used_cached && !req.token_in.is_zero() {
                                 succeeded_new_tokens.insert(req.token_in);
                             }
@@ -6429,11 +6455,23 @@ impl ProductionL0EdgeQuoter {
                                     erc20_slot_and_bal,
                                 });
                             }
-                        } else if let Some(ref collector) = self.readset_collector {
-                            if !det.wire.witnessed_slots.is_empty() && collector.is_target_edge(req)
+                        } else {
+                            if !leg_session.has_static_or_learned_binding(&req.edge_id)
+                                && leg_session.is_multi_variant_family_edge(&req.edge_id)
                             {
-                                collector
-                                    .record_edge_witnessed_slots(req, &det.wire.witnessed_slots);
+                                unbound_variant_retry_candidates.push((
+                                    req_idx,
+                                    extra_ov,
+                                    used_cached,
+                                ));
+                            }
+                            if let Some(ref collector) = self.readset_collector {
+                                if !det.wire.witnessed_slots.is_empty()
+                                    && collector.is_target_edge(req)
+                                {
+                                    collector
+                                        .record_edge_witnessed_slots(req, &det.wire.witnessed_slots);
+                                }
                             }
                         }
                         results[req_idx] = Some(Ok(EdgeProbeResult {
@@ -6456,6 +6494,15 @@ impl ProductionL0EdgeQuoter {
                                 collector
                                     .record_edge_witnessed_slots(req, &det.wire.witnessed_slots);
                             }
+                        }
+                        if !leg_session.has_static_or_learned_binding(&req.edge_id)
+                            && leg_session.is_multi_variant_family_edge(&req.edge_id)
+                        {
+                            unbound_variant_retry_candidates.push((
+                                req_idx,
+                                extra_ov,
+                                used_cached,
+                            ));
                         }
                         if used_cached && !req.token_in.is_zero() {
                             if seen_retry_tokens.insert(req.token_in) {
@@ -6650,6 +6697,22 @@ impl ProductionL0EdgeQuoter {
                                             let amount_spent = pre_in.saturating_sub(post_in);
                                             let amount_out = post_out.saturating_sub(pre_out);
                                             if !amount_out.is_zero() && !amount_spent.is_zero() {
+                                                if !leg_session
+                                                    .has_static_or_learned_binding(&req.edge_id)
+                                                    && leg_session
+                                                        .is_multi_variant_family_edge(&req.edge_id)
+                                                {
+                                                    if let Some((pk, pid, leg)) = leg_session
+                                                        .default_compiled_variant_info(&req.edge_id)
+                                                    {
+                                                        leg_session.record_learned_program_binding(
+                                                            &req.edge_id,
+                                                            pk,
+                                                            pid,
+                                                            leg,
+                                                        );
+                                                    }
+                                                }
                                                 promoted.insert(req.token_in);
                                                 if let Some(ref collector) = self.readset_collector {
                                                     if !det.wire.witnessed_slots.is_empty() {
@@ -6726,6 +6789,158 @@ impl ProductionL0EdgeQuoter {
                                 if let Some(&slot) = changed_tokens.get(&tok) {
                                     guard.insert((tok, self.executor), slot);
                                 }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // R001 Cut 1: Batched multi-variant trial (`[1..=12]`) on the SAME pinned REVM block
+            // state for unbound multi-variant edges that reverted or returned 0 on their default
+            // 0th candidate in Point A (never mis-binds standard V2 pools to `solidly-stable`!).
+            if !unbound_variant_retry_candidates.is_empty() {
+                const MAX_UNBOUND_VARIANT_TRIALS: usize = 12;
+                let mut variant_runnable: Vec<RunnableDirtyEdgeItem> = Vec::new();
+                let mut variant_meta: Vec<(usize, String, String, CompiledExecutionLeg)> = Vec::new();
+                for (req_idx, extra_ov, used_cached) in unbound_variant_retry_candidates {
+                    let already_succeeded = matches!(
+                        results[req_idx],
+                        Some(Ok(ref r))
+                            if r.amount_out_raw.is_some_and(|v| !v.is_zero())
+                                && r.amount_spent_raw.is_some_and(|v| !v.is_zero())
+                    );
+                    if already_succeeded {
+                        continue;
+                    }
+                    let req = &reqs[req_idx];
+                    if leg_session.has_static_or_learned_binding(&req.edge_id) {
+                        continue;
+                    }
+                    let variants = leg_session.compile_unbound_candidate_variants(&req.edge_id);
+                    for (prog_key, prog_id, leg) in
+                        variants.into_iter().skip(1).take(MAX_UNBOUND_VARIANT_TRIALS)
+                    {
+                        if let Ok(cd) = compile_l0_single_leg_dirty_evm_calldata(
+                            self.executor,
+                            self.recorder,
+                            req.token_in,
+                            req.token_out,
+                            req.amount_in_raw,
+                            &leg.program,
+                            gas_cap,
+                        ) {
+                            variant_runnable.push((req_idx, cd, extra_ov.clone(), used_cached));
+                            variant_meta.push((req_idx, prog_key, prog_id, leg));
+                        }
+                    }
+                }
+                if !variant_runnable.is_empty() {
+                    let variant_resp = match self.execute_dirty_evm_runnable_subbatch(
+                        &variant_runnable,
+                        reqs,
+                        block_number,
+                        block_hash,
+                        &mut effective_parent_hash,
+                        &mut target_env,
+                        max_native_eth_in,
+                        gas_cap,
+                        tip_following,
+                        use_hot,
+                        false,
+                    ) {
+                        Ok(r) => r,
+                        Err(err) => return vec![Err(err); reqs.len()],
+                    };
+                    let mut resolved_reqs: HashSet<usize> = HashSet::new();
+                    let mut variant_new_tokens: HashSet<Address> = HashSet::new();
+                    for (((req_idx, _, _, used_cached), (_, prog_key, prog_id, leg)), det) in
+                        variant_runnable
+                            .into_iter()
+                            .zip(variant_meta)
+                            .zip(variant_resp.results)
+                    {
+                        if resolved_reqs.contains(&req_idx) {
+                            continue;
+                        }
+                        if !det.wire.ok || !det.wire.status_ok {
+                            continue;
+                        }
+                        let req = &reqs[req_idx];
+                        if let Ok(L0DirtyEvmSingleLegDecoded::Success {
+                            pre_in,
+                            post_in,
+                            pre_out,
+                            post_out,
+                        }) = decode_l0_single_leg_dirty_evm_return_data(&det.wire.return_data)
+                        {
+                            let amount_spent = pre_in.saturating_sub(post_in);
+                            let amount_out = post_out.saturating_sub(pre_out);
+                            if !amount_out.is_zero() && !amount_spent.is_zero() {
+                                resolved_reqs.insert(req_idx);
+                                leg_session.record_learned_program_binding(
+                                    &req.edge_id,
+                                    prog_key,
+                                    Some(prog_id),
+                                    leg,
+                                );
+                                if !used_cached && !req.token_in.is_zero() {
+                                    variant_new_tokens.insert(req.token_in);
+                                }
+                                if let Some(ref collector) = self.readset_collector {
+                                    if !det.wire.witnessed_slots.is_empty() {
+                                        collector.record_edge_witnessed_slots(
+                                            req,
+                                            &det.wire.witnessed_slots,
+                                        );
+                                    }
+                                }
+                                if det.wire.env_sensitive_code_touched
+                                    && !req.amount_in_raw.is_zero()
+                                    && !is_partial_fill_quote_u256(
+                                        Some(req.amount_in_raw),
+                                        Some(amount_spent),
+                                    )
+                                {
+                                    let erc20_slot_and_bal = if req.token_in.is_zero() {
+                                        None
+                                    } else {
+                                        let slot = if used_cached {
+                                            cached_slots.get(&req.token_in).copied()
+                                        } else {
+                                            newly_discovered_slots.get(&req.token_in).copied()
+                                        };
+                                        slot.zip(token_in_balances.get(&req.token_in).copied())
+                                            .map(|((a, k), b)| (a, k, b))
+                                    };
+                                    env_sensitive_candidates.push(EnvSensitiveCandidate {
+                                        req_idx,
+                                        base_amount_in: req.amount_in_raw,
+                                        base_amount_out: amount_out,
+                                        base_amount_spent: amount_spent,
+                                        base_gas_used: det.wire.gas_used,
+                                        erc20_slot_and_bal,
+                                    });
+                                }
+                                results[req_idx] = Some(Ok(EdgeProbeResult {
+                                    amount_in_raw: req.amount_in_raw,
+                                    amount_out_raw: Some(amount_out),
+                                    amount_spent_raw: Some(amount_spent),
+                                    evm_revert_observed: false,
+                                    unsupported: false,
+                                    disable_for_run: false,
+                                    gas_used: det.wire.gas_used,
+                                }));
+                            }
+                        }
+                    }
+                    if !variant_new_tokens.is_empty() {
+                        let mut guard = self
+                            .erc20_balance_slots
+                            .write()
+                            .unwrap_or_else(|p| p.into_inner());
+                        for tok in variant_new_tokens {
+                            if let Some(&slot) = newly_discovered_slots.get(&tok) {
+                                guard.insert((tok, self.executor), slot);
                             }
                         }
                     }
@@ -11332,7 +11547,7 @@ struct ColdStartSeedOutcome {
 /// 1. `EntryMode::Live && cfg.fresh_prices` (default!): runs multi-hop FORWARD-propagation
 ///    cold-start L0 pricing (`P0-01`) over local Reth MDBX strictly via `ProductionL0EdgeQuoter`
 ///    (`revm_core::DirtyEvm` + shared `leg_session` + `StateDb::BlockReadCache`) at frozen
-const REPLAY_FIRST_BLOCK_L0_CACHE_SCHEMA_VERSION: u32 = 1;
+const REPLAY_FIRST_BLOCK_L0_CACHE_SCHEMA_VERSION: u32 = 2;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -11358,6 +11573,8 @@ struct ReplayFirstBlockL0Cache {
     token_to_weth_ratios: Vec<(Address, String, String)>,
     raw_readsets: Vec<SerializableRawEdgeReadSet>,
     erc20_balance_slots: Vec<(Address, Address, Address, U256)>,
+    #[serde(default)]
+    learned_program_bindings: Vec<(String, String, Option<String>)>,
     hops_executed: usize,
     propagated_token_count: usize,
 }
@@ -11641,6 +11858,12 @@ fn seed_initial_quote_overlay(
             l0_cfg.reference_weth_input,
             cold_elapsed_ms
         ));
+        let (static_bindings, learned_bindings, compiled_ok, compile_failures) =
+            leg_session_arc.binding_telemetry_summary();
+        let _ = boot.telemetry.emit_live_log_line(&format!(
+            "[searcher/leg-bindings] staticBindings={} learnedBindings={} compiledOk={} compileFailures={}",
+            static_bindings, learned_bindings, compiled_ok, compile_failures
+        ));
 
         // Post-cold-start live-tip convergence (`C12.0` explicit 4-state convergence machine:
         // `Converged / Retryable / Reorg / Fatal`): during the ~15-40s full-graph cold start, live
@@ -11869,6 +12092,7 @@ fn seed_initial_quote_overlay(
                 .into_iter()
                 .map(|(tok, owner, storage_addr, slot)| ((tok, owner), (storage_addr, slot)))
                 .collect();
+            leg_session_arc.restore_learned_program_bindings(&cached.learned_program_bindings);
             (
                 cached.quote_map,
                 cached.quote_gas_used,
@@ -11967,6 +12191,7 @@ fn seed_initial_quote_overlay(
                         })
                         .collect(),
                     erc20_balance_slots: serializable_slots,
+                    learned_program_bindings: leg_session_arc.snapshot_learned_program_bindings(),
                     hops_executed: cold.hops_executed,
                     propagated_token_count: cold.propagated_token_count,
                 };
@@ -12078,6 +12303,12 @@ fn seed_initial_quote_overlay(
             propagated_token_count,
             l0_cfg.reference_weth_input,
             cold_elapsed_ms
+        ));
+        let (static_bindings, learned_bindings, compiled_ok, compile_failures) =
+            leg_session_arc.binding_telemetry_summary();
+        let _ = boot.telemetry.emit_live_log_line(&format!(
+            "[searcher/leg-bindings] staticBindings={} learnedBindings={} compiledOk={} compileFailures={}",
+            static_bindings, learned_bindings, compiled_ok, compile_failures
         ));
         let _ = boot.snapshots.publish(start_snap);
         return Ok(ColdStartSeedOutcome {
@@ -12512,7 +12743,7 @@ fn build_production_opportunity_evaluator_with_shared_and_env(
         overlay_dispatch_policy: resolve_overlay_dispatch_policy_from_env(env),
         mev_blocker_ab_breaker: Some(Arc::new(MevBlockerAbCircuitBreaker::default())),
         pass_b_max_hops_cap: resolve_pass_b_max_hops_from_env(env, cfg.max_hops as usize),
-        state_stream_max_maker_slots: cfg.state_stream_max_maker_slots.clamp(1, 2),
+        state_stream_max_maker_slots: cfg.state_stream_max_maker_slots.clamp(1, 3),
         blackbox_chunk_config,
         scale_down_config,
         ..UnifiedEvaluatorConfig::default()
@@ -26711,6 +26942,7 @@ mod tests {
                 witnessed_contracts: BTreeSet::from([oracle]),
             }],
             erc20_balance_slots: vec![(tok, pool, tok, U256::from(9u64))],
+            learned_program_bindings: Vec::new(),
             hops_executed: 3,
             propagated_token_count: 12,
         };

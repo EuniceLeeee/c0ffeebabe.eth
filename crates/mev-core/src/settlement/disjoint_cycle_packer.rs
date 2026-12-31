@@ -29,7 +29,7 @@ use super::execution_settlement::{
 };
 use num_bigint::BigInt;
 
-pub const MAX_PACKED_DISJOINT_CYCLES: usize = 4;
+pub const MAX_PACKED_DISJOINT_CYCLES: usize = 8;
 pub const MAX_PACKED_TOTAL_INNER_GAS: u64 = 8_000_000;
 const MAX_SUBSCRIPT_GAS_CAP: u64 = 15_000_000;
 const MIN_PRIMARY_SUBSCRIPT_GAS_CAP: u64 = 100_000;

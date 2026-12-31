@@ -54,7 +54,9 @@ use mev_selector_vm::declarative_execution::{
 };
 use mev_selector_vm::declarative_values::DeclVal;
 use mev_selector_vm::definition::SelectorNativeCatalog;
-use mev_selector_vm::runtime::CompiledSelectorProgramRuntime;
+use mev_selector_vm::runtime::{
+    order_execution_programs_for_trial, CompiledSelectorProgramRuntime,
+};
 use num_bigint::BigInt;
 
 use crate::flight_recorder::StallCode;
@@ -1204,22 +1206,52 @@ pub fn compile_selector_leg_runtime_program(
     let tin_str = format!("{token_in:#x}");
     let tout_str = format!("{token_out:#x}");
     let exec_str = format!("{executor:#x}");
+    let (token0, token1, direction) = if token_in < token_out {
+        (tin_str.clone(), tout_str.clone(), "zero-for-one")
+    } else {
+        (tout_str.clone(), tin_str.clone(), "one-for-zero")
+    };
 
     let mut route_obj = IndexMap::new();
     route_obj.insert("tokenIn".into(), DeclVal::String(tin_str.clone()));
     route_obj.insert("tokenOut".into(), DeclVal::String(tout_str.clone()));
     route_obj.insert("target".into(), DeclVal::String(pool_str.clone()));
     route_obj.insert("pool".into(), DeclVal::String(pool_str.clone()));
+    route_obj.insert("manager".into(), DeclVal::String(pool_str.clone()));
+    route_obj.insert("instanceKey".into(), DeclVal::String(pool_str.clone()));
+    route_obj.insert("direction".into(), DeclVal::String(direction.to_string()));
+
+    let mut mgr_binding = IndexMap::new();
+    mgr_binding.insert("manager".into(), DeclVal::String(pool_str.clone()));
 
     let mut desc_obj = IndexMap::new();
     desc_obj.insert("pool".into(), DeclVal::String(pool_str.clone()));
+    desc_obj.insert("poolAddress".into(), DeclVal::String(pool_str.clone()));
+    desc_obj.insert("target".into(), DeclVal::String(pool_str.clone()));
+    desc_obj.insert("hub".into(), DeclVal::String(pool_str.clone()));
+    desc_obj.insert("router".into(), DeclVal::String(pool_str.clone()));
     desc_obj.insert("tokenIn".into(), DeclVal::String(tin_str.clone()));
     desc_obj.insert("tokenOut".into(), DeclVal::String(tout_str.clone()));
+    desc_obj.insert("token0".into(), DeclVal::String(token0));
+    desc_obj.insert("token1".into(), DeclVal::String(token1));
+    desc_obj.insert("instanceKey".into(), DeclVal::String(pool_str.clone()));
+    desc_obj.insert("hookData".into(), DeclVal::String("0x".to_string()));
+    desc_obj.insert("managerBinding".into(), DeclVal::Object(mgr_binding));
 
     let mut source_obj = IndexMap::new();
     source_obj.insert("number".into(), DeclVal::Number(source_block_number as f64));
     source_obj.insert("generation".into(), DeclVal::Number(graph_generation as f64));
-    source_obj.insert("hash".into(), DeclVal::String(format!("{source_block_hash:#x}")));
+    source_obj.insert(
+        "hash".into(),
+        DeclVal::String(format!("{source_block_hash:#x}")),
+    );
+
+    let mut context_obj = IndexMap::new();
+    context_obj.insert(
+        "blockNumber".into(),
+        DeclVal::BigInt(BigInt::from(source_block_number)),
+    );
+    context_obj.insert("chainId".into(), DeclVal::BigInt(BigInt::from(1u64)));
 
     let mut input = IndexMap::new();
     input.insert("executor".into(), DeclVal::String(exec_str.clone()));
@@ -1233,33 +1265,29 @@ pub fn compile_selector_leg_runtime_program(
     input.insert("route".into(), DeclVal::Object(route_obj));
     input.insert("descriptor".into(), DeclVal::Object(desc_obj));
     input.insert("source".into(), DeclVal::Object(source_obj));
+    input.insert("context".into(), DeclVal::Object(context_obj));
 
-    let chosen = preferred_program_id
-        .and_then(|pid| {
-            exec_progs.iter().copied().find(|p| {
-                p.program_id == pid
-                    || p.raw
-                        .as_object()
-                        .and_then(|m| m.get("routes"))
-                        .and_then(|r| r.as_object())
-                        .and_then(|r| r.get("directions"))
-                        .and_then(|d| d.as_array())
-                        .is_some_and(|arr| {
-                            arr.iter().any(|dir| {
-                                dir.as_object()
-                                    .and_then(|dm| dm.get("id"))
-                                    .and_then(DeclVal::as_str)
-                                    .is_some_and(|id| pid.ends_with(id))
-                            })
-                        })
-            })
-        })
-        .unwrap_or(exec_progs[0]);
-
-    let rt = CompiledSelectorProgramRuntime::compile(family, chosen)?;
-    let opts = DeclarativeExecutionOptions::default();
-    let prog = rt.build_execution_program(&input, Some(&opts))?;
-    prog.bytes()
+    let ordered = order_execution_programs_for_trial(family, None, preferred_program_id);
+    let opts = DeclarativeExecutionOptions {
+        streamline_exact_clear_approval: true,
+        persistent_ensure_allowance: true,
+        elide_enclosing_flow_boundary_checks: true,
+        ..DeclarativeExecutionOptions::default()
+    };
+    let mut last_err = String::new();
+    for prog in ordered {
+        match CompiledSelectorProgramRuntime::compile(family, prog)
+            .and_then(|rt| rt.build_projected_execution_program(&input, Some(&opts)))
+            .and_then(|p| p.bytes())
+        {
+            Ok(bytes) if !bytes.is_empty() => return Ok(bytes),
+            Ok(_) => last_err = format!("program {} produced empty bytes", prog.program_id),
+            Err(e) => last_err = format!("program {}: {e}", prog.program_id),
+        }
+    }
+    Err(format!(
+        "failed to compile selector leg {sel_lower} on {pool_address:#x}: {last_err}"
+    ))
 }
 
 // ============================================================================
