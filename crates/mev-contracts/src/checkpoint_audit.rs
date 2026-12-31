@@ -330,6 +330,9 @@ pub struct CheckpointRecordV1 {
     /// C15.1: Same-nonce scale-down safety rung basis points (e.g. `Some(3500)` for 35%).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scale_down_bps: Option<u16>,
+    /// Raw hex-encoded BotVM transaction calldata (`"0x..."`) for real-Reth `CP-6` verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calldata_hex: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fail_or_revert_reason: Option<String>,
 
@@ -411,6 +414,7 @@ impl CheckpointRecordV1 {
             packed_makers: None,
             chunk_count: None,
             scale_down_bps: None,
+            calldata_hex: None,
             fail_or_revert_reason: None,
             submitted: None,
             channel: None,
@@ -798,6 +802,7 @@ mod tests {
         cp4.packed_makers = Some(vec!["Goliath".to_string(), "Metric".to_string()]);
         cp4.chunk_count = Some(6);
         cp4.scale_down_bps = Some(3500);
+        cp4.calldata_hex = Some("0x1234567890abcdef".to_string());
         cp4.fail_or_revert_reason = None;
 
         let mut cp5 = CheckpointRecordV1::cp5_submit_receipt(
@@ -860,6 +865,7 @@ mod tests {
         assert!(!min_json.contains("all_rev_seats"));
         assert!(!min_json.contains("chunk_count"));
         assert!(!min_json.contains("scale_down_bps"));
+        assert!(!min_json.contains("calldata_hex"));
 
         // Verify BlockScan roundtrip as well so all 7 sources are exercised inside CheckpointRecordV1.
         let block_scan = CheckpointRecordV1::cp4_settle_bid(

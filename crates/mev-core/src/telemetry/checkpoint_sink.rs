@@ -100,6 +100,19 @@ fn normalize_record_for_write(rec: &mut CheckpointRecordV1, default_sha: &RwLock
     if let Some(ref mut err) = rec.builder_error {
         *err = scrub_log_secrets(err);
     }
+    if let Some(ref mut cd) = rec.calldata_hex {
+        let trimmed = cd.trim();
+        let valid = (trimmed.starts_with("0x") || trimmed.starts_with("0X"))
+            && trimmed.len() > 2
+            && trimmed[2..].bytes().all(|b| b.is_ascii_hexdigit());
+        if valid {
+            if trimmed.len() != cd.len() {
+                *cd = trimmed.to_string();
+            }
+        } else {
+            rec.calldata_hex = None;
+        }
+    }
 }
 
 enum CheckpointSinkCmd {

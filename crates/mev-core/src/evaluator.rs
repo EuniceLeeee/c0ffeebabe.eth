@@ -7084,6 +7084,12 @@ impl UnifiedOpportunityEvaluator {
         }
         rec.chunk_count = winner.chunk_count;
         rec.scale_down_bps = winner.scale_down_bps;
+        if fail_or_revert_reason.is_none() && !winner.wave_candidate.calldata.is_empty() {
+            rec.calldata_hex = Some(format!(
+                "0x{}",
+                hex::encode(winner.wave_candidate.calldata.as_ref())
+            ));
+        }
         rec.fail_or_revert_reason = fail_or_revert_reason;
         sink.record_checkpoint(rec);
     }

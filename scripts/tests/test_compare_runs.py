@@ -1415,6 +1415,188 @@ class TestCompareRunsAndCheckpointAudit(unittest.TestCase):
         self.assertEqual(report["competitorAlignment"]["cacheMisses"], 0)
         self.assertEqual(report["rethRpc"]["rpcCalls"], 0)
 
+    def test_cp6_missing_calldata_is_fail_closed_unverified(self) -> None:
+        run_dir = self.root / "no_cd_run"
+        cache_dir = self.root / "no_cd_cache"
+        bn = 26_740_830
+        write_competitor_block(
+            cache_dir,
+            bn,
+            [
+                make_arb(
+                    bn,
+                    tx_index=1,
+                    tx_hash="0x" + "88" * 32,
+                    arb_kind="U_propamm",
+                    canonical_pools=[POOL_PROP_1, POOL_V3_A],
+                    builder_pay_wei=1_000_000,
+                )
+            ],
+        )
+        write_jsonl(
+            run_dir / "checkpoints.jsonl",
+            [
+                make_cp_record(
+                    "CP-4",
+                    bn,
+                    seq=1,
+                    canonical_pools=[POOL_PROP_1, POOL_V3_A],
+                    sim_gross_wei="2000000",
+                    sim_base_gas_wei="100000",
+                    sim_coinbase_bid_wei="1500000",
+                    sim_gas_used=180_000,
+                ),
+                make_cp_record("CP-5", bn, seq=1, submitted=True, target_builders=["titan"]),
+            ],
+        )
+        report = compare_runs.compare_runs(
+            single_run_dir=str(run_dir),
+            competitor_cache=str(cache_dir),
+            reth_client=MockRethClient(),
+            with_cp6=True,
+            out_dir=str(self.root / "no_cd_out"),
+        )
+        self.assertEqual(report["cp6ClaimedWins"]["verdictCounts"], {"UNVERIFIED_NO_CALLDATA": 1})
+
+    def test_cp6_prestate_miner_parity_mismatch_fails_closed(self) -> None:
+        run_dir = self.root / "bad_parity_run"
+        cache_dir = self.root / "bad_parity_cache"
+        bn = 26_740_831
+        write_competitor_block(
+            cache_dir,
+            bn,
+            [
+                make_arb(
+                    bn,
+                    tx_index=1,
+                    tx_hash="0x" + "99" * 32,
+                    arb_kind="U_propamm",
+                    canonical_pools=[POOL_PROP_1, POOL_V3_A],
+                    builder_pay_wei=1_000_000,
+                )
+            ],
+        )
+        write_jsonl(
+            run_dir / "checkpoints.jsonl",
+            [
+                make_cp_record(
+                    "CP-4",
+                    bn,
+                    seq=1,
+                    canonical_pools=[POOL_PROP_1, POOL_V3_A],
+                    sim_gross_wei="2000000",
+                    sim_base_gas_wei="100000",
+                    sim_coinbase_bid_wei="1500000",
+                    sim_gas_used=180_000,
+                    calldata_hex="0x1234567890abcdef",
+                ),
+                make_cp_record("CP-5", bn, seq=1, submitted=True, target_builders=["titan"]),
+            ],
+        )
+
+        class MismatchReth(MockRethClient):
+            def call(self, method: str, params: List[Any], timeout: Optional[float] = None) -> Dict[str, Any]:
+                if method == "debug_traceCallMany" and params[2].get("tracer") == "prestateTracer":
+                    self.rpc_calls += 1
+                    miner = TITAN_MINER.lower()
+                    return {
+                        "jsonrpc": "2.0",
+                        "id": self.rpc_calls,
+                        "result": [[{"pre": {miner: {"balance": "0x1000"}}, "post": {miner: {"balance": "0x1001"}}}]],
+                    }
+                return super().call(method, params, timeout=timeout)
+
+        mock = MismatchReth(
+            calldata_outcomes={
+                bn: {
+                    "miner": TITAN_MINER,
+                    "gas_used": 180_000,
+                    "coinbase_wei": 1_500_000,
+                    "owner_sweep_wei": 5_000_000_000_000_000,
+                }
+            }
+        )
+        report = compare_runs.compare_runs(
+            single_run_dir=str(run_dir),
+            competitor_cache=str(cache_dir),
+            reth_client=mock,
+            with_cp6=True,
+            out_dir=str(self.root / "bad_parity_out"),
+        )
+        self.assertEqual(report["cp6ClaimedWins"]["verdictCounts"], {"LOST_REVERT": 1})
+
+    def test_rsi_gate_allows_dropping_old_ghost_wave_when_gaining_real_win(self) -> None:
+        old_dir = self.root / "gate_ok_old"
+        new_dir = self.root / "gate_ok_new"
+        cache_dir = self.root / "gate_ok_cache"
+        b_ghost = 26_740_840
+        b_win = 26_740_841
+        write_competitor_block(
+            cache_dir,
+            b_ghost,
+            [make_arb(b_ghost, tx_index=1, tx_hash="0x" + "aa" * 32, arb_kind="U_victim", canonical_pools=[POOL_V3_A, POOL_V3_B], builder_pay_wei=2_000_000, victim_tx_hash="0x" + "11" * 32)],
+        )
+        write_competitor_block(
+            cache_dir,
+            b_win,
+            [make_arb(b_win, tx_index=2, tx_hash="0x" + "bb" * 32, arb_kind="U_propamm", canonical_pools=[POOL_PROP_1, POOL_V3_A], builder_pay_wei=1_000_000)],
+        )
+        write_jsonl(
+            old_dir / "checkpoints.jsonl",
+            [
+                make_cp_record("CP-4", b_ghost, source="public-mempool", stream_name="public-mempool", seq=1, victim_tx_hash="0x" + "11" * 32, canonical_pools=[POOL_V3_A, POOL_V3_B], sim_gross_wei="500000", sim_base_gas_wei="100000", sim_coinbase_bid_wei="300000"),
+                make_cp_record("CP-1", b_win, seq=2, seen=True),
+            ],
+        )
+        write_jsonl(
+            new_dir / "checkpoints.jsonl",
+            [
+                make_cp_record("CP-1", b_ghost, source="public-mempool", stream_name="public-mempool", seq=1, victim_tx_hash="0x" + "11" * 32, seen=True),
+                make_cp_record("CP-4", b_win, seq=2, canonical_pools=[POOL_PROP_1, POOL_V3_A], sim_gross_wei="2000000", sim_base_gas_wei="100000", sim_coinbase_bid_wei="1500000", sim_gas_used=180_000, calldata_hex="0x1234567890abcdef"),
+                make_cp_record("CP-5", b_win, seq=2, submitted=True, target_builders=["titan"]),
+            ],
+        )
+        mock = MockRethClient(calldata_outcomes={b_win: {"miner": TITAN_MINER, "gas_used": 180_000, "coinbase_wei": 1_500_000, "owner_sweep_wei": 5_000_000_000_000_000}})
+        report = compare_runs.compare_runs(old_dir=str(old_dir), new_dir=str(new_dir), competitor_cache=str(cache_dir), reth_client=mock, with_cp6=True, out_dir=str(self.root / "gate_ok_out"))
+        self.assertEqual(report["competitorAlignment"]["totals"]["lost_vs_old"], 1)
+        gate = compare_runs.evaluate_rsi_gate(report)
+        self.assertTrue(gate["passed"], f"expected gate PASS, got {gate}")
+
+    def test_rsi_gate_fails_on_losing_verified_victim_win(self) -> None:
+        old_dir = self.root / "gate_fail_old"
+        new_dir = self.root / "gate_fail_new"
+        cache_dir = self.root / "gate_fail_cache"
+        b_vic = 26_740_850
+        b_p1 = 26_740_851
+        b_p2 = 26_740_852
+        write_competitor_block(cache_dir, b_vic, [make_arb(b_vic, tx_index=1, tx_hash="0x" + "cc" * 32, arb_kind="U_victim", canonical_pools=[POOL_V3_A, POOL_V3_B], builder_pay_wei=1_000_000, victim_tx_hash="0x" + "22" * 32)])
+        write_competitor_block(cache_dir, b_p1, [make_arb(b_p1, tx_index=1, tx_hash="0x" + "dd" * 32, arb_kind="U_propamm", canonical_pools=[POOL_PROP_1, POOL_V3_A], builder_pay_wei=1_000_000)])
+        write_competitor_block(cache_dir, b_p2, [make_arb(b_p2, tx_index=1, tx_hash="0x" + "ee" * 32, arb_kind="U_propamm", canonical_pools=[POOL_PROP_1, POOL_V3_B], builder_pay_wei=1_000_000)])
+        write_jsonl(
+            old_dir / "checkpoints.jsonl",
+            [
+                make_cp_record("CP-4", b_vic, source="public-mempool", stream_name="public-mempool", seq=1, victim_tx_hash="0x" + "22" * 32, canonical_pools=[POOL_V3_A, POOL_V3_B], sim_gross_wei="2000000", sim_base_gas_wei="100000", sim_coinbase_bid_wei="1500000", sim_gas_used=180_000, calldata_hex="0x111111111111"),
+                make_cp_record("CP-5", b_vic, source="public-mempool", stream_name="public-mempool", seq=1, submitted=True, target_builders=["titan"]),
+                make_cp_record("CP-1", b_p1, seq=2, seen=True),
+                make_cp_record("CP-1", b_p2, seq=3, seen=True),
+            ],
+        )
+        write_jsonl(
+            new_dir / "checkpoints.jsonl",
+            [
+                make_cp_record("CP-1", b_vic, source="public-mempool", stream_name="public-mempool", seq=1, victim_tx_hash="0x" + "22" * 32, seen=True),
+                make_cp_record("CP-4", b_p1, seq=2, canonical_pools=[POOL_PROP_1, POOL_V3_A], sim_gross_wei="2000000", sim_base_gas_wei="100000", sim_coinbase_bid_wei="1500000", sim_gas_used=180_000, calldata_hex="0x222222222222"),
+                make_cp_record("CP-5", b_p1, seq=2, submitted=True, target_builders=["titan"]),
+                make_cp_record("CP-4", b_p2, seq=3, canonical_pools=[POOL_PROP_1, POOL_V3_B], sim_gross_wei="2000000", sim_base_gas_wei="100000", sim_coinbase_bid_wei="1500000", sim_gas_used=180_000, calldata_hex="0x333333333333"),
+                make_cp_record("CP-5", b_p2, seq=3, submitted=True, target_builders=["titan"]),
+            ],
+        )
+        mock = MockRethClient(calldata_outcomes={b: {"miner": TITAN_MINER, "gas_used": 180_000, "coinbase_wei": 1_500_000, "owner_sweep_wei": 5_000_000_000_000_000} for b in (b_vic, b_p1, b_p2)})
+        report = compare_runs.compare_runs(old_dir=str(old_dir), new_dir=str(new_dir), competitor_cache=str(cache_dir), reth_client=mock, with_cp6=True, out_dir=str(self.root / "gate_fail_out"))
+        gate = compare_runs.evaluate_rsi_gate(report)
+        self.assertFalse(gate["passed"])
+        self.assertTrue(any("U_victim verified true wins regressed" in r for r in gate["reasons"]), f"unexpected reasons: {gate['reasons']}")
+
 
 if __name__ == "__main__":
     unittest.main()

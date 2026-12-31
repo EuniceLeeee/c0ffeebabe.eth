@@ -180,16 +180,42 @@ def _read_log_metadata(run_dir: str) -> Dict[str, Any]:
         "hasStdoutLog": False,
         "binaryGitSha": None,
         "runMode": None,
+        "perf": {
+            "evaluatedFrames": 0,
+            "preemptedCount": 0,
+            "preemptedRatePct": None,
+            "e2eP50Ms": None,
+            "e2eP90Ms": None,
+        },
     }
+    e2e_ms_vals: List[float] = []
+    evaluated_frames = 0
+    preempted_count = 0
+    score_json = os.path.join(run_dir, "live-smoke-score.json")
+    if os.path.isfile(score_json):
+        try:
+            sc = json.load(open(score_json, "r", encoding="utf-8"))
+            p2 = sc.get("point2SchedulerContention") or {}
+            p7 = sc.get("point7SettlementHealth") or {}
+            e2e = p7.get("e2eMs") or {}
+            vf = int(p7.get("validFrames") or 0)
+            pr = int(p2.get("preemptedCount") or 0)
+            meta["perf"] = {
+                "evaluatedFrames": vf,
+                "preemptedCount": pr,
+                "preemptedRatePct": round(pr * 100.0 / vf, 2) if vf > 0 else None,
+                "e2eP50Ms": e2e.get("p50"),
+                "e2eP90Ms": e2e.get("p90"),
+            }
+        except Exception:
+            pass
     for fname, flag in (("live.log", "hasLiveLog"), ("stdout.log", "hasStdoutLog")):
         fpath = os.path.join(run_dir, fname)
         if not os.path.isfile(fpath):
             continue
         meta[flag] = True
         with open(fpath, "r", encoding="utf-8", errors="replace") as fh:
-            for idx, raw_line in enumerate(fh):
-                if idx > 2000 and meta["binaryGitSha"] and meta["runMode"]:
-                    break
+            for raw_line in fh:
                 line = raw_line.strip()
                 if "[searcher/binary-identity]" in line and not meta["binaryGitSha"]:
                     kv = cpa.parse_kv(line)
@@ -203,6 +229,33 @@ def _read_log_metadata(run_dir: str) -> Dict[str, Any]:
                         meta["runMode"] = "dryrun"
                     elif "broadcast=true" in low or "mode=live" in low:
                         meta["runMode"] = "live"
+                elif "[searcher/state-stream]" in line:
+                    kv = cpa.parse_kv(line)
+                    if kv.get("outcome") is not None:
+                        evaluated_frames += 1
+                        if kv.get("outcome") == "preempted":
+                            preempted_count += 1
+                    e2e_us = cpa.parse_int(kv.get("e2eUs"))
+                    if e2e_us is not None:
+                        e2e_ms_vals.append(e2e_us / 1000.0)
+                    else:
+                        e2e_ms = cpa.parse_float(kv.get("e2eMs"))
+                        if e2e_ms is not None:
+                            e2e_ms_vals.append(e2e_ms)
+    if meta["perf"]["evaluatedFrames"] == 0 and evaluated_frames > 0:
+        e2e_ms_vals.sort()
+        def _pct(vals: List[float], q: float) -> Optional[float]:
+            if not vals:
+                return None
+            idx = max(0, min(len(vals) - 1, int(-(-len(vals) * q // 1)) - 1))
+            return round(vals[idx], 3)
+        meta["perf"] = {
+            "evaluatedFrames": evaluated_frames,
+            "preemptedCount": preempted_count,
+            "preemptedRatePct": round(preempted_count * 100.0 / evaluated_frames, 2),
+            "e2eP50Ms": _pct(e2e_ms_vals, 0.50),
+            "e2eP90Ms": _pct(e2e_ms_vals, 0.90),
+        }
     return meta
 
 
@@ -455,6 +508,7 @@ def load_run_artifacts(
         "hasShadowLog": bool(shadow_map),
         "hasLiveLog": log_meta["hasLiveLog"],
         "hasStdoutLog": log_meta["hasStdoutLog"],
+        "perf": log_meta["perf"],
         "frames": frames,
         "wavesByBlock": waves_by_block,
     }
@@ -807,7 +861,13 @@ def align_runs_with_competitors(
 
     per_block_rows: List[Dict[str, Any]] = []
     claimed_win_cases: List[Dict[str, Any]] = []
+    old_claimed_win_cases: List[Dict[str, Any]] = []
     totals: Counter = Counter()
+    by_kind: Dict[str, Counter] = {
+        "U_propamm": Counter(),
+        "U_victim": Counter(),
+        "U_public_other": Counter(),
+    }
 
     for bn in sorted({int(b) for b in blocks if int(b) > 0}):
         bmeta = cp0_blocks.get(str(bn)) or {}
@@ -835,15 +895,61 @@ def align_runs_with_competitors(
         for arb in arbs:
             comp_pay = int(arb["builderPayWei"])
             p_wave, p_reason = _pick_best_matching_wave(p_waves, arb)
-            o_wave, _o_reason = _pick_best_matching_wave(o_waves, arb) if is_ab else (None, None)
+            o_wave, o_reason = _pick_best_matching_wave(o_waves, arb) if is_ab else (None, None)
 
             p_hit = p_wave is not None
             o_hit = o_wave is not None
+            kind_bucket = by_kind.setdefault(arb["arbKind"], Counter())
+            kind_bucket["onchain_total"] += 1
 
             if o_hit:
                 old_matched += 1
+                kind_bucket["old_matched"] += 1
+                o_bid = _wave_bid(o_wave)
+                o_landed_ours = bool(
+                    o_wave.get("arb_tx_hash") and o_wave["arb_tx_hash"] == arb["txHash"]
+                )
+                if o_landed_ours or o_bid > comp_pay:
+                    kind_bucket["old_beats_competitor"] += 1
+                    old_claimed_win_cases.append(
+                        {
+                            "caseSource": "old_claimed_win",
+                            "blockNumber": bn,
+                            "txIndex": arb["txIndex"],
+                            "winnerTxHash": arb["txHash"],
+                            "winnerPayWei": comp_pay,
+                            "winnerGasUsed": int(arb["gasUsed"]),
+                            "arbKind": arb["arbKind"],
+                            "blockBuilder": builder,
+                            "makers": o_wave.get("packed_makers") or [],
+                            "landedOurs": o_landed_ours,
+                            "matchReason": o_reason,
+                            "wave": {
+                                "source": o_wave["source"],
+                                "streamName": o_wave["stream_name"],
+                                "seq": o_wave["seq"],
+                                "makerSlot": o_wave["maker_slot"],
+                                "simGrossWei": (
+                                    str(o_wave["sim_gross_wei"])
+                                    if o_wave.get("sim_gross_wei") is not None
+                                    else None
+                                ),
+                                "simCoinbaseBidWei": str(o_bid),
+                                "simGasUsed": o_wave.get("sim_gas_used"),
+                                "winnerKind": o_wave.get("winner_kind"),
+                                "packedCycles": o_wave.get("packed_cycles"),
+                                "slotOffsetMs": o_wave.get("slot_offset_ms"),
+                                "targetBuilders": o_wave.get("target_builders") or [],
+                                "overwrittenBy": o_wave.get("overwritten_by"),
+                                "replacementUuid": o_wave.get("replacement_uuid"),
+                                "calldataHex": o_wave.get("calldata_hex"),
+                                "arbTxHash": o_wave.get("arb_tx_hash"),
+                            },
+                        }
+                    )
             if p_hit:
                 new_matched += 1
+                kind_bucket["new_matched"] += 1
                 if arb["arbKind"] == "U_victim":
                     caught_victim += 1
                 elif arb["arbKind"] == "U_propamm":
@@ -859,6 +965,7 @@ def align_runs_with_competitors(
                 )
                 if landed_ours or p_bid > comp_pay:
                     beats_comp += 1
+                    kind_bucket["new_beats_competitor"] += 1
                     claimed_win_cases.append(
                         {
                             "caseSource": "claimed_win",
@@ -901,8 +1008,10 @@ def align_runs_with_competitors(
             if is_ab:
                 if p_hit and not o_hit:
                     gained_vs_old += 1
+                    kind_bucket["gained_vs_old"] += 1
                 elif o_hit and not p_hit:
                     lost_vs_old += 1
+                    kind_bucket["lost_vs_old"] += 1
 
         best_bid_gap = max(bid_gaps) if bid_gaps else None
         missed = onchain_total - new_matched
@@ -965,7 +1074,9 @@ def align_runs_with_competitors(
     return {
         "perBlock": per_block_rows,
         "totals": dict(totals),
+        "byKind": {k: dict(v) for k, v in by_kind.items()},
         "claimedWinCases": claimed_win_cases,
+        "oldClaimedWinCases": old_claimed_win_cases,
     }
 
 
@@ -1270,11 +1381,12 @@ def compare_runs(
         old_run=old_run,
     )
     claimed_win_cases = comp_aligned["claimedWinCases"]
+    old_claimed_win_cases = comp_aligned["oldClaimedWinCases"]
 
     bvm_addr = botvm_address or cpa.DEFAULT_BOTVM_ADDRESS
     bvm_owner = botvm_owner or cpa.DEFAULT_BOTVM_OWNER
     if with_cp6:
-        if reth is None and claimed_win_cases:
+        if reth is None and (claimed_win_cases or (mode == "ab_compare" and old_claimed_win_cases)):
             reth, reth_meta = cpa.create_reth_client(reth_rpc)
         cp6_res = cpa.evaluate_cp6_for_claimed_wins(
             reth=reth,
@@ -1286,6 +1398,18 @@ def compare_runs(
         )
         cp6_res["claimedWinCount"] = len(claimed_win_cases)
         apply_cp6_verdicts_to_rows(comp_aligned["perBlock"], cp6_res)
+        if mode == "ab_compare":
+            old_cp6_res = cpa.evaluate_cp6_for_claimed_wins(
+                reth=reth,
+                claimed_win_cases=old_claimed_win_cases,
+                blocks_meta=cp0.get("blocks") or {},
+                botvm_address=bvm_addr,
+                botvm_owner=bvm_owner,
+                max_cases=max_cp6_cases,
+            )
+            old_cp6_res["claimedWinCount"] = len(old_claimed_win_cases)
+        else:
+            old_cp6_res = None
     else:
         cp6_res = {
             "enabled": False,
@@ -1296,6 +1420,7 @@ def compare_runs(
             "verdictCounts": {},
             "cases": [],
         }
+        old_cp6_res = None
 
     if reth is not None:
         reth_meta["rpcCalls"] = int(getattr(reth, "rpc_calls", 0))
@@ -1314,6 +1439,7 @@ def compare_runs(
             "hasShadowLog": r["hasShadowLog"],
             "hasLiveLog": r["hasLiveLog"],
             "hasStdoutLog": r["hasStdoutLog"],
+            "perf": r.get("perf") or {},
         }
 
     runs_meta = (
@@ -1345,9 +1471,11 @@ def compare_runs(
             "ethUsdRefPrice": cp0.get("ethUsdRefPrice"),
             "wbtcEthRefPrice": cp0.get("wbtcEthRefPrice"),
             "totals": comp_aligned["totals"],
+            "byKind": comp_aligned["byKind"],
             "perBlock": comp_aligned["perBlock"],
         },
         "cp6ClaimedWins": cp6_res,
+        "oldCp6ClaimedWins": old_cp6_res,
         "elapsedSec": round(time.time() - t0, 3),
     }
 
@@ -1429,7 +1557,165 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default=None,
         help="Output directory for per_block_summary.{csv,md} and compare_report.json",
     )
+    parser.add_argument(
+        "--assert-rsi-gate",
+        action="store_true",
+        help="Opt-in RSI Gate-B assertion (exits 3 on failure; inert when omitted)",
+    )
+    parser.add_argument(
+        "--gate-receipt-out",
+        default=None,
+        help="Optional output path for SHA-bound rsi-gate-bc/v1 JSON receipt",
+    )
+    parser.add_argument(
+        "--external-cp6-witness",
+        default=None,
+        help="Optional external verified Gate-C deployed_botvm_calldata_trace witness JSON",
+    )
     return parser
+
+
+def _verified_win_keys(
+    cp6_block: Optional[Dict[str, Any]],
+    arb_kind: Optional[str] = None,
+) -> Set[Tuple[int, int]]:
+    out: Set[Tuple[int, int]] = set()
+    if not isinstance(cp6_block, dict):
+        return out
+    for c in cp6_block.get("cases") or []:
+        if arb_kind is not None and c.get("arbKind") != arb_kind:
+            continue
+        verdict = c.get("verdict")
+        if verdict == "LANDED_ONCHAIN":
+            out.add((int(c["blockNumber"]), int(c["txIndex"])))
+        elif verdict == "WOULD_LAND":
+            tr = c.get("traceResult") or {}
+            if (
+                c.get("replayFidelity") == "deployed_botvm_calldata_trace"
+                and tr.get("accountingParityOk") is True
+            ):
+                out.add((int(c["blockNumber"]), int(c["txIndex"])))
+    return out
+
+
+def _external_witness_verified(path: Optional[str]) -> bool:
+    if not path or not os.path.isfile(path):
+        return False
+    try:
+        doc = json.load(open(path, "r", encoding="utf-8"))
+    except Exception:
+        return False
+    return bool(
+        isinstance(doc, dict)
+        and doc.get("passed") is True
+        and doc.get("replayFidelity") == "deployed_botvm_calldata_trace"
+        and doc.get("accountingParityOk") is True
+        and doc.get("verdict") == "WOULD_LAND"
+    )
+
+
+def evaluate_rsi_gate(
+    report: Dict[str, Any],
+    external_witness_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    Opt-in RSI Gate-B verifier:
+      - Zero regression ONLY on verified true wins (`LANDED_ONCHAIN` or
+        `deployed_botvm_calldata_trace` + `accountingParityOk == True` `WOULD_LAND`)
+        separately for `U_propamm` and `U_victim` (dropping old reverting/ghost/outbid
+        waves is allowed and NEVER penalized!).
+      - Requires `net_verified_win_gain >= 1` OR a valid external Gate-C witness JSON.
+      - Enforces jitter-tolerant `wall-1x` latency/preemption bounds when both runs
+        have `>= 10` evaluated frames.
+    """
+    reasons: List[str] = []
+    if report.get("mode") != "ab_compare":
+        reasons.append("rsi gate requires ab_compare mode (--old and --new)")
+
+    new_cp6 = report.get("cp6ClaimedWins") or {}
+    old_cp6 = report.get("oldCp6ClaimedWins") or {}
+    if not new_cp6.get("enabled"):
+        reasons.append("rsi gate requires --with-cp6 (real BotVM v5 calldata verification)")
+
+    old_prop = _verified_win_keys(old_cp6, "U_propamm")
+    new_prop = _verified_win_keys(new_cp6, "U_propamm")
+    old_vic = _verified_win_keys(old_cp6, "U_victim")
+    new_vic = _verified_win_keys(new_cp6, "U_victim")
+    old_all = _verified_win_keys(old_cp6, None)
+    new_all = _verified_win_keys(new_cp6, None)
+
+    prop_lost = sorted(old_prop - new_prop)
+    vic_lost = sorted(old_vic - new_vic)
+    if prop_lost:
+        reasons.append(f"U_propamm verified true wins regressed: {prop_lost}")
+    if vic_lost:
+        reasons.append(f"U_victim verified true wins regressed: {vic_lost}")
+
+    ext_ok = _external_witness_verified(external_witness_path)
+    net_gain = len(new_all) - len(old_all)
+    if net_gain < 1 and not ext_ok:
+        reasons.append(
+            f"no net verified WOULD_LAND gain (old={len(old_all)}, new={len(new_all)}, delta={net_gain}) "
+            "and no valid --external-cp6-witness provided"
+        )
+
+    runs = report.get("runs") or {}
+    old_meta = runs.get("old") or {}
+    new_meta = runs.get("new") or {}
+    old_perf = old_meta.get("perf") or {}
+    new_perf = new_meta.get("perf") or {}
+    latency_check: Dict[str, Any] = {"checked": False}
+    if (
+        int(old_perf.get("evaluatedFrames") or 0) >= 10
+        and int(new_perf.get("evaluatedFrames") or 0) >= 10
+        and old_perf.get("e2eP50Ms") is not None
+        and new_perf.get("e2eP50Ms") is not None
+    ):
+        old_p50 = float(old_perf["e2eP50Ms"])
+        new_p50 = float(new_perf["e2eP50Ms"])
+        p50_limit = max(75.0, old_p50 * 1.30 + 15.0)
+        latency_check = {
+            "checked": True,
+            "oldP50Ms": old_p50,
+            "newP50Ms": new_p50,
+            "p50LimitMs": round(p50_limit, 3),
+        }
+        if new_p50 > p50_limit:
+            reasons.append(
+                f"e2e P50 latency regressed beyond tolerance: new={new_p50}ms > limit={p50_limit:.1f}ms (old={old_p50}ms)"
+            )
+        if old_perf.get("preemptedRatePct") is not None and new_perf.get("preemptedRatePct") is not None:
+            old_pr = float(old_perf["preemptedRatePct"])
+            new_pr = float(new_perf["preemptedRatePct"])
+            pr_limit = max(35.0, old_pr + 15.0)
+            latency_check["oldPreemptedRatePct"] = old_pr
+            latency_check["newPreemptedRatePct"] = new_pr
+            latency_check["preemptedLimitPct"] = round(pr_limit, 2)
+            if new_pr > pr_limit:
+                reasons.append(
+                    f"preempted rate regressed beyond tolerance: new={new_pr}% > limit={pr_limit:.1f}% (old={old_pr}%)"
+                )
+
+    new_sha = str(new_meta.get("binaryGitSha") or "")
+    old_sha = str(old_meta.get("binaryGitSha") or "")
+    return {
+        "schema": "rsi-gate-bc/v1",
+        "generatedAtUtc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "oldShortSha": old_sha[:12] if old_sha else None,
+        "newShortSha": new_sha[:12] if new_sha else None,
+        "newFullSha": new_sha if len(new_sha) == 40 else None,
+        "passed": len(reasons) == 0,
+        "reasons": reasons,
+        "externalWitnessAccepted": ext_ok,
+        "verifiedWins": {
+            "oldAll": len(old_all),
+            "newAll": len(new_all),
+            "netDelta": net_gain,
+            "U_propamm": {"old": len(old_prop), "new": len(new_prop), "lost": prop_lost},
+            "U_victim": {"old": len(old_vic), "new": len(new_vic), "lost": vic_lost},
+        },
+        "latencyCheck": latency_check,
+    }
 
 
 def main(argv: Optional[List[str]] = None) -> int:
@@ -1497,6 +1783,31 @@ def main(argv: Optional[List[str]] = None) -> int:
     print(f"[compare-runs] wrote: {art['csv']}")
     print(f"[compare-runs] wrote: {art['markdown']}")
     print(f"[compare-runs] wrote: {art['json']}")
+
+    if args.assert_rsi_gate or args.gate_receipt_out:
+        gate = evaluate_rsi_gate(report, external_witness_path=args.external_cp6_witness)
+        report["rsiGate"] = gate
+        if args.gate_receipt_out:
+            receipt_dir = os.path.dirname(os.path.abspath(args.gate_receipt_out))
+            if receipt_dir:
+                os.makedirs(receipt_dir, exist_ok=True)
+            tmp_path = f"{args.gate_receipt_out}.tmp.{os.getpid()}"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(gate, fh, indent=2)
+                fh.write("\n")
+            os.replace(tmp_path, args.gate_receipt_out)
+            print(f"[compare-runs] wrote gate receipt: {args.gate_receipt_out}")
+        if args.assert_rsi_gate:
+            if gate["passed"]:
+                print(
+                    f"[compare-runs] RSI_GATE PASS: old_wins={gate['verifiedWins']['oldAll']} "
+                    f"new_wins={gate['verifiedWins']['newAll']} delta={gate['verifiedWins']['netDelta']}"
+                )
+            else:
+                print("[compare-runs] RSI_GATE FAIL:", file=sys.stderr)
+                for r in gate["reasons"]:
+                    print(f"  - {r}", file=sys.stderr)
+                return 3
     return 0
 
 

@@ -72,6 +72,7 @@ CP_KINDS: Tuple[str, ...] = ("CP-1", "CP-2", "CP-3", "CP-4", "CP-5")
 CP6_VERDICTS: Tuple[str, ...] = (
     "LANDED_ONCHAIN",
     "WOULD_LAND",
+    "UNVERIFIED_NO_CALLDATA",
     "LOST_OUTBID",
     "LOST_REVERT",
     "LOST_GAS",
@@ -2065,6 +2066,14 @@ def _evaluate_cp6_candidates(
             elif owner_net <= 0:
                 verdict = "LOST_GAS"
                 reason = f"owner_net_wei={owner_net} <= 0 after gas={actual_gas}"
+            elif trace_result.get("accountingParityOk") is not True:
+                verdict = "LOST_REVERT"
+                reason = (
+                    f"prestate_miner_parity_failed "
+                    f"(parity={trace_result.get('accountingParityOk')}, "
+                    f"miner_delta={trace_result.get('minerBalanceDeltaWei')}, "
+                    f"paid={actual_paid_wei})"
+                )
             elif winner_pay_wei > 0 and actual_paid_wei <= winner_pay_wei:
                 gap = winner_pay_wei - actual_paid_wei
                 gas_diff_wei = max(0, actual_gas - winner_gas) * base_fee
@@ -2102,10 +2111,10 @@ def _evaluate_cp6_candidates(
                 )
             elif winner_pay_wei > 0 and sim_bid_wei > 0:
                 if sim_bid_wei > winner_pay_wei:
-                    verdict = "WOULD_LAND"
+                    verdict = "UNVERIFIED_NO_CALLDATA"
                     reason = (
-                        f"sim_bid={fmt_me(sim_bid_wei)} > winner={fmt_me(winner_pay_wei)} "
-                        "(builder matched)"
+                        f"no calldata_hex persisted; fail-closed refusing offline sim_bid "
+                        f"WOULD_LAND (sim_bid={fmt_me(sim_bid_wei)} > winner={fmt_me(winner_pay_wei)})"
                     )
                 else:
                     gap = winner_pay_wei - sim_bid_wei
@@ -2120,8 +2129,11 @@ def _evaluate_cp6_candidates(
                         verdict = "LOST_OUTBID"
                         reason = f"sim_bid={fmt_me(sim_bid_wei)} <= winner={fmt_me(winner_pay_wei)}"
             elif sim_bid_wei > 0:
-                verdict = "WOULD_LAND"
-                reason = f"sim_bid={fmt_me(sim_bid_wei)} on matched builder={block_builder} (no competing CP-0 winner)"
+                verdict = "UNVERIFIED_NO_CALLDATA"
+                reason = (
+                    f"no calldata_hex persisted; fail-closed refusing offline sim_bid "
+                    f"WOULD_LAND (sim_bid={fmt_me(sim_bid_wei)} on matched builder={block_builder})"
+                )
             else:
                 verdict = "LOST_REVERT"
                 reason = "no_positive_bid_or_reverted"

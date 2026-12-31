@@ -4537,6 +4537,9 @@ fn emit_cp5_disposition_checkpoint(
     rec.scale_down_bps = ctx
         .scale_down_bps
         .or_else(|| infer_scale_down_bps_from_uuid(&candidate.logical_replacement_uuid));
+    if !candidate.calldata.is_empty() {
+        rec.calldata_hex = Some(format!("0x{}", hex::encode(candidate.calldata.as_ref())));
+    }
     rec.submitted = Some(submitted);
     rec.channel = Some(channel_log_label(disp.channel).to_string());
     rec.target_builders = target_builders;
@@ -4598,7 +4601,7 @@ fn emit_cp5_endpoint_receipts(
     }
     let mode = em.checkpoint_run_mode();
     let sha = em.checkpoint_binary_git_sha();
-    for outcome in outcomes {
+    for (idx, outcome) in outcomes.iter().enumerate() {
         let source = infer_checkpoint_source_for_wave(&candidate.stream_name, outcome.channel);
         let maker_slot = infer_maker_slot_from_uuid(&candidate.logical_replacement_uuid, source);
         let mut rec = CheckpointRecordV1::cp5_submit_receipt(
@@ -4613,6 +4616,9 @@ fn emit_cp5_endpoint_receipts(
         .with_maker_slot(maker_slot);
         rec.chunk_count = ctx.chunk_count;
         rec.scale_down_bps = resolved_scale_bps;
+        if idx == 0 && !candidate.calldata.is_empty() {
+            rec.calldata_hex = Some(format!("0x{}", hex::encode(candidate.calldata.as_ref())));
+        }
         rec.submitted = Some(outcome.accepted || outcome.post_send_unknown || outcome.timed_out);
         rec.channel = Some(channel_log_label(outcome.channel).to_string());
         rec.target_builders = Some(vec![outcome.endpoint_name.clone()]);
