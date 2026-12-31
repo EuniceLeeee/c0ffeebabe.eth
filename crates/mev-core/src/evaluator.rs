@@ -11283,7 +11283,8 @@ fn recompile_unchunked_child_at_amount(
 }
 
 const BLACKBOX_CHUNK_TOP_K: usize = 3;
-const BLACKBOX_CHUNK_WALL_BUDGET_MS: u64 = 15;
+const BLACKBOX_CHUNK_WALL_BUDGET_MS: u64 = 45;
+const BLACKBOX_CHUNK_MIN_ENTRY_BUDGET_MS: u64 = 10;
 
 fn group_est_profit_key(cands: &[SettlementCandidateInput], base_fee_wei: u128) -> (U256, U256) {
     let base_fee = U256::from(base_fee_wei);
@@ -11424,7 +11425,7 @@ impl UnifiedOpportunityEvaluator {
     /// optimizer across ALL qualifying WETH single-cycle candidates (`(2..=4).contains(&len)` —
     /// NEVER excluding demoted or cross-maker groups!), sorted descending by estimated net profit
     /// and deduplicated by pool set up to `BLACKBOX_CHUNK_TOP_K` (`3`) within a strict
-    /// `BLACKBOX_CHUNK_WALL_BUDGET_MS` (`15 ms`) wall-clock budget via `clock.now_unix_ms()`.
+    /// `BLACKBOX_CHUNK_WALL_BUDGET_MS` (`45 ms`) wall-clock budget via `clock.now_unix_ms()`.
     ///
     /// Whenever a candidate strictly improves post-gas net profit via multi-chunking, upgrades its
     /// `SettlementCandidateInput` IN-PLACE (`execute_calldata_hex`, `gross_profit_weth`,
@@ -11547,6 +11548,7 @@ impl UnifiedOpportunityEvaluator {
                 cand_snapshot.amount_in_raw,
                 cand_snapshot.gross_profit_weth,
             );
+            let mut hit_soft_budget = false;
             let chunk_winner_opt = if let Some(cached) = chunk_probe_cache.get(&cache_key) {
                 cached.clone()
             } else {
@@ -11586,7 +11588,7 @@ impl UnifiedOpportunityEvaluator {
                     priority_tier: settle_compute_ctx.priority_tier,
                     stream_weight: settle_compute_ctx.stream_weight,
                 };
-                match optimize_blackbox_chunked_cycle(
+                let res = optimize_blackbox_chunked_cycle(
                     cfg,
                     compiler.as_ref(),
                     &probe_input,
@@ -11598,19 +11600,32 @@ impl UnifiedOpportunityEvaluator {
                             || (settlement_ctx.frame_deadline_ms > 0
                                 && sim_now_ms >= settlement_ctx.frame_deadline_ms)
                         {
+                            hit_soft_budget = true;
                             return Err("cancelled_or_deadline_expired".to_string());
                         }
-                        simulate_chunked_calldata_on_revm(&sim_ctx, compiled, clock)
+                        let sim_res = simulate_chunked_calldata_on_revm(&sim_ctx, compiled, clock);
+                        if matches!(&sim_res, Err(e) if e == "cancelled_or_deadline_expired") {
+                            hit_soft_budget = true;
+                        }
+                        sim_res
                     },
-                ) {
+                );
+                match res {
                     Ok(w_opt) => {
-                        chunk_probe_cache.insert(cache_key, w_opt.clone());
+                        if !hit_soft_budget {
+                            chunk_probe_cache.insert(cache_key, w_opt.clone());
+                        }
                         w_opt
                     }
-                    Err(e) if e == "cancelled_or_deadline_expired" => break,
+                    Err(e) if e == "cancelled_or_deadline_expired" => {
+                        hit_soft_budget = true;
+                        None
+                    }
                     Err(e) if is_fatal_infra_error(&e) => return Err(e),
                     Err(_) => {
-                        chunk_probe_cache.insert(cache_key, None);
+                        if !hit_soft_budget {
+                            chunk_probe_cache.insert(cache_key, None);
+                        }
                         None
                     }
                 }
@@ -11632,6 +11647,9 @@ impl UnifiedOpportunityEvaluator {
                         u8::try_from(w.chunk_count).unwrap_or(u8::MAX),
                     );
                 }
+            }
+            if hit_soft_budget {
+                break;
             }
         }
 
@@ -17629,7 +17647,8 @@ impl UnifiedOpportunityEvaluator {
 
         // Pass 2 (Post-Fast-Emit Bounded Chunk Upgrade): Runs ONCE after final hop fast `slot0`
         // has already emitted and BEFORE `slot1`/`slot2`, strictly capped at `BLACKBOX_CHUNK_TOP_K`
-        // (`3`) pool sets and `BLACKBOX_CHUNK_WALL_BUDGET_MS` (`15 ms`). Upgrades `slot0`
+        // (`3`) pool sets and `BLACKBOX_CHUNK_WALL_BUDGET_MS` (`45 ms`, anytime entry whenever
+        // `>= BLACKBOX_CHUNK_MIN_ENTRY_BUDGET_MS` = `10 ms` remains). Upgrades `slot0`
         // monotonically onto the SAME `replacementUuid` only when a candidate inside `slot0`'s
         // maker group actually improved via chunking AND strictly beats `best_submitted_net_wei`;
         // all upgraded candidates remain available in `per_hop_state.last_upgraded_inputs` for
@@ -17638,7 +17657,7 @@ impl UnifiedOpportunityEvaluator {
             || ctx
                 .clock
                 .now_unix_ms()
-                .saturating_add(BLACKBOX_CHUNK_WALL_BUDGET_MS)
+                .saturating_add(BLACKBOX_CHUNK_MIN_ENTRY_BUDGET_MS)
                 < frame_deadline_ms;
         if self.config.blackbox_chunk_config.enabled
             && !sizing_cancelled

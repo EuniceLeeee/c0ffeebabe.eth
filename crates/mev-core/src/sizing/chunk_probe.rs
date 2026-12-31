@@ -250,6 +250,16 @@ struct ProbeCacheKey {
     mode_tag: u8,
 }
 
+/// Soft timeout/cancellation sentinel returned by `sim_fn` when the per-frame chunking wall
+/// budget or cancellation token trips. `optimize_blackbox_chunked_cycle` treats this as an
+/// anytime early-stop signal (preserving `overall_best`) rather than a fatal error.
+const SOFT_CANCEL_OR_DEADLINE_ERR: &str = "cancelled_or_deadline_expired";
+
+enum EvalPointOutcome {
+    Evaluated(Option<Box<EvaluatedPoint>>),
+    BudgetExhausted,
+}
+
 fn mode_to_tag(mode: ChunkCompileMode) -> u8 {
     match mode {
         ChunkCompileMode::HoistedPush => 0,
@@ -344,10 +354,10 @@ where
                           total_amt: U256,
                           mode: ChunkCompileMode,
                           is_stage1: bool|
-     -> Result<Option<EvaluatedPoint>, String> {
+     -> Result<EvalPointOutcome, String> {
         if total_amt.is_zero() || !(MIN_BLACKBOX_CHUNKS..=effective_max_chunks).contains(&chunk_count)
         {
-            return Ok(None);
+            return Ok(EvalPointOutcome::Evaluated(None));
         }
         let key = ProbeCacheKey {
             leg_idx,
@@ -356,7 +366,7 @@ where
             mode_tag: mode_to_tag(mode),
         };
         if let Some(cached) = cache.get(&key) {
-            return Ok(cached.clone());
+            return Ok(EvalPointOutcome::Evaluated(cached.clone().map(Box::new)));
         }
 
         let amt_bi = u256_to_bigint(total_amt);
@@ -400,7 +410,7 @@ where
             Ok(c) => c,
             Err(_) => {
                 cache.insert(key, None);
-                return Ok(None);
+                return Ok(EvalPointOutcome::Evaluated(None));
             }
         };
 
@@ -410,7 +420,13 @@ where
             stage2_probes_run += 1;
         }
 
-        let sim = sim_fn(&compiled)?;
+        let sim = match sim_fn(&compiled) {
+            Ok(s) => s,
+            Err(e) if e == SOFT_CANCEL_OR_DEADLINE_ERR => {
+                return Ok(EvalPointOutcome::BudgetExhausted);
+            }
+            Err(e) => return Err(e),
+        };
         let net_wei = if sim.ok {
             signed_net_profit_wei(sim.gross_profit_wei, sim.gas_used, input.base_fee_wei)
         } else {
@@ -423,8 +439,17 @@ where
         };
         record_best(&ev);
         cache.insert(key, Some(ev.clone()));
-        Ok(Some(ev))
+        Ok(EvalPointOutcome::Evaluated(Some(Box::new(ev))))
     };
+
+    macro_rules! eval_or_stop {
+        ($lbl:lifetime, $leg:expr, $n:expr, $amt:expr, $mode:expr, $is_s1:expr) => {
+            match eval_point($leg, $n, $amt, $mode, $is_s1)? {
+                EvalPointOutcome::Evaluated(ev) => ev.map(|b| *b),
+                EvalPointOutcome::BudgetExhausted => break $lbl,
+            }
+        };
+    }
 
     // =========================================================================
     // Stage 1: Fast 1–2 probe black-box non-additivity trigger per leg
@@ -432,6 +457,7 @@ where
     let a_star = input.single_optimal_amount_in;
     let two_a_star = mul_div_u256(a_star, 2, 1).map(|v| clamp_amount(v, input.max_total_amount_in));
 
+    'search: {
     let mut triggered_legs: Vec<(usize, ChunkCompileMode, u128)> = Vec::new();
 
     for (leg_idx, leg) in extracted.legs.iter().enumerate() {
@@ -444,13 +470,13 @@ where
         // Probe 1A: N = 2 at total = A* (each chunk = A* / 2).
         // Detects convex/quadratic per-call-reset slippage immediately without scaling volume!
         let mut active_mode = preferred_mode;
-        let mut probe_1a = eval_point(leg_idx, 2, a_star, active_mode, true)?;
+        let mut probe_1a = eval_or_stop!('search, leg_idx, 2, a_star, active_mode, true);
         if probe_1a.as_ref().is_none_or(|p| !p.sim.ok) && active_mode == ChunkCompileMode::HoistedPush
         {
             // Structural fallback for balance-diff push pools where hoisting reverts:
             // retry Probe 1A with PerChunk transfer.
             active_mode = ChunkCompileMode::PerChunk;
-            probe_1a = eval_point(leg_idx, 2, a_star, active_mode, true)?;
+            probe_1a = eval_or_stop!('search, leg_idx, 2, a_star, active_mode, true);
         }
 
         if let Some(ref p1a) = probe_1a {
@@ -466,13 +492,13 @@ where
         // Only fall back to `PerChunk` on 1B if 1A had NOT already proved `HoistedPush` valid.
         let p1a_succeeded = probe_1a.as_ref().is_some_and(|p| p.sim.ok);
         if let Some(amt_2x) = two_a_star.filter(|&v| v > a_star) {
-            let mut probe_1b = eval_point(leg_idx, 2, amt_2x, active_mode, true)?;
+            let mut probe_1b = eval_or_stop!('search, leg_idx, 2, amt_2x, active_mode, true);
             if !p1a_succeeded
                 && probe_1b.as_ref().is_none_or(|p| !p.sim.ok)
                 && active_mode == ChunkCompileMode::HoistedPush
             {
                 active_mode = ChunkCompileMode::PerChunk;
-                probe_1b = eval_point(leg_idx, 2, amt_2x, active_mode, true)?;
+                probe_1b = eval_or_stop!('search, leg_idx, 2, amt_2x, active_mode, true);
             }
             if let Some(ref p1b) = probe_1b {
                 if p1b.is_valid_within_gas(cfg.max_total_gas)
@@ -497,6 +523,13 @@ where
     // Stage 2: Bounded joint search over (chunk_count, total_amount_in)
     // =========================================================================
     let n_mid = effective_max_chunks.clamp(MIN_BLACKBOX_CHUNKS, 8);
+
+    // Anytime warm-up at `N = 4` before jumping to `n_mid = 8`: ensures tight wall budgets
+    // capture a high-value 4-chunk winner even if `N = 8` hits `cancelled_or_deadline_expired`.
+    if n_mid > 4 && effective_max_chunks >= 4 {
+        let warmup_amt = two_a_star.unwrap_or(a_star);
+        let _ = eval_or_stop!('search, target_leg_idx, 4, warmup_amt, active_mode, false);
+    }
 
     // Phase 2A: Discover optimal total volume `T_best` at `N_mid`.
     let mut best_t_at_mid: Option<(U256, i128)> = None;
@@ -523,7 +556,7 @@ where
         if amt <= last_t_probed && mult > 2 {
             break;
         }
-        let ev = eval_point(target_leg_idx, n_mid, amt, active_mode, false)?;
+        let ev = eval_or_stop!('search, target_leg_idx, n_mid, amt, active_mode, false);
         update_mid(&mut best_t_at_mid, amt, &ev);
         let cur_net = ev
             .as_ref()
@@ -562,7 +595,7 @@ where
                 break;
             }
             let prev_best_net = best_t_at_mid.map_or(i128::MIN, |(_, n)| n);
-            let ev = eval_point(target_leg_idx, n_mid, next_amt, active_mode, false)?;
+            let ev = eval_or_stop!('search, target_leg_idx, n_mid, next_amt, active_mode, false);
             update_mid(&mut best_t_at_mid, next_amt, &ev);
             grow_amt = next_amt;
             let improved = ev
@@ -582,13 +615,13 @@ where
                 && n <= single_net_wei
         })
     {
-        let ev_1x = eval_point(target_leg_idx, n_mid, a_star, active_mode, false)?;
+        let ev_1x = eval_or_stop!('search, target_leg_idx, n_mid, a_star, active_mode, false);
         update_mid(&mut best_t_at_mid, a_star, &ev_1x);
         if let Some(amt_15x) =
             mul_div_u256(a_star, 3, 2).map(|v| clamp_amount(v, input.max_total_amount_in))
         {
             if amt_15x > a_star {
-                let ev_15 = eval_point(target_leg_idx, n_mid, amt_15x, active_mode, false)?;
+                let ev_15 = eval_or_stop!('search, target_leg_idx, n_mid, amt_15x, active_mode, false);
                 update_mid(&mut best_t_at_mid, amt_15x, &ev_15);
             }
         }
@@ -632,7 +665,7 @@ where
         }
         let step_t_anchor = t_anchor;
         let step_n_anchor = prev_best_n.max(1);
-        let ev_fixed = eval_point(target_leg_idx, n_up, step_t_anchor, active_mode, false)?;
+        let ev_fixed = eval_or_stop!('search, target_leg_idx, n_up, step_t_anchor, active_mode, false);
         let improved_fixed = update_stage2_best(
             &mut best_n,
             &mut best_t,
@@ -654,7 +687,7 @@ where
             {
                 if t_scaled > step_t_anchor {
                     let ev_scaled =
-                        eval_point(target_leg_idx, n_up, t_scaled, active_mode, false)?;
+                        eval_or_stop!('search, target_leg_idx, n_up, t_scaled, active_mode, false);
                     scaled_gas_over = ev_scaled
                         .as_ref()
                         .is_some_and(|p| p.sim.gas_used > cfg.max_total_gas);
@@ -685,7 +718,7 @@ where
         if n_dn >= n_mid || n_dn < MIN_BLACKBOX_CHUNKS {
             continue;
         }
-        let ev_dn = eval_point(target_leg_idx, n_dn, t_anchor_mid, active_mode, false)?;
+        let ev_dn = eval_or_stop!('search, target_leg_idx, n_dn, t_anchor_mid, active_mode, false);
         let improved = update_stage2_best(
             &mut best_n,
             &mut best_t,
@@ -705,7 +738,7 @@ where
     let t_center = best_t;
     for cand_n in [n_center.saturating_sub(1), n_center.saturating_add(1)] {
         if cand_n >= MIN_BLACKBOX_CHUNKS && cand_n <= effective_max_chunks && cand_n != n_center {
-            let ev = eval_point(target_leg_idx, cand_n, t_center, active_mode, false)?;
+            let ev = eval_or_stop!('search, target_leg_idx, cand_n, t_center, active_mode, false);
             update_stage2_best(
                 &mut best_n,
                 &mut best_t,
@@ -722,7 +755,7 @@ where
     let t_final_base = best_t;
     if let Some(t_low) = mul_div_u256(t_final_base, 9, 10) {
         if t_low < t_final_base {
-            let ev = eval_point(target_leg_idx, n_final, t_low, active_mode, false)?;
+            let ev = eval_or_stop!('search, target_leg_idx, n_final, t_low, active_mode, false);
             update_stage2_best(
                 &mut best_n,
                 &mut best_t,
@@ -737,7 +770,7 @@ where
         .map(|v| clamp_amount(v, input.max_total_amount_in))
     {
         if t_hi > t_final_base {
-            let ev = eval_point(target_leg_idx, n_final, t_hi, active_mode, false)?;
+            let ev = eval_or_stop!('search, target_leg_idx, n_final, t_hi, active_mode, false);
             if update_stage2_best(
                 &mut best_n,
                 &mut best_t,
@@ -751,7 +784,7 @@ where
                 {
                     if t_hi2 > t_hi {
                         let ev2 =
-                            eval_point(target_leg_idx, n_final, t_hi2, active_mode, false)?;
+                            eval_or_stop!('search, target_leg_idx, n_final, t_hi2, active_mode, false);
                         update_stage2_best(
                             &mut best_n,
                             &mut best_t,
@@ -765,6 +798,7 @@ where
             }
         }
     }
+    } // end 'search
 
     // =========================================================================
     // Strict Acceptance Gate: MUST strictly beat unchunked single-call net profit
@@ -1464,5 +1498,95 @@ mod tests {
             .expect("tight winner");
         assert!(capped_winner.gas_used <= 1_200_000);
         assert!(winner.net_profit_wei > capped_winner.net_profit_wei);
+    }
+
+    #[test]
+    fn anytime_soft_timeout_preserves_best_chunked_winner_instead_of_err() {
+        let compiler = build_test_compiler();
+        let cfg = BlackBoxChunkConfig::default();
+        let base_fee: u128 = 100_000_000;
+
+        // Quadratic per-call-reset model on leg 1: chunk=2 beats single, chunk=4 beats chunk=2.
+        let eval_quad = |leg_idx: usize, n: usize, total_weth: f64| -> (bool, u128, u64) {
+            let eff_n = if leg_idx == 1 { n as f64 } else { 1.0 };
+            let s = 120.0e-6;
+            let b = 2.0e-6;
+            let c = 28.0e-6;
+            let g = s * total_weth - (b + c / eff_n) * total_weth * total_weth;
+            let gas = 240_000 + ((n - 1) as u64) * 38_000;
+            if g > 0.0 {
+                (true, (g * 1e18) as u128, gas)
+            } else {
+                (false, 0, gas)
+            }
+        };
+
+        let (_, single_gross, single_gas) = eval_quad(1, 1, 2.0);
+        let input = BlackBoxChunkProbeInput {
+            edge_ids: vec!["e0".to_string(), "e1".to_string()],
+            single_optimal_amount_in: U256::from(2_000_000_000_000_000_000u128),
+            single_gross_wei: single_gross,
+            single_gas_used: single_gas,
+            base_fee_wei: base_fee,
+            profit_tail_edge_id: None,
+            max_total_amount_in: None,
+        };
+
+        // 1) Succeed on chunk=2..=4, then hit soft deadline on chunk=8 -> MUST return
+        //    `Ok(Some(winner))` with `chunk_count == 4` (NOT `Err`)!
+        let winner = optimize_blackbox_chunked_cycle(&cfg, &compiler, &input, |compiled| {
+            if compiled.chunk_count >= 8 {
+                return Err(SOFT_CANCEL_OR_DEADLINE_ERR.to_string());
+            }
+            let amt_u128 = u128::try_from(&compiled.total_amount_in).unwrap_or(0);
+            let amt_weth = amt_u128 as f64 / 1e18;
+            let (ok, g, gas) = eval_quad(compiled.chunk_leg_idx, compiled.chunk_count, amt_weth);
+            Ok(ChunkProbeSimResult {
+                ok,
+                gross_profit_wei: g,
+                gas_used: gas,
+                pre_refund_inner_gas_used: Some(gas),
+                pre_balance: U256::ZERO,
+                post_balance: U256::from(g),
+                evm_error: None,
+            })
+        })
+        .expect("soft deadline must not fail with Err")
+        .expect("anytime fallback must preserve chunk=4 winner");
+
+        assert_eq!(winner.chunk_leg_idx, 1);
+        assert_eq!(winner.chunk_count, 4);
+        assert!(winner.net_profit_wei > winner.single_net_profit_wei);
+        assert!(winner.improvement_wei >= cfg.min_improvement_wei);
+
+        // 2) Immediate soft deadline before any valid chunked point -> clean `Ok(None)`.
+        let empty = optimize_blackbox_chunked_cycle(&cfg, &compiler, &input, |_compiled| {
+            Err(SOFT_CANCEL_OR_DEADLINE_ERR.to_string())
+        })
+        .expect("immediate soft deadline returns Ok(None)");
+        assert!(empty.is_none());
+
+        // 3) Real fatal infra error MUST still propagate immediately as `Err`.
+        let fatal = optimize_blackbox_chunked_cycle(&cfg, &compiler, &input, |compiled| {
+            if compiled.chunk_count >= 8 {
+                return Err("revm_chunk_probe_error:fatal_db_io".to_string());
+            }
+            let amt_u128 = u128::try_from(&compiled.total_amount_in).unwrap_or(0);
+            let amt_weth = amt_u128 as f64 / 1e18;
+            let (ok, g, gas) = eval_quad(compiled.chunk_leg_idx, compiled.chunk_count, amt_weth);
+            Ok(ChunkProbeSimResult {
+                ok,
+                gross_profit_wei: g,
+                gas_used: gas,
+                pre_refund_inner_gas_used: None,
+                pre_balance: U256::ZERO,
+                post_balance: U256::from(g),
+                evm_error: None,
+            })
+        });
+        assert!(
+            matches!(fatal, Err(ref e) if e == "revm_chunk_probe_error:fatal_db_io"),
+            "fatal infra error must propagate, got {fatal:?}"
+        );
     }
 }

@@ -5059,6 +5059,45 @@ fn derive_env_probe_prevrandao(base_prevrandao: B256, salt: u8) -> B256 {
     keccak256(buf)
 }
 
+/// Core settlement hub assets whose env-sensitive L0 re-probes retain `3x`/`17x` depth screening
+/// to suppress thin-liquidity / dynamic-fee hooks on major hub pairs (`WETH/USDC`, `WETH/USDT`,
+/// etc.), whereas long-tail token pairs use `1x`/`1x` to avoid `-558..-950 bps` concavity poisoning.
+const CORE_SETTLEMENT_HUB_ASSETS: [Address; 7] = [
+    WETH_ADDRESS,
+    Address::ZERO,
+    NATIVE_ETH_SENTINEL,
+    alloy_primitives::address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48"), // USDC
+    alloy_primitives::address!("dac17f958d2ee523a2206206994597c13d831ec7"), // USDT
+    alloy_primitives::address!("2260fac5e5542a773aa44fbcfedf7c193bc2c599"), // WBTC
+    alloy_primitives::address!("6b175474e89094c44da98b954eedeac495271d0f"), // DAI
+];
+
+#[inline]
+fn is_core_hub_asset(token: Address) -> bool {
+    CORE_SETTLEMENT_HUB_ASSETS.contains(&token)
+}
+
+#[inline]
+fn is_core_hub_pair(token_in: Address, token_out: Address) -> bool {
+    is_core_hub_asset(token_in) && is_core_hub_asset(token_out)
+}
+
+#[inline]
+fn env_sensitive_reprobe_amounts(
+    token_in: Address,
+    token_out: Address,
+    base_amount_in: U256,
+) -> (U256, U256) {
+    if is_core_hub_pair(token_in, token_out) {
+        (
+            base_amount_in.saturating_mul(U256::from(3u64)),
+            base_amount_in.saturating_mul(U256::from(17u64)),
+        )
+    } else {
+        (base_amount_in, base_amount_in)
+    }
+}
+
 /// Computes `floor(base_amount_in * min_k(ao_k / ai_k))` in exact `U512` arithmetic across all
 /// multi-point probe results `[(ai_0, ao_0), (ai_b, ao_b), (ai_c, ao_c)]`.
 fn compute_conservative_multi_point_amount_out(
@@ -6982,13 +7021,16 @@ impl ProductionL0EdgeQuoter {
             .collect()
     }
 
-    /// Runs the 2-point follow-up conservative L0 probe (Point B = `1x`, `ts + 1`,
-    /// `keccak256(prevrandao || 1u8)`; Point C = `1x`, `ts + 2`,
-    /// `keccak256(prevrandao || 2u8)`) strictly for admitted edges that touched env-sensitive
-    /// opcodes (`C13-2`, ZERO protocol/hook blacklists). Using `1x` (`cand.base_amount_in`)
-    /// preserves timestamp/`PREVRANDAO` anti-sim trapping without imposing artificial 3x/17x
-    /// concave AMM slippage onto deterministic pools whose bytecode literals happen to contain
-    /// byte `0x44` (`PREVRANDAO`, e.g. `"INSUFFICIENT_LIQUIDITY"` ending in `'D'`).
+    /// Runs the 2-point follow-up conservative L0 probe (`ts + 1`, `keccak256(prevrandao || 1u8)`
+    /// for Point B; `ts + 2`, `keccak256(prevrandao || 2u8)` for Point C) strictly for admitted
+    /// edges that touched env-sensitive opcodes (`C13-2`, ZERO protocol/hook blacklists).
+    ///
+    /// - Core settlement hub pairs (`is_core_hub_pair == true`, both endpoints in `{WETH, ETH,
+    ///   USDC, USDT, WBTC, DAI}`): use `Point B = 3x`, `Point C = 17x` so thin-liquidity /
+    ///   dynamic-fee hooked pools cannot jump ahead of deep hub AMMs.
+    /// - Long-tail token pairs (`is_core_hub_pair == false`): use `Point B = 1x`, `Point C = 1x`,
+    ///   preserving timestamp/`PREVRANDAO` anti-sim trapping without imposing artificial 3x/17x
+    ///   concave AMM slippage onto small-TVL pools whose bytecode contains literal byte `0x44`.
     #[allow(clippy::too_many_arguments)]
     fn run_env_sensitive_multipoint_reprobe(
         &self,
@@ -7027,7 +7069,7 @@ impl ProductionL0EdgeQuoter {
             }));
         };
 
-        // --- Point B: 1x input, timestamp + 1, prevrandao = keccak256(base || 1u8) ---
+        // --- Point B: 3x (core hub pair) or 1x (long-tail), ts + 1, prevrandao = keccak256(base || 1u8) ---
         let mut target_env_b = target_env.clone();
         target_env_b.timestamp = target_env.timestamp.saturating_add(1);
         target_env_b.prevrandao = Some(derive_env_probe_prevrandao(base_prevrandao, 1));
@@ -7038,7 +7080,8 @@ impl ProductionL0EdgeQuoter {
 
         for cand in candidates {
             let req = &reqs[cand.req_idx];
-            let amount_in_b = cand.base_amount_in;
+            let (amount_in_b, _) =
+                env_sensitive_reprobe_amounts(req.token_in, req.token_out, cand.base_amount_in);
             let Some(leg) = leg_session.compile_execution_leg(&req.edge_id, executor_hex, None)
             else {
                 reject_edge(results, cand.req_idx, cand.base_amount_in, cand.base_gas_used);
@@ -7130,7 +7173,7 @@ impl ProductionL0EdgeQuoter {
             return Ok(());
         }
 
-        // --- Point C: 1x input, timestamp + 2, prevrandao = keccak256(base || 2u8) ---
+        // --- Point C: 17x (core hub pair) or 1x (long-tail), ts + 2, prevrandao = keccak256(base || 2u8) ---
         let mut target_env_c = target_env.clone();
         target_env_c.timestamp = target_env.timestamp.saturating_add(2);
         target_env_c.prevrandao = Some(derive_env_probe_prevrandao(base_prevrandao, 2));
@@ -7142,7 +7185,8 @@ impl ProductionL0EdgeQuoter {
 
         for (cand, amount_in_b, out_b, gas_b) in survivors_b {
             let req = &reqs[cand.req_idx];
-            let amount_in_c = cand.base_amount_in;
+            let (_, amount_in_c) =
+                env_sensitive_reprobe_amounts(req.token_in, req.token_out, cand.base_amount_in);
             let Some(leg) = leg_session.compile_execution_leg(&req.edge_id, executor_hex, None)
             else {
                 reject_edge(
@@ -27157,5 +27201,291 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn env_sensitive_multipoint_reprobe_hub_3x_17x_vs_long_tail_1x_1x() {
+        use mev_revm::state_db::{
+            decode_compact_bytecode, encode_compact_bytecode, RethAccount,
+        };
+
+        let weth = WETH_ADDRESS;
+        let usdc = alloy_primitives::address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let usdt = alloy_primitives::address!("dac17f958d2ee523a2206206994597c13d831ec7");
+        let wbtc = alloy_primitives::address!("2260fac5e5542a773aa44fbcfedf7c193bc2c599");
+        let dai = alloy_primitives::address!("6b175474e89094c44da98b954eedeac495271d0f");
+        let long_tail = alloy_primitives::address!("fd8b9b0000000000000000000000000000000001");
+        let base = U256::from(20_000_000_000_000_000u128);
+
+        // 1. Direct helper checks: core hub pairs -> 3x / 17x; any long-tail endpoint -> 1x / 1x.
+        for (a, b) in [
+            (weth, usdc),
+            (weth, usdt),
+            (Address::ZERO, usdc),
+            (NATIVE_ETH_SENTINEL, usdt),
+            (wbtc, dai),
+            (usdc, usdt),
+        ] {
+            assert!(is_core_hub_pair(a, b), "expected hub pair ({a:#x}, {b:#x})");
+            assert_eq!(
+                env_sensitive_reprobe_amounts(a, b, base),
+                (base * U256::from(3u64), base * U256::from(17u64))
+            );
+        }
+        for (a, b) in [
+            (weth, long_tail),
+            (long_tail, weth),
+            (usdc, long_tail),
+            (long_tail, Address::repeat_byte(0xef)),
+        ] {
+            assert!(
+                !is_core_hub_pair(a, b),
+                "expected long-tail pair ({a:#x}, {b:#x})"
+            );
+            assert_eq!(env_sensitive_reprobe_amounts(a, b, base), (base, base));
+        }
+
+        // 2. End-to-end ProductionL0EdgeQuoter test proving hub pair probes 3x/17x while
+        //    long-tail pair probes 1x/1x (avoiding concavity poisoning while keeping ts+1/+2!).
+        let venues_dir = selector_native_venues_dir();
+        let catalog = Arc::new(
+            SelectorNativeCatalog::load_from_dir(&venues_dir)
+                .expect("load selector-native catalog"),
+        );
+        let ready_rt = build_synthetic_ready_runtime_with_propamm_and_claims(&venues_dir);
+        let exec: Address = "0xC02FC3e648d963F146f60bcEb3C5A5488EB333e9"
+            .parse()
+            .expect("exec");
+        let pool_addr = Address::repeat_byte(0x55);
+        let parent_num = 26_747_435u64;
+        let parent_ts = 1_798_400_000u64;
+        let parent_hdr = BlockHeaderSummary {
+            number: parent_num,
+            hash: B256::repeat_byte(0x75),
+            parent_hash: B256::repeat_byte(0x74),
+            timestamp_sec: parent_ts,
+            base_fee_per_gas_wei: 100_000_000,
+            gas_limit: 36_000_000,
+            gas_used: 18_000_000,
+            slot: None,
+        };
+
+        let erc20_code: Vec<u8> = vec![
+            0x60, 0x00, 0x35, 0x60, 0xe0, 0x1c, 0x63, 0x70, 0xa0, 0x82, 0x31, 0x14, 0x60, 0x1a,
+            0x57, 0x60, 0x24, 0x35, 0x60, 0x04, 0x35, 0x55, 0x00, 0x00, 0x00, 0x00, 0x5b, 0x60,
+            0x04, 0x35, 0x54, 0x60, 0x00, 0x52, 0x60, 0x20, 0x60, 0x00, 0xf3,
+        ];
+
+        // BotVM executor: reads weth.balanceOf(this), calls pool_addr(pre_in), records out.
+        let build_exec = || -> Vec<u8> {
+            let recorder = l0_single_leg_recorder_address(exec);
+            let rec_sel = keccak256(b"record(uint256,uint256,uint256,uint256)");
+            let mut c: Vec<u8> = Vec::new();
+            let mut rev: Vec<usize> = Vec::new();
+            c.extend_from_slice(&[
+                0x5f, 0x35, 0x60, 0xe0, 0x1c, 0x63, 0x09, 0xc5, 0xea, 0xbe, 0x14, 0x15,
+            ]);
+            rev.push(c.len());
+            c.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+            c.extend_from_slice(&[0x63, 0x70, 0xa0, 0x82, 0x31, 0x60, 0xe0, 0x1b, 0x5f, 0x52]);
+            c.extend_from_slice(&[0x30, 0x60, 0x04, 0x52]);
+            c.extend_from_slice(&[0x60, 0x20, 0x60, 0x40, 0x60, 0x24, 0x5f, 0x73]);
+            c.extend_from_slice(weth.as_slice());
+            c.extend_from_slice(&[0x5a, 0xfa, 0x15]);
+            rev.push(c.len());
+            c.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+            c.extend_from_slice(&[0x60, 0x20, 0x60, 0x80, 0x60, 0x20, 0x60, 0x40, 0x5f, 0x73]);
+            c.extend_from_slice(pool_addr.as_slice());
+            c.extend_from_slice(&[0x5a, 0xf1, 0x15]);
+            rev.push(c.len());
+            c.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+            c.push(0x63);
+            c.extend_from_slice(&rec_sel.as_slice()[0..4]);
+            c.extend_from_slice(&[0x60, 0xe0, 0x1b, 0x61, 0x01, 0x00, 0x52]);
+            c.extend_from_slice(&[0x60, 0x40, 0x51, 0x61, 0x01, 0x04, 0x52]);
+            c.extend_from_slice(&[0x5f, 0x61, 0x01, 0x24, 0x52]);
+            c.extend_from_slice(&[0x5f, 0x61, 0x01, 0x44, 0x52]);
+            c.extend_from_slice(&[0x60, 0x80, 0x51, 0x61, 0x01, 0x64, 0x52]);
+            c.extend_from_slice(&[0x5f, 0x5f, 0x60, 0x84, 0x61, 0x01, 0x00, 0x5f, 0x73]);
+            c.extend_from_slice(recorder.as_slice());
+            c.extend_from_slice(&[0x5a, 0xf1, 0x15]);
+            rev.push(c.len());
+            c.extend_from_slice(&[0x61, 0x00, 0x00, 0x57, 0x00]);
+            let rev_dest = c.len() as u16;
+            c.extend_from_slice(&[0x5b, 0x5f, 0x5f, 0xfd]);
+            for pos in rev {
+                c[pos + 1] = (rev_dest >> 8) as u8;
+                c[pos + 2] = (rev_dest & 0xff) as u8;
+            }
+            c
+        };
+
+        // Env-sensitive concave pool: touches PREVRANDAO (0x44), returns 50% at 17x, 75% at 3x, 100% at 1x.
+        let mut pool_code: Vec<u8> = Vec::new();
+        pool_code.extend_from_slice(&[0x44, 0x50]); // PREVRANDAO; POP
+        pool_code.push(0x7f);
+        pool_code.extend_from_slice(&(base * U256::from(17u64)).to_be_bytes::<32>());
+        pool_code.extend_from_slice(&[0x5f, 0x35, 0x14]);
+        let p17 = pool_code.len();
+        pool_code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+        pool_code.push(0x7f);
+        pool_code.extend_from_slice(&(base * U256::from(3u64)).to_be_bytes::<32>());
+        pool_code.extend_from_slice(&[0x5f, 0x35, 0x14]);
+        let p3 = pool_code.len();
+        pool_code.extend_from_slice(&[0x61, 0x00, 0x00, 0x57]);
+        // Default 1x: return pre_in
+        pool_code.extend_from_slice(&[0x5f, 0x35, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3]);
+        // 17x: return pre_in >> 1 (50%)
+        let d17 = pool_code.len() as u16;
+        pool_code.extend_from_slice(&[
+            0x5b, 0x5f, 0x35, 0x60, 0x01, 0x1c, 0x5f, 0x52, 0x60, 0x20, 0x5f, 0xf3,
+        ]);
+        // 3x: return (pre_in * 3) >> 2 (75%)
+        let d3 = pool_code.len() as u16;
+        pool_code.extend_from_slice(&[
+            0x5b, 0x5f, 0x35, 0x60, 0x03, 0x02, 0x60, 0x02, 0x1c, 0x5f, 0x52, 0x60, 0x20, 0x5f,
+            0xf3,
+        ]);
+        pool_code[p17 + 1] = (d17 >> 8) as u8;
+        pool_code[p17 + 2] = (d17 & 0xff) as u8;
+        pool_code[p3 + 1] = (d3 >> 8) as u8;
+        pool_code[p3 + 2] = (d3 & 0xff) as u8;
+
+        let probe_pair = |token_out: Address| {
+            let exec_code = build_exec();
+            let exec_hash = keccak256(&exec_code);
+            let pool_hash = keccak256(&pool_code);
+            let erc20_hash = keccak256(&erc20_code);
+            let exec_bc =
+                decode_compact_bytecode(&encode_compact_bytecode(&exec_code)).expect("exec bc");
+            let pool_bc =
+                decode_compact_bytecode(&encode_compact_bytecode(&pool_code)).expect("pool bc");
+            let erc20_bc =
+                decode_compact_bytecode(&encode_compact_bytecode(&erc20_code)).expect("erc20 bc");
+
+            let state_db = Arc::new(StateDb::new_memory_only(StateDbConfig::default()));
+            state_db.seed_verified_block_state(
+                parent_num,
+                parent_hdr.hash,
+                vec![
+                    (
+                        exec,
+                        Some(
+                            RethAccount {
+                                nonce: 1,
+                                balance: U256::ZERO,
+                                code_hash: exec_hash,
+                            }
+                            .to_account_info(),
+                        ),
+                    ),
+                    (
+                        pool_addr,
+                        Some(
+                            RethAccount {
+                                nonce: 1,
+                                balance: U256::ZERO,
+                                code_hash: pool_hash,
+                            }
+                            .to_account_info(),
+                        ),
+                    ),
+                    (
+                        weth,
+                        Some(
+                            RethAccount {
+                                nonce: 1,
+                                balance: U256::ZERO,
+                                code_hash: erc20_hash,
+                            }
+                            .to_account_info(),
+                        ),
+                    ),
+                    (
+                        token_out,
+                        Some(
+                            RethAccount {
+                                nonce: 1,
+                                balance: U256::ZERO,
+                                code_hash: erc20_hash,
+                            }
+                            .to_account_info(),
+                        ),
+                    ),
+                ],
+                vec![],
+                vec![
+                    (exec_hash, exec_bc),
+                    (pool_hash, pool_bc),
+                    (erc20_hash, erc20_bc),
+                ],
+                &[],
+            );
+            let revm_core = Arc::new(RevmCoreInner::new_inproc(state_db, 2).expect("revm core"));
+            let (_, leg_session) = build_backrun_route_compiler_from_ready(
+                exec,
+                FALLBACK_NONZERO_L0_PROBE_ORIGIN,
+                None,
+                Arc::clone(&catalog),
+                &ready_rt,
+                64,
+            );
+            let shared_slots: SharedErc20BalanceSlotMap = Arc::new(RwLock::new(HashMap::from([(
+                (weth, exec),
+                (weth, U256::from_be_slice(exec.into_word().as_slice())),
+            )])));
+            let quoter = ProductionL0EdgeQuoter::new(
+                Arc::clone(&revm_core),
+                false,
+                Some(Arc::clone(&leg_session)),
+                exec,
+                Address::repeat_byte(0xbb),
+                RevmBlockContext {
+                    number: parent_num,
+                    timestamp: parent_ts,
+                    gas_limit: 36_000_000,
+                    basefee: 100_000_000,
+                    coinbase: Address::ZERO,
+                    prevrandao: B256::repeat_byte(0x01),
+                    spec_id: RevmBlockContext::mainnet_spec_for_timestamp(parent_ts),
+                },
+                shared_slots,
+            );
+            quoter.set_active_header(&parent_hdr);
+            let req = EdgeProbeRequest {
+                edge_id: "edge:propamm:0x9908fc8b:weth-usdc".to_string(),
+                instance_key: "inst".to_string(),
+                pool_address: ready_rt.topology.edge_meta[0].pool_address,
+                token_in: weth,
+                token_out,
+                amount_in_raw: base,
+                block_number: parent_num,
+                block_hash: parent_hdr.hash,
+            };
+            let clock = mev_contracts::VirtualClock::new(parent_ts * 1_000);
+            let res = quoter.probe_edge_typed(&req, &clock).expect("probe ok");
+            let batches = quoter.take_recorded_dirty_batch_sizes();
+            (res, batches)
+        };
+
+        // Core hub pair (WETH -> USDC): MUST probe 3x & 17x -> conservative rate hits 50% (17x)!
+        let (hub_res, hub_batches) = probe_pair(usdc);
+        assert!(!hub_res.evm_revert_observed);
+        assert_eq!(hub_batches.len(), 4, "hub_batches={hub_batches:?}");
+        assert_eq!(
+            hub_res.amount_out_raw,
+            Some(base / U256::from(2u64)),
+            "core hub pair must screen at 3x/17x (50% conservative output)"
+        );
+
+        // Long-tail pair (WETH -> long_tail): MUST probe 1x & 1x -> 100% output, 4 batches!
+        let (tail_res, tail_batches) = probe_pair(long_tail);
+        assert!(!tail_res.evm_revert_observed);
+        assert_eq!(tail_batches.len(), 4, "tail_batches={tail_batches:?}");
+        assert_eq!(
+            tail_res.amount_out_raw,
+            Some(base),
+            "long-tail pair must probe 1x/1x without 3x/17x concavity poisoning"
+        );
     }
 }
