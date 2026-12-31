@@ -22430,7 +22430,7 @@ mod tests {
         let mut edge_maker_mask = HashMap::new();
         let mut quotes = HashMap::new();
 
-        let mut add_e = |id: &str, inst: &str, tin: Address, tout: Address, mask: u32| {
+        let mut add_e = |id: &str, inst: &str, tin: Address, tout: Address, mask: u64| {
             edges.push(EdgeTopologyRecord {
                 edge_id: id.to_string(),
                 instance_key: inst.to_string(),

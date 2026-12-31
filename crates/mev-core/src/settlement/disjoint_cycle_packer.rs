@@ -16,7 +16,7 @@ pub use mev_graph_enum::econ_rules::{
 };
 
 use super::coinbase_bribe::{
-    BOTVM_PROFIT_DELTA_GUARD_OPCODE, DYNAMIC_WETH_SWEEP_GAS_OVERHEAD, WETH_ADDR_BYTES,
+    BOTVM_PROFIT_DELTA_GUARD_OPCODE, DYNAMIC_WETH_SWEEP_GAS_OVERHEAD, MAX_UINT96, WETH_ADDR_BYTES,
     WETH_ADDRESS_HEX, WETH_ADDRESS_LOWER, WethSweepEncodingMode, bigint_to_be_fixed,
     build_execute_calldata_hex, build_raw_execute_calldata_hex, decode_botvm_execute_script,
     dynamic_0x17_min_distributable_wei, evaluate_dynamic_0x17_onchain_payout, uint24_to_bytes,
@@ -61,6 +61,11 @@ const HETEROGENEOUS_HEAVY_SIBLING_INNER_GAS_MULTIPLIER: u64 = 2;
 /// under every survival subset, even with 100% EIP-3529 gas-refund evaporation.
 pub const PACKED_0X17_WRAPPER_GAS_OVERHEAD: u64 = 33_000;
 pub const BOTVM_TRY_SUBSCRIPT_OPCODE: u8 = 0x16;
+/// Conservative warm-storage gas floor fraction (85%) applied to each `0x16 TRY_SUBSCRIPT`
+/// child's `0x15 PROFIT_DELTA_GUARD` `minProfit` (`max(1, floor(0.85 * estimated_inner_gas) * bf)`).
+/// Protects genuinely net-positive children even under -15% mid-block storage warming while
+/// reverting net-negative bleeders (e.g. `P07` child[0] earning only 51.6% of its gas cost).
+pub const CHILD_0X15_WARM_GAS_FLOOR_PCT: u64 = 85;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MultiCyclePackingMode {
@@ -592,13 +597,23 @@ fn encode_weth_profit_delta_guard_v4(min_profit: &BigInt, inner: &[u8]) -> Resul
     Ok(out)
 }
 
-pub fn ensure_child_weth_profit_delta_guard(execute_calldata_hex: &str) -> Result<Vec<u8>, String> {
+pub fn ensure_child_weth_profit_delta_guard_with_min_profit(
+    execute_calldata_hex: &str,
+    min_profit: &BigInt,
+) -> Result<Vec<u8>, String> {
     let orig_script = decode_botvm_execute_script(execute_calldata_hex)?;
     let inner = match unwrap_top_level_profit_delta_guard(&orig_script, Some(WETH_ADDRESS_HEX)) {
         Some(u) => u.inner_script,
         None => orig_script,
     };
-    encode_weth_profit_delta_guard_v4(&BigInt::from(1u8), &inner)
+    let one = BigInt::from(1u8);
+    let max96 = BigInt::from(MAX_UINT96);
+    let clamped = min_profit.clone().clamp(one, max96);
+    encode_weth_profit_delta_guard_v4(&clamped, &inner)
+}
+
+pub fn ensure_child_weth_profit_delta_guard(execute_calldata_hex: &str) -> Result<Vec<u8>, String> {
+    ensure_child_weth_profit_delta_guard_with_min_profit(execute_calldata_hex, &BigInt::from(1u8))
 }
 
 pub fn select_disjoint_weth_cycles(
@@ -724,14 +739,24 @@ pub fn build_packed_multi_cycle_payload(
     selected: &[PackableCycleCandidate],
     prefer_raw_entry: bool,
 ) -> Result<PackedMultiCyclePayload, String> {
+    build_packed_multi_cycle_payload_with_base_fee(selected, prefer_raw_entry, None)
+}
+
+pub fn build_packed_multi_cycle_payload_with_base_fee(
+    selected: &[PackableCycleCandidate],
+    prefer_raw_entry: bool,
+    next_base_fee_wei: Option<&BigInt>,
+) -> Result<PackedMultiCyclePayload, String> {
     if selected.len() < 2 {
         return Err("Error: buildPackedMultiCyclePayload requires >= 2 disjoint cycles".into());
     }
+    let zero = BigInt::from(0u8);
+    let one = BigInt::from(1u8);
     let mut children = Vec::with_capacity(selected.len());
     let mut merged_edge_ids = Vec::new();
     let mut seen_edges = HashSet::new();
-    let mut total_amount_in_weth = BigInt::from(0u8);
-    let mut secondary_extra_oog_burn = BigInt::from(0u8);
+    let mut total_amount_in_weth = zero.clone();
+    let mut secondary_extra_oog_burn = zero.clone();
 
     for (i, cand) in selected.iter().enumerate() {
         let estimated_inner_gas = estimate_candidate_inner_gas(
@@ -741,7 +766,20 @@ pub fn build_packed_multi_cycle_payload(
             &cand.execute_calldata_hex,
         );
         let gas_limit = compute_child_subscript_gas_limit(&estimated_inner_gas, i == 0);
-        let script = ensure_child_weth_profit_delta_guard(&cand.execute_calldata_hex)?;
+        let script = match next_base_fee_wei {
+            Some(bf) if bf > &zero && estimated_inner_gas > zero => {
+                let floor_gas = ((&estimated_inner_gas
+                    * BigInt::from(CHILD_0X15_WARM_GAS_FLOOR_PCT))
+                    / BigInt::from(100u64))
+                .max(one.clone());
+                let child_min_profit = (floor_gas * bf).max(one.clone());
+                ensure_child_weth_profit_delta_guard_with_min_profit(
+                    &cand.execute_calldata_hex,
+                    &child_min_profit,
+                )?
+            }
+            _ => ensure_child_weth_profit_delta_guard(&cand.execute_calldata_hex)?,
+        };
         total_amount_in_weth += &cand.amount_in_weth;
         if i > 0 {
             let cap_big = BigInt::from(gas_limit);
@@ -1922,6 +1960,142 @@ mod tests {
         assert!(
             select_disjoint_weth_cycles(true, true, true, &raw_pub_conflict, Some(0)).is_none(),
             "public conflict_resource matching raw PropAMM router key MUST conflict!"
+        );
+    }
+
+    #[test]
+    fn r002_fix4a_child_0x15_net_profit_floor_drops_p07_bleeder_and_preserves_legacy_api() {
+        let base_fee = BigInt::from(214_895_181u64); // exact block 26750950 baseFee
+        let raw_inner = vec![0x04, 0x05, 0x07];
+        let existing_1wei_guard =
+            encode_weth_profit_delta_guard_v4(&BigInt::from(1u8), &raw_inner).expect("guard");
+        let cd_with_guard = build_raw_execute_calldata_hex(&existing_1wei_guard);
+        let cd_without_guard = build_raw_execute_calldata_hex(&raw_inner);
+
+        // 1. Clamping behavior on ensure_child_weth_profit_delta_guard_with_min_profit:
+        //    <= 0 clamps to 1 wei; > MAX_UINT96 clamps to MAX_UINT96; existing 0x15 is replaced.
+        let clamped_lo =
+            ensure_child_weth_profit_delta_guard_with_min_profit(&cd_with_guard, &BigInt::from(0u8))
+                .expect("clamp lo");
+        let unwrapped_lo =
+            unwrap_top_level_profit_delta_guard(&clamped_lo, Some(WETH_ADDRESS_HEX))
+                .expect("unwrap lo");
+        assert_eq!(unwrapped_lo.min_profit, BigInt::from(1u8));
+        assert_eq!(unwrapped_lo.inner_script, raw_inner);
+
+        let over_u96 = BigInt::from(MAX_UINT96) + BigInt::from(42u64);
+        let clamped_hi =
+            ensure_child_weth_profit_delta_guard_with_min_profit(&cd_without_guard, &over_u96)
+                .expect("clamp hi");
+        let unwrapped_hi =
+            unwrap_top_level_profit_delta_guard(&clamped_hi, Some(WETH_ADDRESS_HEX))
+                .expect("unwrap hi");
+        assert_eq!(unwrapped_hi.min_profit, BigInt::from(MAX_UINT96));
+        assert_eq!(unwrapped_hi.inner_script, raw_inner);
+
+        // 2. Exact P07 (26750950:178) 3-child pack:
+        //    - child[0] (bleeder): 345_710 inner gas -> floor = floor(0.85 * 345_710) * bf = 63.15 µE
+        //      (strictly exceeds child[0]'s realized +37.2 µE so 0x15 reverts child[0] inside 0x16!)
+        //    - child[1] (healthy): 473_696 inner gas -> floor = 86.53 µE << realized 493.36 µE
+        //    - child[2] (healthy): 476_421 inner gas -> floor = 87.02 µE << realized 339.37 µE
+        let mk_child = |idx: i64, pool: &str, est_inner: u64, gross_wei: u64, cd: &str| {
+            PackableCycleCandidate {
+                cycle_index: idx,
+                edge_ids: vec![format!("p07-e-{idx}")],
+                conflict_resources: vec![pool.to_string()],
+                prop_amm_legs: Vec::new(),
+                flashloan_borrow: None,
+                profit_token: WETH_ADDRESS_HEX.into(),
+                amount_in_weth: BigInt::from(10u64).pow(18),
+                gross_profit_weth: BigInt::from(gross_wei),
+                est_net_wei: BigInt::from(gross_wei / 2),
+                gas_used: BigInt::from(est_inner + 25_000),
+                pre_refund_inner_gas_used: Some(BigInt::from(est_inner)),
+                standalone_tx_gas_measured: Some(true),
+                execute_calldata_hex: cd.to_string(),
+            }
+        };
+        let c0 = mk_child(0, "pool:p07-c0", 345_710, 200_000_000_000_000, &cd_with_guard);
+        let c1 = mk_child(1, "pool:p07-c1", 473_696, 493_364_553_865_600, &cd_without_guard);
+        let c2 = mk_child(2, "pool:p07-c2", 476_421, 339_369_518_720_115, &cd_with_guard);
+        let selected = vec![c0, c1, c2];
+
+        // Legacy signature preserves 1-wei per-child 0x15 guard identically.
+        let legacy_payload =
+            build_packed_multi_cycle_payload(&selected, true).expect("legacy packed payload");
+        for ch in &legacy_payload.children {
+            let unwrapped = unwrap_top_level_profit_delta_guard(&ch.script, Some(WETH_ADDRESS_HEX))
+                .expect("child wrapped with 0x15");
+            assert_eq!(unwrapped.min_profit, BigInt::from(1u8));
+        }
+
+        // Zero base fee also falls back cleanly to 1 wei.
+        let zero_bf_payload = build_packed_multi_cycle_payload_with_base_fee(
+            &selected,
+            true,
+            Some(&BigInt::from(0u8)),
+        )
+        .expect("zero bf payload");
+        for ch in &zero_bf_payload.children {
+            let unwrapped = unwrap_top_level_profit_delta_guard(&ch.script, Some(WETH_ADDRESS_HEX))
+                .expect("child wrapped with 0x15");
+            assert_eq!(unwrapped.min_profit, BigInt::from(1u8));
+        }
+
+        // Base-fee-aware builder embeds exact `floor(0.85 * estimated_inner_gas) * base_fee` per child!
+        let bf_payload =
+            build_packed_multi_cycle_payload_with_base_fee(&selected, true, Some(&base_fee))
+                .expect("bf packed payload");
+
+        // Outer packed_script 0x15 stays at 1 wei wrapping 0x16 TRY_SUBSCRIPT.
+        let outer =
+            unwrap_top_level_profit_delta_guard(&bf_payload.packed_script, Some(WETH_ADDRESS_HEX))
+                .expect("outer 0x15");
+        assert_eq!(outer.min_profit, BigInt::from(1u8));
+        assert_eq!(outer.inner_script[0], BOTVM_TRY_SUBSCRIPT_OPCODE);
+
+        // Parse each child back out of the encoded 0x16 TRY_SUBSCRIPT stream and verify exact 0x15 floors.
+        let expected_inners = [345_710u64, 473_696u64, 476_421u64];
+        let mut ip = 1usize;
+        let mut decoded_min_profits = Vec::new();
+        while ip < outer.inner_script.len() {
+            let sl = ((outer.inner_script[ip + 3] as usize) << 16)
+                | ((outer.inner_script[ip + 4] as usize) << 8)
+                | (outer.inner_script[ip + 5] as usize);
+            let ch_script = &outer.inner_script[ip + 6..ip + 6 + sl];
+            let unwrapped = unwrap_top_level_profit_delta_guard(ch_script, Some(WETH_ADDRESS_HEX))
+                .expect("0x16 child must start with 0x15");
+            assert_eq!(unwrapped.inner_script, raw_inner);
+            decoded_min_profits.push(unwrapped.min_profit);
+            ip += 6 + sl;
+        }
+        assert_eq!(decoded_min_profits.len(), 3);
+        for (idx, (&est_inner, actual_mp)) in expected_inners
+            .iter()
+            .zip(decoded_min_profits.iter())
+            .enumerate()
+        {
+            let expected_floor_gas = (est_inner * CHILD_0X15_WARM_GAS_FLOOR_PCT) / 100;
+            let expected_mp = BigInt::from(expected_floor_gas) * &base_fee;
+            assert_eq!(
+                actual_mp, &expected_mp,
+                "child[{idx}] 0x15 minProfit must equal floor(0.85 * est_inner) * next_base_fee"
+            );
+        }
+
+        // Exact P07 mid-block discrimination check:
+        let p07_child0_realized = BigInt::from(37_200_000_000_000u64); // +37.2 µE (< 72.1 µE gas)
+        let p07_child1_realized = BigInt::from(493_364_553_865_600u64); // +493.36 µE
+        let p07_child2_realized = BigInt::from(339_369_518_720_115u64); // +339.37 µE
+        assert!(
+            p07_child0_realized < decoded_min_profits[0],
+            "net-negative P07 child[0] ({p07_child0_realized}) MUST revert against 0x15 floor ({})",
+            decoded_min_profits[0]
+        );
+        assert!(
+            p07_child1_realized >= decoded_min_profits[1]
+                && p07_child2_realized >= decoded_min_profits[2],
+            "healthy P07 siblings child[1] & child[2] MUST pass their 0x15 floors"
         );
     }
 }

@@ -1284,11 +1284,17 @@ pub struct PreparedR3aSeatSelection {
 /// from [`MakerBucketSeatConfig::maker_reliability_bps`].
 pub const DEFAULT_MAKER_RELIABILITY_BPS: u16 = 5_000;
 
+/// Bit 63 sentinel reserved for `(venue_key, canonical_token_pair)` keys that overflow the 63 exact
+/// bit positions (`0..63`) in a `u64` `maker_mask`. Cycles carrying this bit NEVER qualify as
+/// `top1_mask` (Bucket A multi-cycle grouping) and are routed to Bucket C single-seat ranking so
+/// overflowed pairs never pack across unrelated pairs.
+pub const MAKER_MASK_OVERFLOW_BIT: u64 = 1u64 << 63;
+
 /// Per-frame maker bitmask and smoothed landing-reliability configuration for 3-bucket R3a seat
 /// selection ([`prepare_r3a_seat_selection_with_maker_buckets`]).
 #[derive(Debug, Clone)]
 pub struct MakerBucketSeatConfig<'a> {
-    pub edge_maker_mask: &'a HashMap<String, u32>,
+    pub edge_maker_mask: &'a HashMap<String, u64>,
     pub maker_reliability_bps: &'a [u16],
 }
 
@@ -1303,7 +1309,7 @@ enum PrepCandidateDisposition {
 #[derive(Debug, Clone)]
 struct MakerBucketCandidate {
     orig_idx: usize,
-    maker_mask: u32,
+    maker_mask: u64,
     ev_bps: f64,
     spread_bps: f64,
     counterparty_pools: Vec<String>,
@@ -1311,13 +1317,13 @@ struct MakerBucketCandidate {
     pool_set_key: String,
 }
 
-fn compute_cycle_maker_mask(edge_ids: &[String], edge_maker_mask: &HashMap<String, u32>) -> u32 {
-    edge_ids.iter().fold(0u32, |acc, eid| {
+fn compute_cycle_maker_mask(edge_ids: &[String], edge_maker_mask: &HashMap<String, u64>) -> u64 {
+    edge_ids.iter().fold(0u64, |acc, eid| {
         acc | edge_maker_mask.get(eid).copied().unwrap_or(0)
     })
 }
 
-fn compute_joint_maker_weight(maker_mask: u32, maker_reliability_bps: &[u16]) -> f64 {
+fn compute_joint_maker_weight(maker_mask: u64, maker_reliability_bps: &[u16]) -> f64 {
     let mut weight = 1.0_f64;
     let mut bits = maker_mask;
     while bits != 0 {
@@ -1333,7 +1339,7 @@ fn compute_joint_maker_weight(maker_mask: u32, maker_reliability_bps: &[u16]) ->
     weight
 }
 
-fn compute_ev_bps(spread_bps: f64, maker_mask: u32, maker_reliability_bps: &[u16]) -> f64 {
+fn compute_ev_bps(spread_bps: f64, maker_mask: u64, maker_reliability_bps: &[u16]) -> f64 {
     if !spread_bps.is_finite() || spread_bps <= 0.0 {
         return 0.0;
     }
@@ -1349,7 +1355,7 @@ fn compute_ev_bps(spread_bps: f64, maker_mask: u32, maker_reliability_bps: &[u16
 fn extract_counterparty_public_pools(
     edge_ids: &[String],
     index: &EdgeTopologyIndex,
-    edge_maker_mask: &HashMap<String, u32>,
+    edge_maker_mask: &HashMap<String, u64>,
     fallback_pool_set_key: &str,
 ) -> (Vec<String>, String) {
     let mut pools: Vec<String> = Vec::new();
@@ -1401,18 +1407,20 @@ pub fn prepare_r3a_seat_selection(input: &R3aSeatPrepInput<'_>) -> PreparedR3aSe
 /// 1. Computes each cycle's `cycle_maker_mask`, joint landing weight
 ///    `w = prod_{m in mask} (bps_m / 10000.0)` (default `5000 bps` per missing maker bit), and
 ///    expected spread `ev_bps = spread_bps * w`.
-/// 2. Selects `top1_mask` among pure single makers (`mask.count_ones() == 1`) by highest
-///    positive candidate `ev_bps`.
+/// 2. Selects `top1_mask` among exact pure single makers (`mask.count_ones() == 1` and
+///    `(mask & MAKER_MASK_OVERFLOW_BIT) == 0`) by highest positive candidate `ev_bps`.
 /// 3. Strictly preserving Seat #1 incumbent (`P0-B7`), partitions `max_cycles` (default `28`)
 ///    across 3 guaranteed positive-EV buckets plus lossless backfill:
 ///    - **Bucket A** (`mask == top1_mask`, quota `min(12, max_cycles / 2)`): prioritizes disjoint
-///      counterparty public pools (non-maker edges) so the top single maker's 6–7 distinct public
-///      unwind pools are guaranteed seats;
-///    - **Bucket B** (`mask.count_ones() == 1 && mask != top1_mask`, quota `min(8, max_cycles / 3)`):
-///      guarantees representation across distinct other single makers by best `ev_bps` desc and
-///      diversifies `(maker_mask, counterparty_public_pool)`;
-///    - **Bucket C** (`mask.count_ones() >= 2 || mask == 0`, remaining quota, default `8`): ranks
-///      cross-maker and pure-public cycles by `ev_bps` desc across distinct `pool_set_key`s;
+///      counterparty public pools (non-maker edges) so the top single `(venue_key, pair)`'s
+///      distinct public unwind pools are guaranteed seats;
+///    - **Bucket B** (`mask.count_ones() == 1 && (mask & MAKER_MASK_OVERFLOW_BIT) == 0 && mask != top1_mask`,
+///      quota `min(8, max_cycles / 3)`): guarantees representation across distinct secondary
+///      exact single `(venue_key, pair)` keys by best `ev_bps` desc and diversifies
+///      `(maker_mask, counterparty_public_pool)`;
+///    - **Bucket C** (`mask.count_ones() >= 2 || mask == 0 || (mask & MAKER_MASK_OVERFLOW_BIT) != 0`,
+///      remaining quota, default `8`): ranks cross-maker, pure-public, and overflowed cycles by
+///      `ev_bps` desc across distinct `pool_set_key`s;
 ///    - **Lossless backfill**: fills any unused bucket quota from remaining post-dedup survivors
 ///      by `ev_bps` desc up to `max_cycles`.
 /// 4. Places the bucket-selected `<= max_cycles` seats first with `pre_filter_reason = None` and
@@ -1595,11 +1603,16 @@ pub fn prepare_r3a_seat_selection_with_maker_buckets(
         }
 
         if has_nonzero_maker && !survivors.is_empty() && input.max_cycles > 0 {
-            // 1. Select `top1_mask` among pure single makers (`mask.count_ones() == 1`) with
-            //    strictly positive `ev_bps`, ranked by each maker's best candidate `ev_bps` desc.
-            let mut best_single_by_mask: BTreeMap<u32, (f64, f64, usize)> = BTreeMap::new();
+            // 1. Select `top1_mask` among exact pure single makers (`mask.count_ones() == 1` and
+            //    `(mask & MAKER_MASK_OVERFLOW_BIT) == 0`) with strictly positive `ev_bps`, ranked
+            //    by each maker-pair's best candidate `ev_bps` desc. Bit 63 (`MAKER_MASK_OVERFLOW_BIT`)
+            //    NEVER qualifies as `top1_mask` so overflowed pairs never pack across unrelated pairs.
+            let mut best_single_by_mask: BTreeMap<u64, (f64, f64, usize)> = BTreeMap::new();
             for s in &survivors {
-                if s.maker_mask.count_ones() == 1 && s.ev_bps > 0.0 {
+                if s.maker_mask.count_ones() == 1
+                    && (s.maker_mask & MAKER_MASK_OVERFLOW_BIT) == 0
+                    && s.ev_bps > 0.0
+                {
                     let cand_key = (s.ev_bps, s.spread_bps, s.orig_idx);
                     best_single_by_mask
                         .entry(s.maker_mask)
@@ -1616,7 +1629,7 @@ pub fn prepare_r3a_seat_selection_with_maker_buckets(
                         .or_insert(cand_key);
                 }
             }
-            let top1_mask: Option<u32> = best_single_by_mask
+            let top1_mask: Option<u64> = best_single_by_mask
                 .iter()
                 .max_by(|(m_a, a), (m_b, b)| {
                     a.0.total_cmp(&b.0)
@@ -1652,19 +1665,21 @@ pub fn prepare_r3a_seat_selection_with_maker_buckets(
             let mut c_picked = 0usize;
             let mut seen_a_pub_pools: HashSet<String> = HashSet::new();
             let mut seen_a_counterparty_keys: HashSet<String> = HashSet::new();
-            let mut seen_b_makers: HashSet<u32> = HashSet::new();
-            let mut seen_b_maker_pub: HashSet<(u32, String)> = HashSet::new();
+            let mut seen_b_makers: HashSet<u64> = HashSet::new();
+            let mut seen_b_maker_pub: HashSet<(u64, String)> = HashSet::new();
             let mut seen_c_pool_sets: HashSet<String> = HashSet::new();
 
             let mut record_incumbent_bucket =
-                |mask: u32, cp_pools: &[String], cp_key: &str, pset_key: &str| {
-                    if Some(mask) == top1_mask {
+                |mask: u64, cp_pools: &[String], cp_key: &str, pset_key: &str| {
+                    let is_exact_single =
+                        mask.count_ones() == 1 && (mask & MAKER_MASK_OVERFLOW_BIT) == 0;
+                    if is_exact_single && Some(mask) == top1_mask {
                         a_picked += 1;
                         for p in cp_pools {
                             seen_a_pub_pools.insert(p.clone());
                         }
                         seen_a_counterparty_keys.insert(cp_key.to_string());
-                    } else if mask.count_ones() == 1 {
+                    } else if is_exact_single {
                         b_picked += 1;
                         seen_b_makers.insert(mask);
                         seen_b_maker_pub.insert((mask, cp_key.to_string()));
@@ -1719,9 +1734,11 @@ pub fn prepare_r3a_seat_selection_with_maker_buckets(
                 if s.ev_bps <= 0.0 {
                     continue;
                 }
-                if Some(s.maker_mask) == top1_mask {
+                let is_exact_single = s.maker_mask.count_ones() == 1
+                    && (s.maker_mask & MAKER_MASK_OVERFLOW_BIT) == 0;
+                if is_exact_single && Some(s.maker_mask) == top1_mask {
                     bucket_a_pos.push(si);
-                } else if s.maker_mask.count_ones() == 1 {
+                } else if is_exact_single {
                     bucket_b_pos.push(si);
                 } else {
                     bucket_c_pos.push(si);
@@ -4540,21 +4557,21 @@ mod tests {
         // bit 2: ElZorro  (75% landing reliability -> 7500 bps) -> Bucket B!
         // bit 3: Metric   (80% landing reliability -> 8000 bps) -> Bucket B!
         // bit 4: Wilbrr   (omitted from slice -> defaults to 5000 bps) -> Bucket B & cross Bucket C!
-        const MASK_FAKE: u32 = 1 << 0;
-        const MASK_GOLIATH: u32 = 1 << 1;
-        const MASK_ELZORRO: u32 = 1 << 2;
-        const MASK_METRIC: u32 = 1 << 3;
-        const MASK_WILBRR: u32 = 1 << 4;
+        const MASK_FAKE: u64 = 1u64 << 0;
+        const MASK_GOLIATH: u64 = 1u64 << 1;
+        const MASK_ELZORRO: u64 = 1u64 << 2;
+        const MASK_METRIC: u64 = 1u64 << 3;
+        const MASK_WILBRR: u64 = 1u64 << 4;
 
         let reliability_bps: Vec<u16> = vec![0, 9_000, 7_500, 8_000]; // bit 4 missing -> 5000 bps default
 
         let mut edges = Vec::new();
-        let mut edge_maker_mask: HashMap<String, u32> = HashMap::new();
+        let mut edge_maker_mask: HashMap<String, u64> = HashMap::new();
         let mut quotes: HashMap<String, (U256, U256)> = HashMap::new();
         let mut ranked: Vec<RankedCycleCandidate> = Vec::new();
         let mut next_rank = 1usize;
 
-        let mut add_edge = |eid: &str, inst: &str, tin: Address, tout: Address, mask: u32| {
+        let mut add_edge = |eid: &str, inst: &str, tin: Address, tout: Address, mask: u64| {
             edges.push(mk_edge(eid, inst, tin, tout, vec![inst], vec![inst], None));
             if mask != 0 {
                 edge_maker_mask.insert(eid.to_string(), mask);
@@ -4884,5 +4901,289 @@ mod tests {
         assert_eq!(inc_fin.selected_seats.len(), 28);
         assert!(inc_fin.prior_incumbent_reevaluated);
         assert_eq!(inc_fin.incumbent_seat_index, Some(0));
+    }
+
+    #[test]
+    fn r002_rc1_u64_maker_mask_buckets_over_32_pairs_and_excludes_overflow_bit_from_top1() {
+        use crate::closure::{
+            select_r3a_seats, R3aFilterReason, R3aSeatCandidateInput, R3aSeatSelectionConfig,
+        };
+
+        // 64-bit reliability table: bits 0..63 are exact `(venue_key, pair)` keys and bit 63 is
+        // `MAKER_MASK_OVERFLOW_BIT`. Use bits strictly >= 32 (bits 32..=40, 61, 62, 63) so any
+        // accidental u32 truncation fails immediately.
+        let mut reliability_bps = vec![5_000u16; 64];
+        reliability_bps[40] = 9_500;
+        reliability_bps[32..=39].fill(8_500);
+        reliability_bps[61] = 8_200;
+        reliability_bps[62] = 8_000;
+        reliability_bps[63] = 5_000;
+
+        let mut edges = Vec::new();
+        let mut edge_maker_mask: HashMap<String, u64> = HashMap::new();
+        let mut quotes: HashMap<String, (U256, U256)> = HashMap::new();
+        let mut ranked: Vec<RankedCycleCandidate> = Vec::new();
+        let mut next_rank = 1usize;
+
+        let mut add_edge = |eid: &str, inst: &str, tin: Address, tout: Address, mask: u64| {
+            edges.push(mk_edge(eid, inst, tin, tout, vec![inst], vec![inst], None));
+            if mask != 0 {
+                edge_maker_mask.insert(eid.to_string(), mask);
+            }
+            quotes.insert(
+                eid.to_string(),
+                (U256::from(1_000_000u64), U256::from(1_050_000u64)),
+            );
+        };
+
+        // Overflowed maker-pair cycles carrying bit 63 (`MAKER_MASK_OVERFLOW_BIT`) with higher EV
+        // (600 * 0.50 = 300 bps) than bit 40 (260 * 0.95 = 247 bps): MUST NEVER become `top1_mask`!
+        add_edge(
+            "e_overflow_leg",
+            "maker_overflow_shared",
+            weth(),
+            usdc(),
+            MAKER_MASK_OVERFLOW_BIT,
+        );
+        for i in 0..5usize {
+            let pub_eid = format!("e_pub_overflow_{i}");
+            add_edge(&pub_eid, &format!("pub_overflow_{i}"), usdc(), weth(), 0);
+            ranked.push(RankedCycleCandidate {
+                edge_ids: vec!["e_overflow_leg".to_string(), pub_eid],
+                spread_num: BigUint::from(106u32),
+                spread_den: BigUint::from(100u32),
+                spread_bps: 600.0 - (i as f64) * 10.0, // ev = 300..280 bps
+                hops: 2,
+                hop_bucket: 0,
+                in_bucket_rank: i + 1,
+                merged_rank: next_rank,
+            });
+            next_rank += 1;
+        }
+
+        // Top-1 exact `(venue_key, pair)` on bit 40 (`1u64 << 40`) across 14 mutually disjoint
+        // public pools: Bucket A (quota 12) must admit the first 12 disjoint public pools.
+        add_edge(
+            "e_bit40_leg",
+            "maker_bit40",
+            weth(),
+            usdc(),
+            1u64 << 40,
+        );
+        for i in 0..14usize {
+            let pub_eid = format!("e_pub_b40_{i}");
+            add_edge(&pub_eid, &format!("pub_b40_{i}"), usdc(), weth(), 0);
+            ranked.push(RankedCycleCandidate {
+                edge_ids: vec!["e_bit40_leg".to_string(), pub_eid],
+                spread_num: BigUint::from(103u32),
+                spread_den: BigUint::from(100u32),
+                spread_bps: 260.0 - (i as f64), // ev = 247.0..234.65 bps
+                hops: 2,
+                hop_bucket: 0,
+                in_bucket_rank: 10 + i,
+                merged_rank: next_rank,
+            });
+            next_rank += 1;
+        }
+
+        // 10 distinct secondary single-bit `(venue_key, pair)` keys strictly above bit 31
+        // (bits 32..=39, 61, 62): Bucket B (quota 8) Pass B1 protects the top 8 distinct pairs
+        // (bits 32..=38 plus bit 62 whose ev=184.0 beats bit 39's 181.05 and bit 61's 173.84).
+        for bit in 32..=39usize {
+            let leg_eid = format!("e_bit{bit}_leg");
+            let pub_eid = format!("e_pub_b{bit}");
+            add_edge(
+                &leg_eid,
+                &format!("maker_bit{bit}"),
+                weth(),
+                usdc(),
+                1u64 << bit,
+            );
+            add_edge(&pub_eid, &format!("pub_b{bit}"), usdc(), weth(), 0);
+            ranked.push(RankedCycleCandidate {
+                edge_ids: vec![leg_eid, pub_eid],
+                spread_num: BigUint::from(102u32),
+                spread_den: BigUint::from(100u32),
+                spread_bps: 220.0 - ((bit - 32) as f64), // ev = 187.0..181.05 bps
+                hops: 2,
+                hop_bucket: 0,
+                in_bucket_rank: 30 + (bit - 32),
+                merged_rank: next_rank,
+            });
+            next_rank += 1;
+        }
+        add_edge("e_bit61_leg", "maker_bit61", weth(), usdc(), 1u64 << 61);
+        add_edge("e_pub_b61", "pub_b61", usdc(), weth(), 0);
+        ranked.push(RankedCycleCandidate {
+            edge_ids: vec!["e_bit61_leg".to_string(), "e_pub_b61".to_string()],
+            spread_num: BigUint::from(102u32),
+            spread_den: BigUint::from(100u32),
+            spread_bps: 212.0, // ev = 173.84 bps
+            hops: 2,
+            hop_bucket: 0,
+            in_bucket_rank: 39,
+            merged_rank: next_rank,
+        });
+        next_rank += 1;
+
+        add_edge("e_bit62_leg", "maker_bit62", usdc(), weth(), 1u64 << 62);
+        add_edge("e_pub_b62", "pub_b62", weth(), usdc(), 0);
+        ranked.push(RankedCycleCandidate {
+            edge_ids: vec!["e_bit62_leg".to_string(), "e_pub_b62".to_string()],
+            spread_num: BigUint::from(102u32),
+            spread_den: BigUint::from(100u32),
+            spread_bps: 230.0, // ev = 184.0 bps -> top-8 Bucket B
+            hops: 2,
+            hop_bucket: 0,
+            in_bucket_rank: 40,
+            merged_rank: next_rank,
+        });
+        next_rank += 1;
+
+        // Cross-maker cycle combining bit 40 and bit 62 (`ev = 500 * 0.95 * 0.80 = 380 bps`).
+        ranked.push(RankedCycleCandidate {
+            edge_ids: vec!["e_bit40_leg".to_string(), "e_bit62_leg".to_string()],
+            spread_num: BigUint::from(105u32),
+            spread_den: BigUint::from(100u32),
+            spread_bps: 500.0,
+            hops: 2,
+            hop_bucket: 0,
+            in_bucket_rank: 41,
+            merged_rank: next_rank,
+        });
+
+        let index = EdgeTopologyIndex::from_records(edges);
+        let marks = BTreeMap::from([(weth(), TokenMarkRate::one())]);
+        let maker_cfg = MakerBucketSeatConfig {
+            edge_maker_mask: &edge_maker_mask,
+            maker_reliability_bps: &reliability_bps,
+        };
+        let prep_input = R3aSeatPrepInput {
+            ranked_candidates: &ranked,
+            pre_filter_reasons: &[],
+            index: &index,
+            active_quotes: &quotes,
+            base_quotes: &HashMap::new(),
+            token_marks: &marks,
+            weth_address: weth(),
+            disabled_edge_ids: &BTreeSet::new(),
+            rejected_pool_instance_keys: &HashSet::new(),
+            touched_instance_keys: &HashSet::new(),
+            incumbent_route_edge_ids: None,
+            max_cycles: 28,
+            distinct_scan_cap: 112,
+            multi_cycle_packing_enabled: true,
+            requested_fine_top_k: None,
+        };
+
+        let prep = prepare_r3a_seat_selection_with_maker_buckets(&prep_input, Some(&maker_cfg));
+        let to_closure_reason = |r: SeatFilterReason| match r {
+            SeatFilterReason::ScanCap => R3aFilterReason::ScanCap,
+            SeatFilterReason::DuplicatePoolSet => R3aFilterReason::DuplicatePoolSet,
+            SeatFilterReason::RejectCachePool => R3aFilterReason::RejectCachePool,
+            SeatFilterReason::RejectCacheOverlayWatermark => {
+                R3aFilterReason::RejectCacheOverlayWatermark
+            }
+            SeatFilterReason::RejectCacheRoute => R3aFilterReason::RejectCacheRoute,
+            SeatFilterReason::SeatCap => R3aFilterReason::SeatCap,
+            SeatFilterReason::DeadlineExpired => R3aFilterReason::DeadlineExpired,
+        };
+        let from_closure_reason = |r: R3aFilterReason| match r {
+            R3aFilterReason::ScanCap => SeatFilterReason::ScanCap,
+            R3aFilterReason::DuplicatePoolSet => SeatFilterReason::DuplicatePoolSet,
+            R3aFilterReason::RejectCachePool => SeatFilterReason::RejectCachePool,
+            R3aFilterReason::RejectCacheOverlayWatermark => {
+                SeatFilterReason::RejectCacheOverlayWatermark
+            }
+            R3aFilterReason::RejectCacheRoute => SeatFilterReason::RejectCacheRoute,
+            R3aFilterReason::SeatCap => SeatFilterReason::SeatCap,
+            R3aFilterReason::DeadlineExpired => SeatFilterReason::DeadlineExpired,
+        };
+        let seat_inputs: Vec<R3aSeatCandidateInput> = prep
+            .candidates
+            .iter()
+            .map(|c| R3aSeatCandidateInput {
+                edge_ids: c.edge_ids.clone(),
+                pool_set_key: c.pool_set_key.clone(),
+                spread_bps: c.spread_bps,
+                capacity_weth: BigUint::from(0u32),
+                pre_filter_reason: c.pre_filter_reason.map(to_closure_reason),
+            })
+            .collect();
+        let seat_out = select_r3a_seats(
+            &seat_inputs,
+            &R3aSeatSelectionConfig {
+                max_cycles: prep.max_cycles,
+                distinct_scan_cap: prep.distinct_scan_cap,
+                has_capacity: false,
+                incumbent_route_keys: prep.incumbent_route_keys.clone(),
+                synthesized_incumbent: None,
+            },
+        );
+        let mapped_reasons: Vec<Option<SeatFilterReason>> = seat_out
+            .filter_reasons
+            .iter()
+            .map(|r| r.map(from_closure_reason))
+            .collect();
+        let finalized = post_process_r3a_seats(&prep, &seat_out.selected_indices, &mapped_reasons);
+        assert_eq!(finalized.selected_seats.len(), 28);
+
+        // 1) First 12 seats (Bucket A) MUST be bit 40's 12 disjoint public pools — NOT overflow bit 63!
+        for (i, seat) in finalized.selected_seats.iter().take(12).enumerate() {
+            assert_eq!(
+                seat.edge_ids,
+                vec!["e_bit40_leg".to_string(), format!("e_pub_b40_{i}")],
+                "Bucket A seat #{i} must be exact bit-40 pair, never bit-63 overflow"
+            );
+        }
+
+        // 2) Next 8 seats (Bucket B) MUST be 8 distinct secondary single-bit pairs (bits 32..=38 + bit 62).
+        let bucket_b_masks: HashSet<u64> = finalized.selected_seats[12..20]
+            .iter()
+            .map(|s| compute_cycle_maker_mask(&s.edge_ids, &edge_maker_mask))
+            .collect();
+        assert_eq!(
+            bucket_b_masks.len(),
+            8,
+            "Bucket B must protect 8 distinct secondary single-bit (vk, pair) masks"
+        );
+        assert!(
+            bucket_b_masks.contains(&(1u64 << 62)),
+            "bit 62 secondary pair must be represented in Bucket B"
+        );
+        assert!(
+            !bucket_b_masks.contains(&MAKER_MASK_OVERFLOW_BIT),
+            "bit 63 overflow sentinel must never occupy Bucket B single-maker slots"
+        );
+
+        // 3) Bucket C (seats 20..26) MUST admit cross-maker (bit 40 | bit 62) first, followed by
+        //    the 5 overflow bit-63 cycles ranked by EV desc.
+        assert_eq!(
+            finalized.selected_seats[20].edge_ids,
+            vec!["e_bit40_leg".to_string(), "e_bit62_leg".to_string()]
+        );
+        for (i, seat) in finalized.selected_seats[21..26].iter().enumerate() {
+            assert_eq!(
+                seat.edge_ids,
+                vec!["e_overflow_leg".to_string(), format!("e_pub_overflow_{i}")]
+            );
+        }
+
+        // 4) Overflow-only frame (`top1_mask == None`, including `max_cycles = 1`) still admits
+        //    highest-EV overflow cycle cleanly via Bucket C.
+        let overflow_only_ranked: Vec<RankedCycleCandidate> = ranked[0..5].to_vec();
+        let prep_ov1 = prepare_r3a_seat_selection_with_maker_buckets(
+            &R3aSeatPrepInput {
+                ranked_candidates: &overflow_only_ranked,
+                max_cycles: 1,
+                ..prep_input
+            },
+            Some(&maker_cfg),
+        );
+        assert_eq!(prep_ov1.candidates[0].pre_filter_reason, None);
+        assert_eq!(
+            prep_ov1.candidates[0].edge_ids,
+            vec!["e_overflow_leg".to_string(), "e_pub_overflow_0".to_string()]
+        );
     }
 }

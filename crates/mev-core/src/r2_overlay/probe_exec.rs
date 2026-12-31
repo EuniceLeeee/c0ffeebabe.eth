@@ -1456,6 +1456,7 @@ pub struct R2ProbeBatchOutput {
     pub failed_edge_ids: BTreeSet<String>,
     pub missing_probe_edge_ids: Vec<String>,
     pub touched_accounts_by_edge: HashMap<String, Vec<Address>>,
+    pub witnessed_slots_by_edge: HashMap<String, Vec<(Address, B256)>>,
     pub exec_facts: Vec<ExecFact>,
     pub recorded_quotes: Vec<RecordedR2QuoteFact>,
     pub cache_hits: u32,
@@ -1583,6 +1584,100 @@ impl ScopedSimRejectStore {
     }
 }
 
+/// Block-scoped side-map caching exact EVM `SLOAD` witnessed slots per `(stream_lower, edge_id)`
+/// across `NativeWitnessQuoteCache` hits within `(head_hash, graph_generation)` (`RC-2b`).
+#[derive(Default)]
+struct ScopedWitnessedSlotsStore {
+    head_hash: B256,
+    graph_generation: u64,
+    initialized: bool,
+    by_stream: HashMap<String, HashMap<String, Vec<(Address, B256)>>>,
+}
+
+impl ScopedWitnessedSlotsStore {
+    fn advance_scope(&mut self, head_hash: B256, graph_generation: u64) {
+        if !self.initialized
+            || self.head_hash != head_hash
+            || self.graph_generation != graph_generation
+        {
+            self.by_stream.clear();
+            self.head_hash = head_hash;
+            self.graph_generation = graph_generation;
+            self.initialized = true;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.by_stream.clear();
+        self.initialized = false;
+        self.head_hash = B256::ZERO;
+        self.graph_generation = 0;
+    }
+
+    fn lookup_cached_edges(
+        &self,
+        head_hash: B256,
+        graph_generation: u64,
+        stream_lower: &str,
+        edge_ids: &[String],
+        dst: &mut HashMap<String, Vec<(Address, B256)>>,
+    ) {
+        if !self.initialized
+            || self.head_hash != head_hash
+            || self.graph_generation != graph_generation
+        {
+            return;
+        }
+        let Some(by_edge) = self.by_stream.get(stream_lower) else {
+            return;
+        };
+        for eid in edge_ids {
+            if let Some(slots) = by_edge.get(eid).filter(|s| !s.is_empty()) {
+                dst.insert(eid.clone(), slots.clone());
+            }
+        }
+    }
+
+    fn commit_edges_for_scope(
+        &mut self,
+        head_hash: B256,
+        graph_generation: u64,
+        allow_scope_rollover: bool,
+        stream_lower: &str,
+        entries: &HashMap<String, Vec<(Address, B256)>>,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        if !self.initialized {
+            self.head_hash = head_hash;
+            self.graph_generation = graph_generation;
+            self.initialized = true;
+        } else if self.head_hash != head_hash || self.graph_generation != graph_generation {
+            if !allow_scope_rollover {
+                return;
+            }
+            self.by_stream.clear();
+            self.head_hash = head_hash;
+            self.graph_generation = graph_generation;
+        }
+        let by_edge = self
+            .by_stream
+            .entry(stream_lower.to_string())
+            .or_default();
+        for (eid, slots) in entries {
+            if !slots.is_empty() {
+                by_edge.insert(eid.clone(), slots.clone());
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn total_entries(&self) -> usize {
+        self.by_stream.values().map(HashMap::len).sum()
+    }
+}
+
 /// Lazily builds per-frame account & venue digest tables AT MOST ONCE per frame and ONLY when an
 /// edge actually requires `compute_edge_dep_digest` (unwitnessed quote or `R2SimRejectCache`).
 struct BuiltDepDigestTables {
@@ -1695,7 +1790,7 @@ impl GuardedStreamWitnessCache {
 }
 
 /// Stateful R2 probe executor owning strictly per-stream [`NativeWitnessQuoteCache`] (`P0-01`
-/// `fee_recipient`-bound) and `R2SimRejectCache`.
+/// `fee_recipient`-bound), `R2SimRejectCache`, and block-scoped per-edge witnessed slots (`RC-2b`).
 pub struct R2ProbeExecutor {
     revm_core: Arc<RevmCoreInner>,
     /// Per-stream `Arc<Mutex<GuardedStreamWitnessCache>>` so concurrent streams (`bombora` vs
@@ -1703,6 +1798,7 @@ pub struct R2ProbeExecutor {
     /// witnesses across streams (`P0-01` / `P0-03`), and NEVER contend across streams!
     witness_caches: Mutex<HashMap<String, Arc<Mutex<GuardedStreamWitnessCache>>>>,
     sim_reject_cache: Mutex<ScopedSimRejectStore>,
+    witnessed_slots_store: Mutex<ScopedWitnessedSlotsStore>,
 }
 
 impl R2ProbeExecutor {
@@ -1711,6 +1807,7 @@ impl R2ProbeExecutor {
             revm_core,
             witness_caches: Mutex::new(HashMap::new()),
             sim_reject_cache: Mutex::new(ScopedSimRejectStore::default()),
+            witnessed_slots_store: Mutex::new(ScopedWitnessedSlotsStore::default()),
         }
     }
 
@@ -1777,10 +1874,17 @@ impl R2ProbeExecutor {
 
     pub fn advance_block_scope(&self, head_hash: B256, graph_generation: u64) {
         lock_unpoisoned(&self.sim_reject_cache).advance_scope(head_hash, graph_generation);
+        lock_unpoisoned(&self.witnessed_slots_store).advance_scope(head_hash, graph_generation);
     }
 
     pub fn clear_for_new_head(&self) {
         lock_unpoisoned(&self.sim_reject_cache).clear();
+        lock_unpoisoned(&self.witnessed_slots_store).clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn witnessed_slots_store_len(&self) -> usize {
+        lock_unpoisoned(&self.witnessed_slots_store).total_entries()
     }
 
     /// Returns `true` iff `edge_id` (or an explicit pool-wide invalidation on `instance_key`)
@@ -2093,6 +2197,8 @@ impl R2ProbeExecutor {
         let mut failed_edge_ids = BTreeSet::new();
         let mut missing_probe_edge_ids = Vec::new();
         let mut touched_accounts_by_edge: HashMap<String, Vec<Address>> = HashMap::new();
+        let mut witnessed_slots_by_edge: HashMap<String, Vec<(Address, B256)>> = HashMap::new();
+        let mut cached_hit_edge_ids: Vec<String> = Vec::new();
         let mut exec_facts = Vec::new();
         let mut recorded_quotes = Vec::new();
         let mut cache_hits = 0u32;
@@ -2177,6 +2283,7 @@ impl R2ProbeExecutor {
                     if hit.is_witness_hit {
                         witness_hits = witness_hits.saturating_add(1);
                     }
+                    cached_hit_edge_ids.push(eid.clone());
                     // R-06: ALWAYS preserve complete touched_accounts on witness cache hit!
                     if !hit.touched_accounts.is_empty() {
                         touched_accounts_by_edge.insert(eid.clone(), hit.touched_accounts);
@@ -2222,6 +2329,18 @@ impl R2ProbeExecutor {
                     dirty_batch.push((eid.clone(), reg));
                 }
             }
+        }
+
+        // RC-2b: Populate witnessed slots for NativeWitnessQuoteCache hits in a single lock
+        // acquisition (never nested with `stream_wcache`).
+        if !cached_hit_edge_ids.is_empty() {
+            lock_unpoisoned(&self.witnessed_slots_store).lookup_cached_edges(
+                req.parent_hash,
+                req.graph_generation,
+                &stream_lower,
+                &cached_hit_edge_ids,
+                &mut witnessed_slots_by_edge,
+            );
         }
 
         let dirty_probed = dirty_batch.len() as u32;
@@ -2391,9 +2510,12 @@ impl R2ProbeExecutor {
             let context_still_current = is_context_current();
             let current_witness_epoch = overlay_store.current_witness_epoch(&stream_lower);
             let witness_epoch_unchanged = current_witness_epoch == entry_witness_epoch;
-            let sim_scope_still_matches = {
+            let (sim_reject_initialized, sim_scope_still_matches) = {
                 let rej = lock_unpoisoned(&self.sim_reject_cache);
-                !rej.initialized || rej.head_hash == req.block_scope_digest
+                (
+                    rej.initialized,
+                    !rej.initialized || rej.head_hash == req.block_scope_digest,
+                )
             };
             let can_commit_witnesses =
                 context_still_current && witness_epoch_unchanged && sim_scope_still_matches;
@@ -2401,6 +2523,7 @@ impl R2ProbeExecutor {
             let mut any_item_timed_out = false;
             let mut late_scope_synced = false;
             let mut reject_candidates: Vec<(String, B256, ExecFact)> = Vec::new();
+            let mut dirty_witnessed_slots: HashMap<String, Vec<(Address, B256)>> = HashMap::new();
             if can_commit_witnesses {
                 let mut wcache_guard = lock_unpoisoned(&stream_wcache);
                 let still_same_scope = is_context_current()
@@ -2454,6 +2577,7 @@ impl R2ProbeExecutor {
                             &mut fresh_positive_quotes,
                             &mut failed_edge_ids,
                             &mut touched_accounts_by_edge,
+                            &mut dirty_witnessed_slots,
                             &mut exec_facts,
                             &mut recorded_quotes,
                             &mut unwitnessed_edges,
@@ -2462,6 +2586,21 @@ impl R2ProbeExecutor {
                         }
                     }
                 }
+            }
+
+            if can_commit_witnesses && late_scope_synced && !dirty_witnessed_slots.is_empty() {
+                if is_context_current()
+                    && overlay_store.current_witness_epoch(&stream_lower) == entry_witness_epoch
+                {
+                    lock_unpoisoned(&self.witnessed_slots_store).commit_edges_for_scope(
+                        req.parent_hash,
+                        req.graph_generation,
+                        !sim_reject_initialized,
+                        &stream_lower,
+                        &dirty_witnessed_slots,
+                    );
+                }
+                witnessed_slots_by_edge.extend(dirty_witnessed_slots);
             }
 
             if can_commit_witnesses && !reject_candidates.is_empty() {
@@ -2518,6 +2657,7 @@ impl R2ProbeExecutor {
             failed_edge_ids,
             missing_probe_edge_ids,
             touched_accounts_by_edge,
+            witnessed_slots_by_edge,
             exec_facts,
             recorded_quotes,
             cache_hits,
@@ -2543,6 +2683,7 @@ fn process_dirty_outcome(
     fresh_quotes: &mut Vec<EdgeQuote>,
     failed_edges: &mut BTreeSet<String>,
     touched_by_edge: &mut HashMap<String, Vec<Address>>,
+    witnessed_slots_by_edge: &mut HashMap<String, Vec<(Address, B256)>>,
     exec_facts: &mut Vec<ExecFact>,
     recorded_quotes: &mut Vec<RecordedR2QuoteFact>,
     unwitnessed_edges: &mut u32,
@@ -2553,6 +2694,9 @@ fn process_dirty_outcome(
     }
     if !det.touched_accounts.is_empty() {
         touched_by_edge.insert(eid.to_string(), det.touched_accounts.clone());
+    }
+    if wire.ok && !wire.witnessed_slots.is_empty() {
+        witnessed_slots_by_edge.insert(eid.to_string(), wire.witnessed_slots.clone());
     }
     let witness = (wire.ok && !wire.unwitnessed_account_read && !wire.witnessed_slots.is_empty())
         .then(|| {
@@ -3501,6 +3645,489 @@ mod tests {
             exec.stream_witness_cache_stats("bombora"),
             (2, 0),
             "late write-back guard MUST retain all block N+1 entries with 0 invalidations"
+        );
+    }
+
+    #[test]
+    fn r002_rc2b_witnessed_slots_by_edge_persists_across_cache_hits_and_clears_on_head_advance() {
+        use mev_revm::{HistoricalAccountState, HistoricalStateReader, StateDb, StateDbConfig};
+
+        struct MultiBlockHistoricalReader {
+            blocks: HashMap<B256, u64>,
+            accounts: HashMap<Address, HistoricalAccountState>,
+            storage: HashMap<(Address, U256), U256>,
+        }
+
+        impl HistoricalStateReader for MultiBlockHistoricalReader {
+            fn resolve_block_number(&self, block_hash: B256) -> Result<Option<u64>, String> {
+                Ok(self.blocks.get(&block_hash).copied())
+            }
+
+            fn read_account(
+                &self,
+                _block_number: u64,
+                _block_hash: B256,
+                address: Address,
+            ) -> Result<Option<HistoricalAccountState>, String> {
+                Ok(self.accounts.get(&address).cloned())
+            }
+
+            fn read_storage(
+                &self,
+                _block_number: u64,
+                _block_hash: B256,
+                address: Address,
+                slot: U256,
+            ) -> Result<U256, String> {
+                Ok(self
+                    .storage
+                    .get(&(address, slot))
+                    .copied()
+                    .unwrap_or(U256::ZERO))
+            }
+
+            fn read_code_at_address(
+                &self,
+                block_number: u64,
+                block_hash: B256,
+                address: Address,
+            ) -> Result<Bytes, String> {
+                Ok(self
+                    .read_account(block_number, block_hash, address)?
+                    .and_then(|a| a.code)
+                    .unwrap_or_default())
+            }
+
+            fn read_block_hash(&self, block_number: u64) -> Result<B256, String> {
+                Ok(self
+                    .blocks
+                    .iter()
+                    .find_map(|(&h, &n)| (n == block_number).then_some(h))
+                    .unwrap_or_else(|| keccak256(block_number.to_be_bytes())))
+            }
+        }
+
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.blocking_lock();
+
+        // Build minimal EVM contract that reads ONLY slot 0x2a (`42`) via SLOAD and returns a
+        // valid 2-receipt `StartupPrefixBatchProbe` payload (`amount_in = 1000`,
+        // `amount_out = SLOAD(0x2a)`).
+        let batch_magic = u32::try_from(BATCH_PROBE_MAGIC).expect("BATCH_PROBE_MAGIC fits in u32");
+        let mut asm = EvmAsm::new();
+        asm.push1(1)
+            .push1(0x00)
+            .op(&[0x52])
+            .push2(0x0180)
+            .push1(0x20)
+            .op(&[0x52])
+            .push4(batch_magic)
+            .push1(0x40)
+            .op(&[0x52])
+            .push1(1)
+            .push1(0x60)
+            .op(&[0x52])
+            .push2(50_000)
+            .push1(0x80)
+            .op(&[0x52])
+            .push1(2)
+            .push1(0xa0)
+            .op(&[0x52])
+            // Receipt 0 (funding: hop=0, in=1000, out=1000, spent=1000)
+            .push2(1_000)
+            .push1(0xe0)
+            .op(&[0x52])
+            .push2(1_000)
+            .push2(0x0100)
+            .op(&[0x52])
+            .push2(1_000)
+            .push2(0x0120)
+            .op(&[0x52])
+            // Receipt 1 (leg 0: hop=0, in=1000, out=SLOAD(0x2a), spent=1000)
+            .push2(1_000)
+            .push2(0x0160)
+            .op(&[0x52])
+            .push1(0x2a)
+            .op(&[0x54])
+            .push2(0x0180)
+            .op(&[0x52])
+            .push2(1_000)
+            .push2(0x01a0)
+            .op(&[0x52])
+            // RETURN(offset=0x00, size=0x01c0)
+            .push2(0x01c0)
+            .push1(0x00)
+            .op(&[0xf3]);
+        let pool_code = Bytes::from(asm.finish().expect("assemble mock SLOAD pool"));
+
+        let owner = address!("b8578b6de173c8554ff0390db5a7effa567dda3c");
+        let shared_oracle = address!("e844701900000000000000000000000000000042");
+        let weth = address!("c02aaa39b223fe8d0a0e5c4f27ead9083c756cc2");
+        let usdc = address!("a0b86991c6218b36c1d19d4a2e9eb0ce3606eb48");
+        let head1 = B256::repeat_byte(0x41);
+        let head2 = B256::repeat_byte(0x42);
+        let slot_01 = B256::from(U256::from(1u64).to_be_bytes::<32>());
+        let slot_42 = B256::from(U256::from(0x2au64).to_be_bytes::<32>());
+
+        let reader = Arc::new(MultiBlockHistoricalReader {
+            blocks: HashMap::from([(head1, 100), (head2, 101)]),
+            accounts: HashMap::from([
+                (
+                    owner,
+                    HistoricalAccountState::from_parts(
+                        0,
+                        U256::from(100_000_000_000_000_000_000u128),
+                        Bytes::new(),
+                    ),
+                ),
+                (
+                    shared_oracle,
+                    HistoricalAccountState::from_parts(1, U256::ZERO, pool_code),
+                ),
+            ]),
+            storage: HashMap::from([((shared_oracle, U256::from(0x2au64)), U256::from(1_500u64))]),
+        });
+        let state_db = Arc::new(StateDb::open_historical_rpc(
+            reader,
+            StateDbConfig::default(),
+        ));
+        let revm = Arc::new(
+            RevmCoreInner::new_inproc(state_db, hot_pool_threads()).expect("init historical revm"),
+        );
+        let exec = R2ProbeExecutor::new(revm);
+        let overlay_store = NativePropAmmOverlayStore::new();
+        let clock = VirtualClock::new(1_798_600_000_000);
+        let cancel = AtomicBool::new(false);
+
+        let edge_id = "edge-shared-oracle-slot42".to_string();
+        let spec = PropAmmR2ProbeSpec {
+            edge_id: edge_id.clone(),
+            pool_address: format!("{shared_oracle:#x}"),
+            instance_key: format!("{shared_oracle:#x}"),
+            token_in: format!("{weth:#x}"),
+            token_out: format!("{usdc:#x}"),
+            protocol: ProbeProtocol::StartupPrefixBatchProbe,
+            from: format!("{owner:#x}"),
+            to: format!("{shared_oracle:#x}"),
+            data_hex: "0xba7c0000".to_string(),
+            gas_limit: 200_000,
+            amount_in_raw: "1000".to_string(),
+            recorder_address: None,
+            diagnostic_key_hex: None,
+            diagnostic_flow_hashes: Vec::new(),
+            is_standby: false,
+            slot_index: None,
+            conflict_resources: Vec::new(),
+        };
+        let probes = HashMap::from([(
+            edge_id.clone(),
+            RegisteredProbeEntry::from_spec(&spec).expect("valid StartupPrefixBatchProbe spec"),
+        )]);
+        let ownership = FrameEdgeOwnership {
+            venue_keys_by_edge: BTreeMap::new(),
+            priced_edge_ids: BTreeSet::from([edge_id.clone()]),
+            diff_only_edge_ids: Vec::new(),
+            ever_priced_edge_ids: BTreeSet::new(),
+            suppressed_ever_priced_diff_edge_ids: BTreeSet::new(),
+        };
+        let mk_frame = |stream: &str, seq: u64, target_block: u64, digest: B256| {
+            StreamFrameSnapshot {
+                stream_name: stream.to_string(),
+                ws_url: String::new(),
+                connection_epoch: 1,
+                seq,
+                target_block: Some(target_block),
+                target_slot: None,
+                fee_recipient: None,
+                has_trusted_metadata: true,
+                received_at_ms: 1_798_600_000_000.0,
+                earliest_expires_at_ms: 1_798_600_010_000.0,
+                active_venue_count: 1,
+                venues: Vec::new(),
+                priced_addresses: Vec::new(),
+                state_diff_addresses: Vec::new(),
+                withdrawn_addresses: Vec::new(),
+                conflicting_addresses: Vec::new(),
+                merged_state_diff: BTreeMap::new(),
+                state_diff_digest: format!("{digest:#x}"),
+                slot_count: 2,
+                venue_input_digests: None,
+            }
+        };
+        let target_env1 = WireTargetEnv {
+            number: 101,
+            timestamp: 1_798_600_012,
+            gas_limit: 36_000_000,
+            base_fee_per_gas: 1_000_000_000,
+            fee_recipient: parse_address_strict(DEFAULT_TITAN_FEE_RECIPIENT).expect("titan fee"),
+            prevrandao: None,
+            excess_blob_gas: 0,
+        };
+        let target_env2 = WireTargetEnv {
+            number: 102,
+            timestamp: 1_798_600_024,
+            ..target_env1.clone()
+        };
+        let fee_titan = FeeRecipientSpec::Address(target_env1.fee_recipient);
+        let targets = vec![edge_id.clone()];
+
+        exec.advance_block_scope(head1, 1);
+
+        // 1) Frame 1 (dirty probe): mutates slot 0x01 (unrelated) and slot 0x2a (read by edge).
+        let mut diff1 = CanonicalStateDiff::default();
+        let mut acct1 = StateDiffAccountOverride::default();
+        acct1
+            .slots
+            .insert(slot_01, B256::from(U256::from(999u64).to_be_bytes::<32>()));
+        acct1.slots.insert(
+            slot_42,
+            B256::from(U256::from(2_500u64).to_be_bytes::<32>()),
+        );
+        diff1.accounts.insert(shared_oracle, acct1);
+        let digest1 = diff1.compute_full_digest();
+        let frame1 = mk_frame("titan-eu", 1, 101, digest1);
+        let req1 = R2ProbeBatchRequest {
+            chain_id: 1,
+            parent_hash: head1,
+            graph_generation: 1,
+            block_scope_digest: head1,
+            target_env: target_env1.clone(),
+            owner_address: owner,
+            fee_recipient: fee_titan,
+            snapshot: &frame1,
+            ownership: &ownership,
+            exec_state_diff: &diff1,
+            state_diff_digest: digest1,
+            target_edge_ids: &targets,
+            probes: &probes,
+            base_r2_overrides: &[],
+            required_code_bundle_ids: &[],
+            default_recorder_code_bundle_id: None,
+            harness_addresses: &[owner],
+            deadline_ms_from_now: Some(500),
+            is_replay: false,
+        };
+        let out1 = exec
+            .execute_frame_r2_probes_with_parsed_diff_and_cancel(
+                &req1,
+                &diff1,
+                HotPoolTier::HighPriority,
+                false,
+                &overlay_store,
+                Some(&cancel),
+                || true,
+                &clock,
+            )
+            .expect("frame 1 dirty probe must succeed");
+        assert_eq!(out1.dirty_probed, 1);
+        assert_eq!(out1.cache_hits, 0);
+        assert_eq!(out1.unwitnessed_edges, 0);
+        assert_eq!(
+            out1.fresh_positive_quotes,
+            vec![EdgeQuote::new(
+                edge_id.clone(),
+                U256::from(1_000u64),
+                U256::from(2_500u64),
+            )]
+        );
+        assert_eq!(
+            out1.witnessed_slots_by_edge.get(&edge_id),
+            Some(&vec![(shared_oracle, slot_42)]),
+            "dirty probe must report exact SLOAD witnessed slot (0x2a) without unrelated slot (0x01)"
+        );
+        assert_eq!(exec.witnessed_slots_store_len(), 1);
+
+        // 2) Frame 2 (NativeWitnessQuoteCache hit): mutates ONLY unrelated slot 0x01 while
+        //    keeping slot 0x2a unchanged -> MUST hit witness cache AND STILL return slot 0x2a!
+        let mut diff2 = CanonicalStateDiff::default();
+        let mut acct2 = StateDiffAccountOverride::default();
+        acct2.slots.insert(
+            slot_01,
+            B256::from(U256::from(7_777u64).to_be_bytes::<32>()),
+        );
+        acct2.slots.insert(
+            slot_42,
+            B256::from(U256::from(2_500u64).to_be_bytes::<32>()),
+        );
+        diff2.accounts.insert(shared_oracle, acct2);
+        let digest2 = diff2.compute_full_digest();
+        assert_ne!(digest1, digest2);
+        let frame2 = mk_frame("titan-eu", 2, 101, digest2);
+        let req2 = R2ProbeBatchRequest {
+            chain_id: 1,
+            parent_hash: head1,
+            graph_generation: 1,
+            block_scope_digest: head1,
+            target_env: target_env1,
+            owner_address: owner,
+            fee_recipient: fee_titan,
+            snapshot: &frame2,
+            ownership: &ownership,
+            exec_state_diff: &diff2,
+            state_diff_digest: digest2,
+            target_edge_ids: &targets,
+            probes: &probes,
+            base_r2_overrides: &[],
+            required_code_bundle_ids: &[],
+            default_recorder_code_bundle_id: None,
+            harness_addresses: &[owner],
+            deadline_ms_from_now: Some(500),
+            is_replay: false,
+        };
+        let out2 = exec
+            .execute_frame_r2_probes_with_parsed_diff_and_cancel(
+                &req2,
+                &diff2,
+                HotPoolTier::HighPriority,
+                false,
+                &overlay_store,
+                Some(&cancel),
+                || true,
+                &clock,
+            )
+            .expect("frame 2 cached hit must succeed");
+        assert_eq!(out2.dirty_probed, 0);
+        assert_eq!(out2.cache_hits, 1);
+        assert_eq!(out2.witness_hits, 1);
+        assert_eq!(
+            out2.fresh_positive_quotes,
+            vec![EdgeQuote::new(
+                edge_id.clone(),
+                U256::from(1_000u64),
+                U256::from(2_500u64),
+            )]
+        );
+        assert_eq!(
+            out2.witnessed_slots_by_edge.get(&edge_id),
+            Some(&vec![(shared_oracle, slot_42)]),
+            "NativeWitnessQuoteCache hit MUST still carry exact per-edge witnessed_slots_by_edge"
+        );
+
+        // 3) Head advance (`advance_block_scope`) clears ScopedWitnessedSlotsStore and prevents
+        //    head1's witnessed slots from leaking into head2 (even on a pre-seeded cache hit!).
+        exec.advance_block_scope(head2, 2);
+        assert_eq!(
+            exec.witnessed_slots_store_len(),
+            0,
+            "advance_block_scope must clear prior block's witnessed slots"
+        );
+        let frame3 = mk_frame("titan-eu", 3, 102, digest2);
+        let dep3 = LazyDepDigestCtx::new(&frame3, &ownership, &diff2, fee_titan, digest2)
+            .compute_for_edge(
+                &edge_id,
+                probes.get(&edge_id).expect("registered probe entry"),
+            );
+        exec.seed_stream_witness_quote_for_test(
+            "titan-eu",
+            &overlay_store,
+            head2,
+            &edge_id,
+            dep3,
+            (U256::from(1_000u64), U256::from(2_500u64)),
+        );
+        let req3 = R2ProbeBatchRequest {
+            chain_id: 1,
+            parent_hash: head2,
+            graph_generation: 2,
+            block_scope_digest: head2,
+            target_env: target_env2.clone(),
+            owner_address: owner,
+            fee_recipient: fee_titan,
+            snapshot: &frame3,
+            ownership: &ownership,
+            exec_state_diff: &diff2,
+            state_diff_digest: digest2,
+            target_edge_ids: &targets,
+            probes: &probes,
+            base_r2_overrides: &[],
+            required_code_bundle_ids: &[],
+            default_recorder_code_bundle_id: None,
+            harness_addresses: &[owner],
+            deadline_ms_from_now: Some(500),
+            is_replay: false,
+        };
+        let out3 = exec
+            .execute_frame_r2_probes_with_parsed_diff_and_cancel(
+                &req3,
+                &diff2,
+                HotPoolTier::HighPriority,
+                false,
+                &overlay_store,
+                Some(&cancel),
+                || true,
+                &clock,
+            )
+            .expect("head2 seeded hit must succeed");
+        assert_eq!(out3.cache_hits, 1);
+        assert_eq!(out3.dirty_probed, 0);
+        assert!(
+            out3.witnessed_slots_by_edge.is_empty(),
+            "head1 witnessed slots must NEVER leak into head2 after advance_block_scope"
+        );
+
+        // 4) Re-probing on head2 populates ScopedWitnessedSlotsStore, and `clear_for_new_head`
+        //    clears it cleanly.
+        let mut diff4 = CanonicalStateDiff::default();
+        let mut acct4 = StateDiffAccountOverride::default();
+        acct4.slots.insert(
+            slot_42,
+            B256::from(U256::from(3_100u64).to_be_bytes::<32>()),
+        );
+        diff4.accounts.insert(shared_oracle, acct4);
+        let digest4 = diff4.compute_full_digest();
+        let frame4 = mk_frame("titan-eu", 4, 102, digest4);
+        let req4 = R2ProbeBatchRequest {
+            chain_id: 1,
+            parent_hash: head2,
+            graph_generation: 2,
+            block_scope_digest: head2,
+            target_env: target_env2,
+            owner_address: owner,
+            fee_recipient: fee_titan,
+            snapshot: &frame4,
+            ownership: &ownership,
+            exec_state_diff: &diff4,
+            state_diff_digest: digest4,
+            target_edge_ids: &targets,
+            probes: &probes,
+            base_r2_overrides: &[],
+            required_code_bundle_ids: &[],
+            default_recorder_code_bundle_id: None,
+            harness_addresses: &[owner],
+            deadline_ms_from_now: Some(500),
+            is_replay: false,
+        };
+        let out4 = exec
+            .execute_frame_r2_probes_with_parsed_diff_and_cancel(
+                &req4,
+                &diff4,
+                HotPoolTier::HighPriority,
+                false,
+                &overlay_store,
+                Some(&cancel),
+                || true,
+                &clock,
+            )
+            .expect("head2 dirty probe must succeed");
+        assert_eq!(out4.dirty_probed, 1);
+        assert_eq!(
+            out4.fresh_positive_quotes,
+            vec![EdgeQuote::new(
+                edge_id.clone(),
+                U256::from(1_000u64),
+                U256::from(3_100u64),
+            )]
+        );
+        assert_eq!(
+            out4.witnessed_slots_by_edge.get(&edge_id),
+            Some(&vec![(shared_oracle, slot_42)])
+        );
+        assert_eq!(exec.witnessed_slots_store_len(), 1);
+
+        exec.clear_for_new_head();
+        assert_eq!(
+            exec.witnessed_slots_store_len(),
+            0,
+            "clear_for_new_head must clear ScopedWitnessedSlotsStore"
         );
     }
 }

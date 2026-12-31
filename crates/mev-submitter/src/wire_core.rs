@@ -218,6 +218,11 @@ fn is_hash32_prefixed(s: &str) -> bool {
         && b[2..].iter().all(u8::is_ascii_hexdigit)
 }
 
+fn is_zero_hash32_lower(s: &str) -> bool {
+    s.strip_prefix("0x")
+        .is_some_and(|hex| hex.len() == 64 && hex.bytes().all(|b| b == b'0'))
+}
+
 fn is_hash32_maybe_prefixed(s: &str) -> bool {
     let body = s
         .strip_prefix("0x")
@@ -585,6 +590,12 @@ pub fn encode_mev_share_send_bundle_json_rpc_with_privacy(
 /// Encodes Flashbots MEV-Share `mev_sendBundle` JSON-RPC 2.0 payload with optional
 /// `privacy.builders` routing targets and multi-block `target_block_span` (clamped `1..=3`),
 /// setting `inclusion.maxBlock = target_block + clamped_span - 1` (`R1-P0-2`).
+///
+/// Flashbots MEV-Share v0.1 (`mev_sendBundle`) requires strictly ONE unique non-zero 32-byte
+/// `{"hash": ...}` entry in `params[0].body` alongside the signed backrun
+/// `{"tx": ..., "canRevert": false}`. Identical duplicate hashes are deduplicated
+/// case-insensitively; empty, zero, malformed, or multiple distinct hashes fail closed with
+/// `Err(...)` to prevent `-32000 invalid bundle body` rejections.
 pub fn encode_mev_share_send_bundle_json_rpc_with_privacy_and_span(
     victim_hashes: &[String],
     signed_backrun_raw_tx: &str,
@@ -597,6 +608,32 @@ pub fn encode_mev_share_send_bundle_json_rpc_with_privacy_and_span(
     if target_block == 0 || max_block > MAX_SAFE_INTEGER_U64 {
         return Err("MEV-Share target block must be a positive safe integer".to_string());
     }
+    let mut deduped_hashes: Vec<String> = Vec::with_capacity(victim_hashes.len());
+    for raw in victim_hashes {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(
+                "mev_share_invalid_victim_hash: MEV-Share victim hash must be non-empty"
+                    .to_string(),
+            );
+        }
+        let normalized = trimmed.to_ascii_lowercase();
+        if !is_hash32_prefixed(&normalized) || is_zero_hash32_lower(&normalized) {
+            return Err(format!(
+                "mev_share_invalid_victim_hash: MEV-Share victim hash must be a non-zero 32-byte 0x-prefixed hex hash, got '{trimmed}'"
+            ));
+        }
+        if !deduped_hashes.contains(&normalized) {
+            deduped_hashes.push(normalized);
+        }
+    }
+    let unique_count = deduped_hashes.len();
+    let mut deduped_iter = deduped_hashes.into_iter();
+    let (Some(single_hash), None) = (deduped_iter.next(), deduped_iter.next()) else {
+        return Err(format!(
+            "mev_share_invalid_victim_hash_count: MEV-Share mev_sendBundle requires exactly 1 unique victim hash, got {unique_count}"
+        ));
+    };
     let privacy = match builders {
         None => None,
         Some(list) => {
@@ -613,16 +650,13 @@ pub fn encode_mev_share_send_bundle_json_rpc_with_privacy_and_span(
     };
     let block_hex = format!("0x{target_block:x}");
     let max_block_hex = format!("0x{max_block:x}");
-    let mut body = Vec::with_capacity(victim_hashes.len() + 1);
-    for h in victim_hashes {
-        body.push(MevShareBodyItem::Hash {
-            hash: h.to_lowercase(),
-        });
-    }
-    body.push(MevShareBodyItem::Tx {
-        tx: signed_backrun_raw_tx,
-        can_revert: false,
-    });
+    let body = vec![
+        MevShareBodyItem::Hash { hash: single_hash },
+        MevShareBodyItem::Tx {
+            tx: signed_backrun_raw_tx,
+            can_revert: false,
+        },
+    ];
     let param = MevShareBundleParam {
         version: "v0.1",
         inclusion: MevShareInclusion {
@@ -2024,5 +2058,90 @@ mod tests {
             &custom_map
         )
         .is_err());
+    }
+
+    #[test]
+    fn r002_bug3_mev_share_wire_encoder_enforces_single_unique_non_zero_hash() {
+        let hint_hash_lower = format!("0x{}", "8b".repeat(32));
+        let hint_hash_upper = format!("0X{}", "8B".repeat(32));
+        let inner_tx_hash = format!("0x{}", "f2".repeat(32));
+        let zero_hash = format!("0x{}", "00".repeat(32));
+        let raw_tx = "0x02f80501";
+        let target_block = 26_750_884u64;
+        let builders = vec!["Titan".to_string()];
+
+        // 1. Single valid hash succeeds with exact 2-element body (`[{"hash": ...}, {"tx": ..., "canRevert": false}]`).
+        let single_json = encode_mev_share_send_bundle_json_rpc_with_privacy_and_span(
+            std::slice::from_ref(&hint_hash_lower),
+            raw_tx,
+            target_block,
+            2,
+            Some(&builders),
+        )
+        .expect("single hash must succeed");
+        let parsed_single: serde_json::Value =
+            serde_json::from_str(&single_json).expect("valid single JSON");
+        assert_eq!(
+            parsed_single["params"][0]["body"],
+            serde_json::json!([
+                { "hash": hint_hash_lower },
+                { "tx": raw_tx, "canRevert": false }
+            ])
+        );
+
+        // 2. Identical duplicate hash (different case) deduplicates cleanly to 1 hash entry.
+        let dup_json = encode_mev_share_send_bundle_json_rpc_with_privacy_and_span(
+            &[hint_hash_lower.clone(), hint_hash_upper],
+            raw_tx,
+            target_block,
+            2,
+            Some(&builders),
+        )
+        .expect("case-insensitive duplicate hash must deduplicate cleanly");
+        assert_eq!(dup_json, single_json);
+
+        // 3. Two distinct hashes (`[hint_hash, inner_tx_hash]`) MUST fail closed!
+        let err_multi = encode_mev_share_send_bundle_json_rpc_with_privacy_and_span(
+            &[hint_hash_lower, inner_tx_hash],
+            raw_tx,
+            target_block,
+            2,
+            Some(&builders),
+        )
+        .expect_err("two distinct hashes must fail closed");
+        assert!(
+            err_multi.contains("mev_share_invalid_victim_hash_count"),
+            "unexpected multi-hash err: {err_multi}"
+        );
+
+        // 4. Empty slice MUST fail closed!
+        let err_empty = encode_mev_share_send_bundle_json_rpc_with_privacy_and_span(
+            &[],
+            raw_tx,
+            target_block,
+            1,
+            Some(&builders),
+        )
+        .expect_err("empty victim hashes must fail closed");
+        assert!(
+            err_empty.contains("mev_share_invalid_victim_hash_count"),
+            "unexpected empty-hash err: {err_empty}"
+        );
+
+        // 5. Zero, blank, or malformed hashes MUST fail closed!
+        for bad in [zero_hash, "   ".to_string(), "0x1234".to_string()] {
+            let err_bad = encode_mev_share_send_bundle_json_rpc_with_privacy_and_span(
+                std::slice::from_ref(&bad),
+                raw_tx,
+                target_block,
+                1,
+                Some(&builders),
+            )
+            .expect_err("invalid hash must fail closed");
+            assert!(
+                err_bad.contains("mev_share_invalid_victim_hash"),
+                "unexpected invalid-hash err for '{bad}': {err_bad}"
+            );
+        }
     }
 }

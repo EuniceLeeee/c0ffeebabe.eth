@@ -48,11 +48,12 @@ pub use coinbase_bribe::{
     OptimalWethSweepCalldata, WethSweepEncodingMode,
 };
 pub use disjoint_cycle_packer::{
-    compute_secondary_gate2_required_inner, pair_scoped_prop_amm_pool_key,
+    build_packed_multi_cycle_payload_with_base_fee, compute_secondary_gate2_required_inner,
+    ensure_child_weth_profit_delta_guard_with_min_profit, pair_scoped_prop_amm_pool_key,
     EvaluatePackedMultiCycleInput, EvaluatedPackedMultiCycleResult, FlashloanBorrowUsage,
     MultiCyclePackingMode, PackCompatibilityLedger, PackableCycleCandidate, Packed0x17GasProfile,
-    PackedMultiCyclePayload, PropAmmLegUsage, MAX_PACKED_DISJOINT_CYCLES,
-    MAX_SHARED_PROP_AMM_PACK, PACKED_0X17_WRAPPER_GAS_OVERHEAD,
+    PackedMultiCyclePayload, PropAmmLegUsage, CHILD_0X15_WARM_GAS_FLOOR_PCT,
+    MAX_PACKED_DISJOINT_CYCLES, MAX_SHARED_PROP_AMM_PACK, PACKED_0X17_WRAPPER_GAS_OVERHEAD,
 };
 pub use execution_settlement::{
     ChildStandaloneSurvivalConstraint, ExecutionPayment, ExecutionPaymentInput,
@@ -1952,9 +1953,10 @@ impl SettlementAndPacker {
                     trial_selected.extend(cur_accepted.iter().cloned());
                     trial_selected.push(trial_cand.clone());
 
-                    let payload = match disjoint_cycle_packer::build_packed_multi_cycle_payload(
+                    let payload = match disjoint_cycle_packer::build_packed_multi_cycle_payload_with_base_fee(
                         &trial_selected,
                         self.config.use_raw_entry,
+                        Some(&base_fee_bi),
                     ) {
                         Ok(p) => p,
                         Err(e) => {
@@ -4423,5 +4425,84 @@ mod tests {
             assert_eq!(pw.packed_cycle_count, sw.packed_cycle_count, "{case_label}");
             assert_eq!(pw.wave_candidate, sw.wave_candidate, "{case_label}: bit-exact WaveCandidate");
         }
+    }
+
+    #[test]
+    fn r002_fix4a_settlement_0x16_embeds_per_child_0x15_net_profit_floor_in_emitted_calldata() {
+        let clock = VirtualClock::new(1_798_200_500_010);
+        let base_fee: u128 = 214_895_181; // exact block 26750950 (P07) baseFee
+        let one_eth = U256::from(1_000_000_000_000_000_000u128);
+        let ctx = mk_test_ctx(base_fee, one_eth * U256::from(5u64));
+        let packer = SettlementAndPacker::new(SettlementConfig {
+            bribe_bps: 9_900,
+            min_net_profit_wei: U256::from(1_000_000_000_000u64),
+            multi_cycle_packing_enabled: true,
+            require_revm_verification_for_packed: false,
+            verify_final_sweep_on_revm: false,
+            ..SettlementConfig::default()
+        });
+        let raw_cd_0 = coinbase_bribe::build_raw_execute_calldata_hex(&[0x04, 0x05]);
+        let raw_cd_1 = coinbase_bribe::build_raw_execute_calldata_hex(&[0x04, 0x07]);
+        let mk_cand = |idx: u32, pool: &str, est_inner: u64, gross_wei: u128, cd: String| {
+            SettlementCandidateInput {
+                cycle_index: idx,
+                edge_ids: vec![format!("p07-e-{idx}")],
+                profit_token: TEST_WETH,
+                amount_in_raw: one_eth,
+                gross_profit_weth: U256::from(gross_wei),
+                simulated_profit_weth: Some(U256::from(gross_wei)),
+                raw_swap_gas_used: est_inner + 25_000,
+                pre_refund_inner_gas_used: Some(est_inner),
+                standalone_tx_gas_measured: true,
+                pre_weth_balance: Some(U256::ZERO),
+                pre_balance_slot: None,
+                execute_calldata_hex: cd,
+                conflict_resources: vec![pool.to_string()],
+                prop_amm_legs: Vec::new(),
+                flashloan_borrow: None,
+                dependencies: WaveDependencyVersions::default(),
+            }
+        };
+        let c0 = mk_cand(0, "pool:p07-a", 345_710, 493_364_553_865_600, raw_cd_0);
+        let c1 = mk_cand(1, "pool:p07-b", 473_696, 339_369_518_720_115, raw_cd_1);
+
+        let out = packer
+            .settle_and_pack_wave(None, &ctx, &[c0, c1], &clock)
+            .expect("packed wave settles cleanly");
+        let winner = out.winner.expect("expected packed 0x16 winner");
+        assert_eq!(winner.kind, WaveSettlementWinnerKind::PackedMultiCycle0x16);
+        assert_eq!(winner.sweep_mode, Some(WethSweepEncodingMode::V5Dynamic0x17));
+
+        // Decode emitted 0x17 -> 0x16 -> per-child 0x15 floors directly from WaveCandidate.calldata!
+        let cd_hex = format!("0x{}", hex::encode(&winner.wave_candidate.calldata));
+        let script = coinbase_bribe::decode_botvm_execute_script(&cd_hex).expect("decode script");
+        assert_eq!(script[0], coinbase_bribe::BOTVM_DYNAMIC_WETH_SWEEP_OPCODE);
+        let try_sub = &script[31..];
+        assert_eq!(try_sub[0], disjoint_cycle_packer::BOTVM_TRY_SUBSCRIPT_OPCODE);
+
+        let mut ip = 1usize;
+        let mut child_floors = Vec::new();
+        while ip < try_sub.len() {
+            let sl = ((try_sub[ip + 3] as usize) << 16)
+                | ((try_sub[ip + 4] as usize) << 8)
+                | (try_sub[ip + 5] as usize);
+            let ch = &try_sub[ip + 6..ip + 6 + sl];
+            let unwrapped = coinbase_bribe::unwrap_top_level_profit_delta_guard(
+                ch,
+                Some(coinbase_bribe::WETH_ADDRESS_HEX),
+            )
+            .expect("each 0x16 child must carry a 0x15 WETH profit-delta guard");
+            child_floors.push(unwrapped.min_profit);
+            ip += 6 + sl;
+        }
+        assert_eq!(child_floors.len(), 2);
+        let exp0 = BigInt::from((345_710u64 * CHILD_0X15_WARM_GAS_FLOOR_PCT) / 100)
+            * BigInt::from(base_fee);
+        let exp1 = BigInt::from((473_696u64 * CHILD_0X15_WARM_GAS_FLOOR_PCT) / 100)
+            * BigInt::from(base_fee);
+        assert_eq!(child_floors[0], exp0);
+        assert_eq!(child_floors[1], exp1);
+        // Net-negative P07 child (+37.2 µE < 63.15 µE floor) is strictly below its embedded 0x15 guard!
+        assert!(BigInt::from(37_200_000_000_000u64) < child_floors[0]);
     }
 }

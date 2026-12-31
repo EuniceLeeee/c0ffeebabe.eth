@@ -705,6 +705,11 @@ const DEFAULT_INDEPENDENT_QUEUE_DEADLINE_MS: u64 = 12_000;
 pub const PUBLIC_MEMPOOL_SHORT_QUEUE_CAP: usize = 32;
 /// Bounded FIFO short queue TTL (ms) measured strictly via `&dyn RuntimeClock` (`R001` Cut 4).
 pub const PUBLIC_MEMPOOL_SHORT_QUEUE_TTL_MS: u64 = 2_000;
+/// Block-scoped maximum total age (ms) for victim orderflow tasks (`MevShare`, `Servo`,
+/// `MevBlocker`, `PublicMempool`) before queue expiry rejects them as stale (`FIX-R2-3`).
+/// Preserves victims buffered across normal `~1s` single-flight block cutovers while rejecting
+/// genuinely ancient (`>= 4s`) tasks. Aligned with `evaluator.rs::VICTIM_ORDERFLOW_MAX_AGE_MS`.
+pub const VICTIM_ORDERFLOW_MAX_AGE_MS: u64 = 4_000;
 /// Minimum wall/clock run duration (ms) a same-`target_block` `StateStream` frame receives before
 /// a newly arriving successor triggers hard cancellation, preventing 1-2 ms `cancelled_in_r2` churn
 /// when frame deadline headroom still exceeds [`STATE_STREAM_PREEMPT_MIN_REMAINING_DEADLINE_MS`].
@@ -1399,6 +1404,16 @@ impl UnifiedDispatchCore {
     }
 
     #[inline]
+    fn is_victim_task_past_max_age(task_received_at_ms: u64, now_ms: u64) -> bool {
+        if task_received_at_ms > 0 && task_received_at_ms <= now_ms {
+            let age_ms = now_ms.saturating_sub(task_received_at_ms);
+            (VICTIM_ORDERFLOW_MAX_AGE_MS..=60_000).contains(&age_ms)
+        } else {
+            false
+        }
+    }
+
+    #[inline]
     fn compute_independent_deadline_ms(
         &self,
         source: OpportunitySource,
@@ -1408,15 +1423,21 @@ impl UnifiedDispatchCore {
             return u64::MAX;
         }
         let now_ms = self.runtime.clock.now_unix_ms();
-        let base_ms = if task_received_at_ms > 0
+        let queue_deadline_ms = self.effective_queue_deadline_ms(source);
+        let enqueue_deadline_ms = now_ms.saturating_add(queue_deadline_ms);
+        if task_received_at_ms > 0
             && task_received_at_ms <= now_ms
             && now_ms.saturating_sub(task_received_at_ms) <= 60_000
         {
-            task_received_at_ms
+            // Anchor FIFO queue wait budget to enqueue time `now_ms` so normal ~1s single-flight
+            // block-cutover buffering never pre-expires victims, while capping total victim age at
+            // `VICTIM_ORDERFLOW_MAX_AGE_MS` (`FIX-R2-3`).
+            let max_age_ms = VICTIM_ORDERFLOW_MAX_AGE_MS.max(queue_deadline_ms);
+            let max_age_deadline_ms = task_received_at_ms.saturating_add(max_age_ms);
+            enqueue_deadline_ms.min(max_age_deadline_ms)
         } else {
-            now_ms
-        };
-        base_ms.saturating_add(self.effective_queue_deadline_ms(source))
+            enqueue_deadline_ms
+        }
     }
 
     #[inline]
@@ -1672,7 +1693,8 @@ impl UnifiedDispatchCore {
             return (true, false);
         }
         if !self.disable_wall_deadlines
-            && now_ms.saturating_sub(pending.enqueued_at_ms) >= PUBLIC_MEMPOOL_SHORT_QUEUE_TTL_MS
+            && (now_ms.saturating_sub(pending.enqueued_at_ms) >= PUBLIC_MEMPOOL_SHORT_QUEUE_TTL_MS
+                || Self::is_victim_task_past_max_age(pending.task.received_at_ms, now_ms))
         {
             return (true, true);
         }
@@ -1734,6 +1756,13 @@ impl UnifiedDispatchCore {
                 .any(|p| p.victim_tx_hash == victim_tx_hash)
         {
             task.cancel_token.store(true, Ordering::Release);
+            return false;
+        }
+        if !self.disable_wall_deadlines
+            && Self::is_victim_task_past_max_age(task.received_at_ms, now_ms)
+        {
+            task.cancel_token.store(true, Ordering::Release);
+            self.record_best_effort_drop(OpportunitySource::PublicMempool);
             return false;
         }
         if inner.public_mempool_pending_fifo.len() >= PUBLIC_MEMPOOL_SHORT_QUEUE_CAP {
@@ -12209,5 +12238,338 @@ mod tests {
             !executed.contains(&(OpportunitySource::Servo, 4)),
             "Servo expired task (id=4) must be pruned; executed={executed:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn fix_r2_3_cutover_buffered_victim_queue_deadline_and_stale_expiry() {
+        let _hot_test_guard = crate::HOT_POOL_TEST_LOCK.lock().await;
+        assert_eq!(VICTIM_ORDERFLOW_MAX_AGE_MS, 4_000);
+
+        let vclock = Arc::new(VirtualClock::new(1_799_060_000_000));
+        let topo = StaticTopology::build(1, "fix-r2-3-cutover-dl", B256::repeat_byte(0xc6), Vec::new());
+        let snap = mk_snap_at(Arc::clone(&topo), 26_750_914, 0xc6, 1, 1);
+        let snapshots = Arc::new(BlockSnapshotStore::new(Arc::clone(&snap)));
+        let r2 = Arc::new(R2OverlayCoordinator::new(Arc::clone(&snapshots)));
+        r2.commit_block_snapshot(Arc::clone(&snap), CommitSnapshotMeta::default())
+            .expect("commit snap");
+
+        struct GateableVictimEval {
+            gated_task_id: AtomicU64,
+            gated_started: AtomicBool,
+            release_gate: AtomicBool,
+            executed: Mutex<Vec<(OpportunitySource, u64)>>,
+        }
+
+        impl OpportunityEvaluator for GateableVictimEval {
+            fn evaluate_opportunity_task(
+                &self,
+                task: &OpportunityTask,
+                _ctx: &OpportunityEvalContext<'_>,
+            ) -> Result<OpportunityEvalOutcome, String> {
+                if task.task_id == self.gated_task_id.load(Ordering::Acquire) {
+                    self.gated_started.store(true, Ordering::Release);
+                    let dl = Instant::now() + Duration::from_secs(2);
+                    while !self.release_gate.load(Ordering::Acquire) && Instant::now() < dl {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+                self.executed
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((task.source, task.task_id));
+                Ok(OpportunityEvalOutcome {
+                    evaluated: true,
+                    skipped_cancelled: false,
+                    waves_submitted: 0,
+                    reason: None,
+                })
+            }
+        }
+
+        let eval = Arc::new(GateableVictimEval {
+            gated_task_id: AtomicU64::new(0),
+            gated_started: AtomicBool::new(false),
+            release_gate: AtomicBool::new(false),
+            executed: Mutex::new(Vec::new()),
+        });
+        let rt = SharedEvalRuntime {
+            entry_mode: EntryMode::Live,
+            clock: Arc::clone(&vclock) as Arc<dyn RuntimeClock>,
+            r2_overlay: Arc::clone(&r2),
+            wave_sink: Arc::new(MockWaveSink {
+                tag: AtomicUsize::new(0),
+            }),
+            telemetry: Arc::new(MockTelemetry::default()),
+        };
+        let disp = UnifiedEvalDispatcher::new_concurrent(rt, Arc::clone(&eval));
+
+        // Canonical table queue deadlines remain 100% unchanged.
+        assert_eq!(
+            disp.core.effective_queue_deadline_ms(OpportunitySource::MevBlocker),
+            400
+        );
+        assert_eq!(
+            disp.core.effective_queue_deadline_ms(OpportunitySource::MevShare),
+            400
+        );
+        assert_eq!(
+            disp.core.effective_queue_deadline_ms(OpportunitySource::Servo),
+            400
+        );
+        assert_eq!(
+            disp.core.effective_queue_deadline_ms(OpportunitySource::PublicMempool),
+            500
+        );
+
+        // 1. Direct `compute_independent_deadline_ms` checks across fresh, ~850ms cutover-buffered,
+        //    near-cap (3800ms), and stale (>4000ms) ages, plus StateStream untouched verification.
+        let t0 = vclock.now_unix_ms();
+        assert_eq!(
+            disp.core
+                .compute_independent_deadline_ms(OpportunitySource::MevBlocker, t0),
+            t0 + 400
+        );
+        vclock.advance_ms(850);
+        assert_eq!(
+            disp.core
+                .compute_independent_deadline_ms(OpportunitySource::MevBlocker, t0),
+            t0 + 850 + 400,
+            "850ms cutover-buffered victim must anchor FIFO deadline to enqueue time now_ms"
+        );
+        assert_eq!(
+            disp.core
+                .compute_independent_deadline_ms(OpportunitySource::MevShare, t0),
+            t0 + 850 + 400
+        );
+        let ss_task = SearcherCore::normalize_orderflow_event(
+            99,
+            mk_ss_orderflow_event("titan-eu", 1, 26_750_915, t0),
+            Arc::clone(&snap),
+            true,
+        )
+        .expect("norm ss");
+        assert_eq!(
+            disp.core
+                .compute_state_stream_frame_deadline_ms(&ss_task, vclock.now_unix_ms()),
+            t0 + 280,
+            "StateStream deadline anchoring MUST remain 100% untouched"
+        );
+        // Borderline 3_800ms-old victim caps cleanly at t0 + 4_000ms (200ms remaining, not 400ms).
+        assert_eq!(
+            disp.core.compute_independent_deadline_ms(
+                OpportunitySource::MevBlocker,
+                vclock.now_unix_ms().saturating_sub(3_800),
+            ),
+            vclock.now_unix_ms() + 200
+        );
+        // Stale 4_500ms-old victim returns a deadline already in the past (expires immediately).
+        let stale_recv = vclock.now_unix_ms().saturating_sub(4_500);
+        assert_eq!(
+            disp.core
+                .compute_independent_deadline_ms(OpportunitySource::MevBlocker, stale_recv),
+            stale_recv + VICTIM_ORDERFLOW_MAX_AGE_MS
+        );
+        assert!(
+            vclock.now_unix_ms()
+                >= disp.core
+                    .compute_independent_deadline_ms(OpportunitySource::MevBlocker, stale_recv)
+        );
+
+        let mk_mb = |id: u64, h: B256, ts: u64| OpportunityTask {
+            task_id: id,
+            source: OpportunitySource::MevBlocker,
+            stream_name: "mev-blocker".into(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&snap),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::MevBlocker {
+                tx_hash: h,
+                hint_json: "{}".into(),
+            }),
+            channel_hint: None,
+            target_block: Some(26_750_915),
+            received_at_ms: ts,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        let mk_ms = |id: u64, h: B256, ts: u64| OpportunityTask {
+            task_id: id,
+            source: OpportunitySource::MevShare,
+            stream_name: "mev-share".into(),
+            tier: HotPoolTier::HighPriority,
+            block_snapshot: Arc::clone(&snap),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::MevShare {
+                hint_hash: h,
+                logs_json: "[]".into(),
+            }),
+            channel_hint: None,
+            target_block: Some(26_750_915),
+            received_at_ms: ts,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+        let mk_mp = |id: u64, h: B256, ts: u64| OpportunityTask {
+            task_id: id,
+            source: OpportunitySource::PublicMempool,
+            stream_name: "public-mempool".into(),
+            tier: HotPoolTier::BestEffortMempool,
+            block_snapshot: Arc::clone(&snap),
+            state_diff_overlay: None,
+            r2_targets: Vec::new(),
+            seed_edge_ids: Vec::new(),
+            victim_context: Some(OrderflowPayload::PublicMempool {
+                tx_hash: h,
+                from: Address::repeat_byte(0x01),
+                to: Some(POOL_A),
+                raw_tx: Bytes::from_static(&[0x02, 0xf8]),
+            }),
+            channel_hint: None,
+            target_block: Some(26_750_915),
+            received_at_ms: ts,
+            cancel_token: Arc::new(AtomicBool::new(false)),
+        };
+
+        // 2. End-to-end Tier-1 FIFO dispatch: victim buffered 850ms across cutover survives +100ms
+        //    post-cutover queueing and executes, while 4_500ms-old stale victim expires immediately!
+        let t_base = vclock.now_unix_ms();
+        eval.gated_task_id.store(1, Ordering::Release);
+        eval.gated_started.store(false, Ordering::Release);
+        eval.release_gate.store(false, Ordering::Release);
+        disp.dispatch_task(mk_mb(1, B256::repeat_byte(0x11), t_base));
+        let wait_dl = Instant::now() + Duration::from_secs(2);
+        while !eval.gated_started.load(Ordering::Acquire) && Instant::now() < wait_dl {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(eval.gated_started.load(Ordering::Acquire));
+
+        let cutover_victim = mk_mb(2, B256::repeat_byte(0x12), t_base.saturating_sub(850));
+        let cutover_cancel = Arc::clone(&cutover_victim.cancel_token);
+        let stale_victim = mk_mb(3, B256::repeat_byte(0x13), t_base.saturating_sub(4_500));
+        let stale_cancel = Arc::clone(&stale_victim.cancel_token);
+        disp.dispatch_task(cutover_victim);
+        disp.dispatch_task(stale_victim);
+
+        // Advance +100ms post-cutover (< 400ms FIFO budget for id=2, already expired for id=3).
+        vclock.advance_ms(100);
+        eval.release_gate.store(true, Ordering::Release);
+        disp.drain_all_on_eof().await;
+
+        assert!(
+            !cutover_cancel.load(Ordering::Acquire),
+            "850ms cutover-buffered MevBlocker victim must NOT be cancelled at +100ms post-cutover"
+        );
+        assert!(
+            stale_cancel.load(Ordering::Acquire),
+            "4_500ms-old stale MevBlocker victim must expire & cancel immediately"
+        );
+        {
+            let executed = eval.executed.lock().unwrap_or_else(|p| p.into_inner()).clone();
+            assert!(
+                executed.contains(&(OpportunitySource::MevBlocker, 2)),
+                "cutover-buffered MevBlocker victim (id=2) must execute; executed={executed:?}"
+            );
+            assert!(
+                !executed.contains(&(OpportunitySource::MevBlocker, 3)),
+                "stale >4s MevBlocker victim (id=3) must NOT execute; executed={executed:?}"
+            );
+        }
+
+        // 3. Cutover-buffered victim STILL enforces the post-cutover 400ms FIFO queue deadline!
+        let t_part3 = vclock.now_unix_ms();
+        eval.gated_task_id.store(4, Ordering::Release);
+        eval.gated_started.store(false, Ordering::Release);
+        eval.release_gate.store(false, Ordering::Release);
+        disp.dispatch_task(mk_mb(4, B256::repeat_byte(0x14), t_part3));
+        let wait_dl3 = Instant::now() + Duration::from_secs(2);
+        while !eval.gated_started.load(Ordering::Acquire) && Instant::now() < wait_dl3 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(eval.gated_started.load(Ordering::Acquire));
+
+        let late_victim = mk_mb(5, B256::repeat_byte(0x15), t_part3.saturating_sub(850));
+        let late_cancel = Arc::clone(&late_victim.cancel_token);
+        disp.dispatch_task(late_victim);
+        vclock.advance_ms(450);
+        eval.release_gate.store(true, Ordering::Release);
+        disp.drain_all_on_eof().await;
+
+        assert!(
+            late_cancel.load(Ordering::Acquire),
+            "cutover-buffered victim waiting >400ms post-cutover in FIFO must still expire"
+        );
+        assert!(
+            !eval
+                .executed
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&(OpportunitySource::MevBlocker, 5)),
+            "post-cutover expired victim (id=5) must NOT execute"
+        );
+
+        // 4. Tier-2 PublicMempool short queue preserves 850ms cutover-buffered tx while expiring
+        //    both immediately-stale (>4s) and combined-age-stale (3.5s + 0.6s > 4s) txs!
+        let t_part4 = vclock.now_unix_ms();
+        eval.gated_task_id.store(6, Ordering::Release);
+        eval.gated_started.store(false, Ordering::Release);
+        eval.release_gate.store(false, Ordering::Release);
+        disp.dispatch_task(mk_ms(6, B256::repeat_byte(0x16), t_part4));
+        let wait_dl4 = Instant::now() + Duration::from_secs(2);
+        while !eval.gated_started.load(Ordering::Acquire) && Instant::now() < wait_dl4 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        assert!(eval.gated_started.load(Ordering::Acquire));
+
+        let mp_cutover = mk_mp(7, B256::repeat_byte(0x71), t_part4.saturating_sub(850));
+        let mp_cutover_cancel = Arc::clone(&mp_cutover.cancel_token);
+        let mp_stale = mk_mp(8, B256::repeat_byte(0x72), t_part4.saturating_sub(4_500));
+        let mp_stale_cancel = Arc::clone(&mp_stale.cancel_token);
+        let mp_border = mk_mp(9, B256::repeat_byte(0x73), t_part4.saturating_sub(3_500));
+        let mp_border_cancel = Arc::clone(&mp_border.cancel_token);
+
+        disp.dispatch_task(mp_cutover);
+        disp.dispatch_task(mp_stale);
+        disp.dispatch_task(mp_border);
+
+        assert!(
+            !mp_cutover_cancel.load(Ordering::Acquire),
+            "850ms cutover-buffered PublicMempool tx must enter short queue"
+        );
+        assert!(
+            mp_stale_cancel.load(Ordering::Acquire),
+            "4_500ms-old stale PublicMempool tx must be rejected immediately on short-queue enqueue"
+        );
+        assert!(
+            !mp_border_cancel.load(Ordering::Acquire),
+            "3_500ms-old PublicMempool tx enters short queue before crossing 4_000ms max age"
+        );
+
+        // Advance +600ms (< 2_000ms short-queue TTL): id=7 total age is 1_450ms (survives),
+        // while id=9 total age reaches 4_100ms (>= 4_000ms max age -> pruned!).
+        vclock.advance_ms(600);
+        eval.release_gate.store(true, Ordering::Release);
+        disp.drain_all_on_eof().await;
+
+        assert!(!mp_cutover_cancel.load(Ordering::Acquire));
+        assert!(
+            mp_border_cancel.load(Ordering::Acquire),
+            "PublicMempool tx exceeding 4_000ms total age must expire before draining"
+        );
+        let executed_final = eval.executed.lock().unwrap_or_else(|p| p.into_inner()).clone();
+        assert!(
+            executed_final.contains(&(OpportunitySource::PublicMempool, 7)),
+            "850ms cutover-buffered PublicMempool tx (id=7) must drain & execute; executed={executed_final:?}"
+        );
+        assert!(
+            !executed_final.contains(&(OpportunitySource::PublicMempool, 8)),
+            "immediately stale PublicMempool tx (id=8) must NOT execute"
+        );
+        assert!(
+            !executed_final.contains(&(OpportunitySource::PublicMempool, 9)),
+            "combined-age >4s PublicMempool tx (id=9) must NOT execute"
+        );
+        disp.shutdown();
     }
 }

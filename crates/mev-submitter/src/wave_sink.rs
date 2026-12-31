@@ -2030,8 +2030,13 @@ impl LiveMultiChannelWaveSink {
                     &route.endpoint_url,
                     self.allow_localhost_for_tests,
                 )?;
-                let has_hashes = !ctx.victim_tx_hashes.is_empty()
-                    || !lock_unpoisoned(&self.victim_tx_hashes).is_empty();
+                let has_hashes = if !ctx.victim_tx_hashes.is_empty() {
+                    ctx.victim_tx_hashes.iter().any(|h| !h.is_zero())
+                } else {
+                    lock_unpoisoned(&self.victim_tx_hashes)
+                        .iter()
+                        .any(|h| !is_zero_or_empty_hash_hex(h))
+                };
                 if route.require_victim_context && !has_hashes {
                     return Err(
                         "mev_share_missing_victim_tx_hashes: private MEV-Share backrun requires victim tx hash(es)"
@@ -2820,16 +2825,29 @@ impl LiveMultiChannelWaveSink {
                     }
                 }
                 WaveChannelKind::MevShare => {
-                    let victims = if !ctx_victim_hash_hexes.is_empty() {
-                        ctx_victim_hash_hexes.clone()
+                    let deduped_victims = if !ctx_victim_hash_hexes.is_empty() {
+                        dedup_non_zero_mev_share_hashes(&ctx_victim_hash_hexes)
                     } else {
-                        lock_unpoisoned(&self.victim_tx_hashes).clone()
+                        let guard = lock_unpoisoned(&self.victim_tx_hashes);
+                        dedup_non_zero_mev_share_hashes(guard.as_slice())
                     };
-                    if victims.is_empty() {
+                    let Some(kept_hash) = deduped_victims.first() else {
                         return Err(
-                            "mev_share_missing_victim_tx_hashes: cannot encode mev_sendBundle without victim hashes"
+                            "mev_share_missing_victim_tx_hashes: cannot encode mev_sendBundle without non-zero victim hashes"
                                 .to_string(),
                         );
+                    };
+                    if deduped_victims.len() > 1 {
+                        let dropped_count = deduped_victims.len().saturating_sub(1);
+                        if let Some(logger) = self.receipt_logger.as_deref() {
+                            let warn_line = format!(
+                                "[searcher/mev-share-warn] target={target_block} stream={} wave_id={} kept={} dropped_count={dropped_count} reason=dedup_single_hash_enforced",
+                                sanitize_log_token(stream_name),
+                                sanitize_log_token(logical_replacement_uuid),
+                                sanitize_log_token(kept_hash),
+                            );
+                            logger(&warn_line);
+                        }
                     }
                     let privacy_builders = resolve_mev_share_privacy_builders(
                         ctx.overlay_builder_stream.as_deref(),
@@ -2837,7 +2855,7 @@ impl LiveMultiChannelWaveSink {
                         &route.mev_share_stream_builder_map,
                     )?;
                     let body = encode_mev_share_send_bundle_json_rpc_with_privacy_and_span(
-                        &victims,
+                        std::slice::from_ref(kept_hash),
                         signed_raw_tx_hex,
                         target_block,
                         effective_ofa_span,
@@ -4358,6 +4376,35 @@ fn select_builder_endpoints_for_stream(
                         .is_some_and(|b| !b.is_ascii_alphanumeric()))
         })
         .collect()
+}
+
+fn is_zero_or_empty_hash_hex(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    let body = trimmed
+        .strip_prefix("0x")
+        .or_else(|| trimmed.strip_prefix("0X"))
+        .unwrap_or(trimmed);
+    body.is_empty() || body.bytes().all(|b| b == b'0')
+}
+
+/// Deduplicates non-zero MEV-Share victim hashes case-insensitively while preserving order
+/// so the outer SSE `hint_hash` (index 0) is always retained first.
+fn dedup_non_zero_mev_share_hashes(raw_hashes: &[String]) -> Vec<String> {
+    let mut deduped = Vec::with_capacity(raw_hashes.len());
+    for raw in raw_hashes {
+        let trimmed = raw.trim();
+        if is_zero_or_empty_hash_hex(trimmed) {
+            continue;
+        }
+        let normalized = trimmed.to_ascii_lowercase();
+        if !deduped.contains(&normalized) {
+            deduped.push(normalized);
+        }
+    }
+    deduped
 }
 
 fn sanitize_log_token(raw: &str) -> String {
@@ -8385,5 +8432,258 @@ mod tests {
         assert_eq!(landed.next_local_nonce, 313);
         assert_eq!(budget.committed_wei(), spend_primary);
         assert_eq!(budget.remaining_wei(), cap - spend_primary);
+    }
+
+    #[test]
+    fn r002_bug3_mev_share_defense_in_depth_dedups_and_enforces_single_hash_body() {
+        let now_ms = 1_798_700_000_000u64;
+        let clock = VirtualClock::new(now_ms);
+        let tb = 26_750_884u64;
+        let owner = derive_signer_address(TEST_ANVIL_PK_0).expect("derive owner");
+        let share_relay = DelayedMockRelay::start(Duration::ZERO, DelayedRelayResponse::Accept200);
+        let logged_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+        let logged_lines_sink = Arc::clone(&logged_lines);
+
+        let safety_cfg = LiveSafetyConfig {
+            chain_id: 1,
+            dry_run: false,
+            broadcast_enabled: true,
+            max_single_tx_eth_wei: U256::from(1_000_000_000_000_000_000u128),
+            min_owner_eth_balance_wei: U256::from(100_000_000_000_000_000u128),
+            max_gas_price_wei: U256::from(100_000_000_000u128),
+            min_net_profit_wei: U256::from(1_000_000_000_000_000u128),
+            require_pending_bounded_live_session: true,
+            require_coinbase_tipper_deployed: true,
+            enforce_standing_position_safety: true,
+            require_trusted_metadata_for_wave: true,
+            executor_address: Address::repeat_byte(0x11),
+            owner_address: owner,
+            coinbase_tipper_address: Address::repeat_byte(0x33),
+            authorized_run_dir: "/tmp/mev-submitter-r002-bug3-mevshare-test".into(),
+            protected_addresses: vec![Address::repeat_byte(0x11)],
+        };
+        let initial_remaining = U256::from(200_000_000_000_000_000u128);
+        let owner_balance = U256::from(150_000_000_000_000_000u128);
+        let runtime_state = LiveSafetyRuntimeState {
+            owner_eth_balance_wei: owner_balance,
+            max_wallet_wei: Some(crate::safety::AUTHORIZED_MAX_WALLET_WEI),
+            signer_address: Some(owner),
+            onchain_executor_owner: Some(owner),
+            bounded_session: Some(crate::safety::BoundedLiveSessionMarker {
+                session_id: "r002-bug3-mev-share-session".to_string(),
+                max_blocks: 100,
+                max_spend_wei: initial_remaining,
+                expires_at_ms: now_ms + 300_000,
+                armed: true,
+            }),
+            bounded_session_bounds: Some(crate::safety::BoundedLiveSessionBounds {
+                first_target_block: tb,
+                last_target_block: tb + 99,
+                cumulative_spent_wei: U256::ZERO,
+            }),
+            coinbase_tipper_bytecode: crate::safety::COINBASE_TIPPER_RUNTIME_BYTES.to_vec(),
+            expected_tipper_codehash: Some(crate::safety::canonical_coinbase_tipper_codehash()),
+            leaves_standing_position: false,
+            standing_position_residual_wei: U256::ZERO,
+            standing_position_authorized: false,
+            dry_run_state_only: false,
+            session_remaining_spend_wei: Some(initial_remaining),
+            tipper_bytecode_verified_onchain: true,
+            standing_position_verified_clean: true,
+        };
+        let followup = Arc::new(SubmissionFollowup::new(
+            crate::followup::CircuitBreakerConfig::default(),
+            Some(owner_balance),
+        ));
+        let sink = LiveMultiChannelWaveSink::new_multi_channel(
+            vec![ChannelRouteConfig::mev_share(share_relay.url.clone())],
+            safety_cfg,
+        )
+        .expect("mev-share sink")
+        .with_signer_private_key(TEST_ANVIL_PK_0)
+        .with_allow_localhost_for_tests(true)
+        .with_followup(followup)
+        .with_safety_state(runtime_state)
+        .with_receipt_logger(Arc::new(move |line: &str| {
+            lock_unpoisoned(&logged_lines_sink).push(line.to_string());
+        }));
+        sink.sync_onchain_nonce(700).expect("sync nonce");
+
+        let hint_hash = B256::repeat_byte(0x8b);
+        let inner_tx_hash = B256::repeat_byte(0xf2);
+        let hint_hash_hex = format!("{hint_hash:#x}");
+        let inner_tx_hash_hex = format!("{inner_tx_hash:#x}");
+
+        // 1. Multi-hash context (`[hint_hash, inner_tx_hash]`) MUST emit strictly 1 `{"hash": hint_hash}`
+        //    plus `{"tx": ..., "canRevert": false}` and log a structured warning.
+        let wave1_id = format!("victim:mev-share:r002-multi:{tb}");
+        let mut cand_multi = sample_candidate(&wave1_id, 9401, now_ms);
+        cand_multi.stream_name = "mev-share".to_string();
+        cand_multi.target_block = tb;
+        cand_multi.parent_block = tb - 1;
+        cand_multi.nonce = 0;
+        cand_multi.calldata = Bytes::from_static(&[0x11, 0x22, 0x01]);
+        let ctx_multi = SubmissionContext {
+            victim_raw_txs: Vec::new(),
+            victim_tx_hashes: vec![hint_hash, inner_tx_hash],
+            target_channels: vec![WaveChannelKind::MevShare],
+            requires_victim_context: true,
+            overlay_builder_stream: None,
+            ofa_fanout_authorized: false,
+            ..SubmissionContext::default()
+        };
+        let disp_multi = sink.submit_wave_with_context(&cand_multi, &ctx_multi, &clock);
+        assert_eq!(
+            disp_multi.kind,
+            WaveDispositionKind::Submitted,
+            "multi-hash defense-in-depth must submit valid single-hash bundle: {:?}",
+            disp_multi.reason
+        );
+        assert_eq!(share_relay.request_count(), 1);
+        let req_multi: serde_json::Value =
+            serde_json::from_str(&lock_unpoisoned(&share_relay.requests)[0])
+                .expect("parse req_multi");
+        assert_eq!(req_multi["method"], "mev_sendBundle");
+        let body_multi = req_multi["params"][0]["body"]
+            .as_array()
+            .expect("body must be JSON array");
+        assert_eq!(
+            body_multi.len(),
+            2,
+            "params[0].body must contain strictly [{{hash}}, {{tx, canRevert}}]: {body_multi:?}"
+        );
+        assert_eq!(body_multi[0], serde_json::json!({ "hash": hint_hash_hex }));
+        assert!(
+            body_multi[1]["tx"]
+                .as_str()
+                .is_some_and(|tx| tx.starts_with("0x") && tx.len() > 10),
+            "body[1].tx must contain signed raw tx: {:?}",
+            body_multi[1]
+        );
+        assert_eq!(body_multi[1]["canRevert"], serde_json::json!(false));
+        let warn_lines_after_multi: Vec<String> = lock_unpoisoned(&logged_lines)
+            .iter()
+            .filter(|line| line.contains("[searcher/mev-share-warn]"))
+            .cloned()
+            .collect();
+        assert_eq!(warn_lines_after_multi.len(), 1);
+        assert!(
+            warn_lines_after_multi[0].contains(&format!("wave_id={wave1_id}"))
+                && warn_lines_after_multi[0].contains(&format!("kept={hint_hash_hex}"))
+                && warn_lines_after_multi[0].contains("dropped_count=1"),
+            "structured warning missing required fields: {}",
+            warn_lines_after_multi[0]
+        );
+
+        // 2. Identical duplicate hashes (`[hint_hash, hint_hash]`) deduplicate cleanly with no extra warning.
+        let mut cand_dup = sample_candidate(&format!("victim:mev-share:r002-dup:{tb}"), 9402, now_ms);
+        cand_dup.stream_name = "mev-share".to_string();
+        cand_dup.target_block = tb;
+        cand_dup.parent_block = tb - 1;
+        cand_dup.nonce = 0;
+        cand_dup.calldata = Bytes::from_static(&[0x11, 0x22, 0x02]);
+        let ctx_dup = SubmissionContext {
+            victim_raw_txs: Vec::new(),
+            victim_tx_hashes: vec![hint_hash, hint_hash],
+            target_channels: vec![WaveChannelKind::MevShare],
+            requires_victim_context: true,
+            overlay_builder_stream: None,
+            ofa_fanout_authorized: false,
+            ..SubmissionContext::default()
+        };
+        let disp_dup = sink.submit_wave_with_context(&cand_dup, &ctx_dup, &clock);
+        assert_eq!(disp_dup.kind, WaveDispositionKind::Submitted);
+        assert_eq!(share_relay.request_count(), 2);
+        let req_dup: serde_json::Value =
+            serde_json::from_str(&lock_unpoisoned(&share_relay.requests)[1]).expect("parse req_dup");
+        let body_dup = req_dup["params"][0]["body"].as_array().expect("body_dup array");
+        assert_eq!(body_dup.len(), 2);
+        assert_eq!(body_dup[0], serde_json::json!({ "hash": hint_hash_hex }));
+        assert_eq!(body_dup[1]["canRevert"], serde_json::json!(false));
+        assert_eq!(
+            lock_unpoisoned(&logged_lines)
+                .iter()
+                .filter(|line| line.contains("[searcher/mev-share-warn]"))
+                .count(),
+            1,
+            "identical duplicate hash should not emit a dropped-hash warning"
+        );
+
+        // 3. Leading zero hash (`[B256::ZERO, inner_tx_hash]`) drops zero hash and emits `inner_tx_hash`.
+        let mut cand_zero_fallback =
+            sample_candidate(&format!("victim:mev-share:r002-zerofb:{tb}"), 9403, now_ms);
+        cand_zero_fallback.stream_name = "mev-share".to_string();
+        cand_zero_fallback.target_block = tb;
+        cand_zero_fallback.parent_block = tb - 1;
+        cand_zero_fallback.nonce = 0;
+        cand_zero_fallback.calldata = Bytes::from_static(&[0x11, 0x22, 0x03]);
+        let ctx_zero_fallback = SubmissionContext {
+            victim_raw_txs: Vec::new(),
+            victim_tx_hashes: vec![B256::ZERO, inner_tx_hash],
+            target_channels: vec![WaveChannelKind::MevShare],
+            requires_victim_context: true,
+            overlay_builder_stream: None,
+            ofa_fanout_authorized: false,
+            ..SubmissionContext::default()
+        };
+        let disp_zero_fb =
+            sink.submit_wave_with_context(&cand_zero_fallback, &ctx_zero_fallback, &clock);
+        assert_eq!(disp_zero_fb.kind, WaveDispositionKind::Submitted);
+        assert_eq!(share_relay.request_count(), 3);
+        let req_zero_fb: serde_json::Value =
+            serde_json::from_str(&lock_unpoisoned(&share_relay.requests)[2])
+                .expect("parse req_zero_fb");
+        let body_zero_fb = req_zero_fb["params"][0]["body"]
+            .as_array()
+            .expect("body_zero_fb array");
+        assert_eq!(body_zero_fb.len(), 2);
+        assert_eq!(
+            body_zero_fb[0],
+            serde_json::json!({ "hash": inner_tx_hash_hex })
+        );
+        assert_eq!(body_zero_fb[1]["canRevert"], serde_json::json!(false));
+
+        // 4. All-zero victim hash fails closed pre-sign with 0 additional HTTP requests.
+        let mut cand_all_zero =
+            sample_candidate(&format!("victim:mev-share:r002-allzero:{tb}"), 9404, now_ms);
+        cand_all_zero.stream_name = "mev-share".to_string();
+        cand_all_zero.target_block = tb;
+        cand_all_zero.parent_block = tb - 1;
+        cand_all_zero.nonce = 0;
+        cand_all_zero.calldata = Bytes::from_static(&[0x11, 0x22, 0x04]);
+        let ctx_all_zero = SubmissionContext {
+            victim_raw_txs: Vec::new(),
+            victim_tx_hashes: vec![B256::ZERO],
+            target_channels: vec![WaveChannelKind::MevShare],
+            requires_victim_context: true,
+            overlay_builder_stream: None,
+            ofa_fanout_authorized: false,
+            ..SubmissionContext::default()
+        };
+        let disp_all_zero = sink.submit_wave_with_context(&cand_all_zero, &ctx_all_zero, &clock);
+        assert_eq!(disp_all_zero.kind, WaveDispositionKind::RejectedSafetyGuard);
+        assert!(
+            disp_all_zero
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains("mev_share_missing_victim_tx_hashes")),
+            "expected mev_share_missing_victim_tx_hashes, got {:?}",
+            disp_all_zero.reason
+        );
+        assert_eq!(
+            share_relay.request_count(),
+            3,
+            "all-zero victim hash must send 0 additional HTTP requests"
+        );
+
+        // 5. String-level helper deduplicates case-insensitively and filters empty/zero entries.
+        let deduped_strings = dedup_non_zero_mev_share_hashes(&[
+            "   ".to_string(),
+            format!("{:#x}", B256::ZERO),
+            hint_hash_hex.to_uppercase(),
+            hint_hash_hex.clone(),
+            inner_tx_hash_hex.to_uppercase(),
+        ]);
+        assert_eq!(deduped_strings, vec![hint_hash_hex, inner_tx_hash_hex]);
     }
 }
