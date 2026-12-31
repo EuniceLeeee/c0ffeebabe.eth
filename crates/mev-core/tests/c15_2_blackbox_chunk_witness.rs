@@ -2,7 +2,7 @@
 //!
 //! Default unit/integration tests (run by `cargo test`):
 //! - `test_c15_2_chunk_leg_exact_conservation_and_bounds`: verifies `build_chunked_execution_leg`
-//!   exact `0 wei` input conservation, instruction cap, and `N < 2` / `N > 16` rejection.
+//!   exact `0 wei` input conservation, instruction cap, and `N < 2` / `N > 32` rejection.
 //! - `test_c15_2_blackbox_normal_integral_amm_zero_false_positives`: verifies normal integral AMMs
 //!   never trigger chunking (`0` false positives in `<= 4` Stage-1 probes).
 //! - `test_c15_2_blackbox_quadratic_reset_amm_auto_discovers_and_settles_0x17`: verifies generic
@@ -44,8 +44,9 @@ use mev_core::evaluator::build_backrun_route_compiler_from_ready;
 use mev_core::ready::{load_ready_runtime, SealedPackageLoadOptions};
 use mev_core::settlement::coinbase_bribe::WethSweepEncodingMode;
 use mev_core::sizing::{
-    optimize_blackbox_chunked_cycle, settle_chunked_cycle_winner, BlackBoxChunkConfig,
-    BlackBoxChunkProbeInput, ChunkProbeSimResult,
+    optimize_blackbox_chunked_cycle, settle_chunked_cycle_winner, signed_net_profit_wei,
+    BlackBoxChunkConfig, BlackBoxChunkProbeInput, ChunkProbeSimResult,
+    DEFAULT_BLACKBOX_CHUNK_MAX_CHUNKS, DEFAULT_BLACKBOX_CHUNK_MAX_GAS,
 };
 use mev_selector_vm::definition::SelectorNativeCatalog;
 use num_bigint::{BigInt, BigUint};
@@ -186,6 +187,13 @@ fn test_c15_2_chunk_leg_exact_conservation_and_bounds() {
     let usdc = format!("{ADDR_USDC:#x}");
     let leg = mock_push_leg(&usdc, &weth, TEST_POOL_1);
 
+    assert_eq!(MAX_BLACKBOX_CHUNKS, 32);
+    assert_eq!(DEFAULT_BLACKBOX_CHUNK_MAX_CHUNKS, 32);
+    assert_eq!(DEFAULT_BLACKBOX_CHUNK_MAX_GAS, 2_600_000);
+    let def_cfg = BlackBoxChunkConfig::default();
+    assert_eq!(def_cfg.max_chunks, 32);
+    assert_eq!(def_cfg.max_total_gas, 2_600_000);
+
     assert!(build_chunked_execution_leg(&leg, 0).is_err());
     assert!(build_chunked_execution_leg(&leg, 1).is_err());
     assert!(build_chunked_execution_leg(&leg, MAX_BLACKBOX_CHUNKS + 1).is_err());
@@ -217,8 +225,13 @@ fn test_c15_2_chunk_leg_exact_conservation_and_bounds() {
         .expect("compile hop0");
     let c1 = compile_chunked_cycle_execution(&compiler, &edge_ids, 1, 12, &amt, None)
         .expect("compile hop1");
+    let c1_32 = compile_chunked_cycle_execution(&compiler, &edge_ids, 1, 32, &amt, None)
+        .expect("compile hop1 N=32");
     assert!(!c0.calldata.is_empty());
     assert!(!c1.calldata.is_empty());
+    assert_eq!(c1_32.chunk_count, 32);
+    assert!(!c1_32.calldata.is_empty());
+    assert!(compile_chunked_cycle_execution(&compiler, &edge_ids, 1, 33, &amt, None).is_err());
 }
 
 #[test]
@@ -316,7 +329,7 @@ fn test_c15_2_blackbox_quadratic_reset_amm_auto_discovers_and_settles_0x17() {
     .expect("must discover chunking");
 
     assert_eq!(winner.chunk_leg_idx, 1);
-    assert!((8..=16).contains(&winner.chunk_count));
+    assert!((8..=MAX_BLACKBOX_CHUNKS).contains(&winner.chunk_count));
     assert!(winner.net_profit_wei > winner.single_net_profit_wei * 3);
 
     let settled = settle_chunked_cycle_winner(
@@ -389,6 +402,99 @@ fn test_c15_2_blackbox_per_call_capped_amm_auto_discovers_chunks() {
     assert_eq!(winner.chunk_leg_idx, 0);
     assert!(winner.chunk_count >= 4);
     assert!(winner.improvement_wei > 200_000_000_000_000);
+}
+
+#[test]
+fn test_c15_2_blackbox_scales_above_16_chunks_with_synchronized_volume_and_2_6m_gas() {
+    let compiler = build_mock_compiler();
+    let cfg = BlackBoxChunkConfig::default();
+    assert_eq!(cfg.max_chunks, 32);
+    assert_eq!(cfg.max_total_gas, 2_600_000);
+    let base_fee: u128 = 50_000_000;
+
+    // Quadratic per-call-reset pool where `N=8` peaks near `3 * A*` (`4 * A*` drops, so Phase 2A
+    // `t_hit_upper_wall` is false!), while synchronously scaling `(N, T)` across `16..=32` yields
+    // a major net-profit surge within the 2.6M gas budget.
+    let eval_sync = |leg_idx: usize, n: usize, total_weth: f64| -> (bool, u128, u64) {
+        let eff_n = if leg_idx == 1 { n as f64 } else { 1.0 };
+        let s = 200.0e-6;
+        let b = 4.0e-6;
+        let c = 96.0e-6;
+        let g = s * total_weth - (b + c / eff_n.powf(0.6)) * total_weth * total_weth;
+        let gas = 240_000 + ((n - 1) as u64) * 60_000;
+        if g > 0.0 {
+            (true, (g * 1e18) as u128, gas)
+        } else {
+            (false, 0, gas)
+        }
+    };
+
+    let (_, single_gross, single_gas) = eval_sync(1, 1, 1.0);
+    let (_, g8_3x, gas8) = eval_sync(1, 8, 3.0);
+    let (_, g8_4x, _) = eval_sync(1, 8, 4.0);
+    assert!(
+        signed_net_profit_wei(g8_3x, gas8, base_fee)
+            > signed_net_profit_wei(g8_4x, gas8, base_fee),
+        "N=8 must flatten before 4*A*"
+    );
+
+    let input = BlackBoxChunkProbeInput {
+        edge_ids: vec!["edge-hop0".to_string(), "edge-hop1".to_string()],
+        single_optimal_amount_in: U256::from(1_000_000_000_000_000_000u128),
+        single_gross_wei: single_gross,
+        single_gas_used: single_gas,
+        base_fee_wei: base_fee,
+        profit_tail_edge_id: None,
+        max_total_amount_in: None,
+    };
+
+    let winner = optimize_blackbox_chunked_cycle(&cfg, &compiler, &input, |compiled| {
+        let amt = u128::try_from(&compiled.total_amount_in).unwrap_or(0) as f64 / 1e18;
+        let (ok, g, gas) = eval_sync(compiled.chunk_leg_idx, compiled.chunk_count, amt);
+        Ok(ChunkProbeSimResult {
+            ok,
+            gross_profit_wei: g,
+            gas_used: gas,
+            pre_refund_inner_gas_used: Some(gas),
+            pre_balance: U256::from(2_000_000_000_000u64),
+            post_balance: U256::from(2_000_000_000_000u64) + U256::from(g),
+            evm_error: None,
+        })
+    })
+    .expect("probe ok")
+    .expect("must discover >16 chunks with synchronized volume scaling");
+
+    assert_eq!(winner.chunk_leg_idx, 1);
+    assert!(
+        winner.chunk_count > 16 && winner.chunk_count <= 32,
+        "expected chunk_count in 17..=32, got {}",
+        winner.chunk_count
+    );
+    assert!(
+        winner.total_amount_in > U256::from(4_000_000_000_000_000_000u128),
+        "expected synchronized total_amount_in > 4*A*, got {}",
+        winner.total_amount_in
+    );
+    assert!(
+        winner.gas_used > 1_200_000 && winner.gas_used <= 2_600_000,
+        "expected gas in (1.2M, 2.6M], got {}",
+        winner.gas_used
+    );
+
+    let settled = settle_chunked_cycle_winner(
+        &winner,
+        TEST_EXECUTOR,
+        TEST_OWNER,
+        base_fee,
+        9_900,
+        1_000_000_000_000,
+        U256::from(5_000_000_000_000_000_000u128),
+        Some(U256::from(2_000_000_000_000u64)),
+    )
+    .expect("settle ok")
+    .expect("settled 0x17");
+    assert_eq!(settled.sweep_mode, WethSweepEncodingMode::V5Dynamic0x17);
+    assert!(settled.decision.coinbase_bid_wei > BigInt::from(400_000_000_000_000u128));
 }
 
 // ============================================================================

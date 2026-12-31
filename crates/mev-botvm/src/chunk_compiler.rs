@@ -1,6 +1,6 @@
 //! Universal 100% Black-Box Multi-Chunk Execution Compiler (`C15.2`).
 //!
-//! Splits any single [`CompiledExecutionLeg`] into `N` sequential calls (`2 <= N <= 16`)
+//! Splits any single [`CompiledExecutionLeg`] into `N` sequential calls (`2 <= N <= 32`)
 //! inside a single compact [`RuntimeAmountProgram`] with exact `0 wei` input conservation
 //! (`chunk0 = T / N + (T % N)`, `chunk_i = T / N` for `i = 1..N-1`, `sum(chunks) == T`) and
 //! **ZERO changes to deployed `BotVM v5 (0xC02FC3e6)`**, **ZERO hardcoded pool addresses**,
@@ -40,9 +40,9 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Minimum valid chunk count for black-box multi-chunk execution.
 pub const MIN_BLACKBOX_CHUNKS: usize = 2;
 
-/// Maximum valid chunk count for black-box multi-chunk execution (`<= 22` runtime instructions,
+/// Maximum valid chunk count for black-box multi-chunk execution (`<= 42` runtime instructions,
 /// safely within `RuntimeAmountProgram`'s 128-instruction cap).
-pub const MAX_BLACKBOX_CHUNKS: usize = 16;
+pub const MAX_BLACKBOX_CHUNKS: usize = 32;
 
 const ERC20_TRANSFER_SELECTOR: [u8; 4] = [0xa9, 0x05, 0x9c, 0xbb];
 const MAX_RUNTIME_PROGRAM_BYTES: usize = 65_536;
@@ -305,7 +305,7 @@ fn emit_chunk_split_prologue(
 /// Universal black-box chunked execution leg wrapper (`C15.2`).
 ///
 /// Wraps any valid [`CompiledExecutionLeg`] so that a total input `T` in `reg[0]` is split into
-/// `chunk_count` sequential invocations (`2 <= chunk_count <= 16`) with exact `0 wei` conservation:
+/// `chunk_count` sequential invocations (`2 <= chunk_count <= 32`) with exact `0 wei` conservation:
 /// - `chunk_amt = T / N`
 /// - `rem = T - chunk_amt * N`
 /// - `chunk0 = chunk_amt + rem`
@@ -594,7 +594,18 @@ pub fn try_build_hoisted_chunked_execution_leg(
 
     emit_chunk_split_prologue(&mut program, chunk_count, guard_return_load)?;
 
-    if let Some(ref inline) = decomp.single_call_inline {
+    // Keep total instruction count safely within `RuntimeAmountProgram`'s 128-instruction cap
+    // (leaving 1 slot for `with_runtime_hop_context`'s diagnostic hop tag); if an inline tail
+    // carries many `RETFLOOR` ops that would exceed the cap at high `chunk_count`, fall back to
+    // `program.run(&decomp.tail_program, ...)` (1 instruction per chunk -> `<= 43 <= 127`).
+    let prologue_instrs =
+        usize::from(!skip_leading_push) + 5 + if guard_return_load { 5 } else { 0 };
+    let inline_template = decomp.single_call_inline.as_ref().filter(|inline| {
+        let per_chunk = 1usize.saturating_add(inline.return_floors.len());
+        prologue_instrs.saturating_add(chunk_count.saturating_mul(per_chunk)) <= 127
+    });
+
+    if let Some(inline) = inline_template {
         let emit_inline = |p: &mut RuntimeAmountProgram, input_reg: i64| -> Result<(), String> {
             let patches: Vec<CallPatchSpec> = inline
                 .patch_offsets
@@ -2149,11 +2160,12 @@ mod tests {
         let base_leg = mock_push_swap_leg(&usdc, &weth, TEST_POOL_B);
 
         // Reject out-of-range chunk counts.
+        assert_eq!(MAX_BLACKBOX_CHUNKS, 32);
         assert!(build_chunked_execution_leg(&base_leg, 0).is_err());
         assert!(build_chunked_execution_leg(&base_leg, 1).is_err());
         assert!(build_chunked_execution_leg(&base_leg, MAX_BLACKBOX_CHUNKS + 1).is_err());
 
-        // Exact 0 wei conservation across all N in 2..=16 and non-divisible amounts.
+        // Exact 0 wei conservation across all N in 2..=32 and non-divisible amounts.
         let test_totals = [
             BigInt::from(17u64),
             BigInt::from(1_000_000_003u64),
@@ -2170,7 +2182,8 @@ mod tests {
                 let (instr_count, calls) =
                     eval_runtime_program_calls(&chunked.program, total).expect("vm eval");
                 assert_eq!(instr_count, 5 + n);
-                assert!(instr_count <= 21);
+                assert!(instr_count <= 5 + MAX_BLACKBOX_CHUNKS);
+                assert!(instr_count <= 128);
                 // 2 external calls (transfer + swap) per chunk.
                 assert_eq!(calls.len(), 2 * n);
                 let mut sum_transfers = BigInt::from(0u8);
@@ -2408,5 +2421,178 @@ mod tests {
             .expect("ok")
             .expect("piped");
         assert_eq!(piped.program[0], 1);
+    }
+
+    #[test]
+    fn compile_chunked_32_chunks_hoisted_piped_retfloor_fallback_and_standard() {
+        let weth = format!("{ADDR_WETH:#x}");
+        let usdc = format!("{ADDR_USDC:#x}");
+        let leg0 = mock_multi_bytes_callback_hop0_leg(&weth, &usdc, TEST_POOL_A, TEST_EXECUTOR);
+        let leg1 = mock_push_swap_leg(&usdc, &weth, TEST_POOL_B);
+
+        // 1) Hoisted & direct-piped at N = 32 preserve exact 0 wei conservation on non-divisible total.
+        let total = BigInt::from(47_812_933_109u64); // 47_812_933_109 % 32 == 13 != 0
+        let (hoisted32, recipient) = try_build_hoisted_chunked_execution_leg(&leg1, 32, false)
+            .expect("hoisted 32 ok")
+            .expect("hoistable");
+        assert_eq!(recipient, TEST_POOL_B);
+        assert!(hoisted32.program.len() <= MAX_RUNTIME_PROGRAM_BYTES);
+        let (instrs_h32, calls_h32) =
+            eval_runtime_program_calls(&hoisted32.program, &total).expect("vm eval hoisted32");
+        assert_eq!(instrs_h32, 6 + 32);
+        assert!(instrs_h32 <= 128);
+        assert_eq!(calls_h32.len(), 33);
+        assert_eq!(read_u256(&calls_h32[0].1, 36).expect("pushed"), total);
+        let sum_h32: BigInt = calls_h32
+            .iter()
+            .skip(1)
+            .map(|c| read_u256(&c.1, 68).expect("swap amt"))
+            .sum();
+        assert_eq!(sum_h32, total);
+
+        let (piped32, _) = try_build_hoisted_chunked_execution_leg(&leg1, 32, true)
+            .expect("piped 32 ok")
+            .expect("piped");
+        let (instrs_p32, calls_p32) =
+            eval_runtime_program_calls(&piped32.program, &total).expect("vm eval piped32");
+        assert_eq!(instrs_p32, 5 + 32);
+        assert_eq!(calls_p32.len(), 32);
+        let sum_p32: BigInt = calls_p32
+            .iter()
+            .map(|c| read_u256(&c.1, 68).expect("swap amt"))
+            .sum();
+        assert_eq!(sum_p32, total);
+
+        // 2) Tail with 4 trailing `RETFLOOR` ops would need 6 + 32*5 = 166 > 128 instructions if
+        //    inlined; compiler must safely fall back to `program.run` (`6 + 32 = 38 <= 128`).
+        let mut heavy_retfloor = RuntimeAmountProgram::new();
+        let xfer = build_erc20_transfer_calldata(TEST_POOL_B, &BigInt::from(0u8)).expect("xfer");
+        heavy_retfloor
+            .call(
+                &usdc,
+                &xfer,
+                &RuntimeCallSpec {
+                    patches: vec![CallPatchSpec { offset: 36, reg: 0 }],
+                    ..RuntimeCallSpec::default()
+                },
+            )
+            .expect("push");
+        let mut swap_cd = vec![0u8; 4 + 96];
+        swap_cd[0..4].copy_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+        heavy_retfloor
+            .call(
+                TEST_POOL_B,
+                &swap_cd,
+                &RuntimeCallSpec {
+                    patches: vec![CallPatchSpec { offset: 68, reg: 0 }],
+                    ..RuntimeCallSpec::default()
+                },
+            )
+            .expect("swap");
+        for off in [0i64, 32, 64, 96] {
+            heavy_retfloor
+                .returned_floor(off, &BigInt::from(1u8), false)
+                .expect("retfloor");
+        }
+        let heavy_bytes = heavy_retfloor.bytes().expect("heavy bytes");
+        let heavy_leg = CompiledExecutionLeg {
+            token_in: usdc.clone(),
+            token_out: weth.clone(),
+            program_hex: bytes_to_hex(&heavy_bytes),
+            program: heavy_bytes,
+            input_mode: None,
+            variant_id: Some("heavy-retfloor".to_string()),
+            is_dynamic_signed: false,
+            used_rate_fallback: false,
+        };
+        let (heavy_32, _) = try_build_hoisted_chunked_execution_leg(&heavy_leg, 32, false)
+            .expect("must fall back cleanly to run without exceeding 128 instructions")
+            .expect("hoisted heavy32");
+        assert!(heavy_32.program.len() <= MAX_RUNTIME_PROGRAM_BYTES);
+        assert!(
+            !heavy_32.program.is_empty() && heavy_32.program[0] == 1,
+            "valid v1 runtime program"
+        );
+
+        // 3) Full cycle compilation at N = 32 across HoistedPush (hop0 callback + direct-pipe),
+        //    StandardPlanOnly, and hop0 Morpho flash, plus N = 33 rejection.
+        let mut map = BTreeMap::new();
+        map.insert("e0".to_string(), leg0);
+        map.insert("e1".to_string(), leg1);
+        let session = Arc::new(MapLegSession {
+            executor: TEST_EXECUTOR.to_string(),
+            legs: map,
+        });
+        let cache = Arc::new(CycleTemplateCache::new(16));
+        let v5_runtime = format!(
+            "0x6000{BOTVM_V4_DYNAMIC_OPCODES_MAGIC_HEX}{BOTVM_V5_DYNAMIC_SWEEP_MAGIC_HEX}"
+        );
+        let mut compiler = BackrunRouteCompiler::new(
+            TEST_EXECUTOR.to_string(),
+            TEST_OWNER.to_string(),
+            Some(v5_runtime),
+            true,
+            session,
+            cache,
+        );
+        compiler.register_edge(RouteEdgeDescriptor {
+            edge_id: "e0".to_string(),
+            pool_address: TEST_POOL_A.to_string(),
+            token_in: weth.clone(),
+            token_out: usdc.clone(),
+            instance_key: "pool-a".to_string(),
+            resources: vec!["pool-a".to_string()],
+            conflict_resources: vec!["pool-a".to_string()],
+            leaves_standing_position: false,
+            is_dynamic_rfq: false,
+            is_credit: false,
+        });
+        compiler.register_edge(RouteEdgeDescriptor {
+            edge_id: "e1".to_string(),
+            pool_address: TEST_POOL_B.to_string(),
+            token_in: usdc,
+            token_out: weth.clone(),
+            instance_key: "pool-b".to_string(),
+            resources: vec!["pool-b".to_string()],
+            conflict_resources: vec!["pool-b".to_string()],
+            leaves_standing_position: false,
+            is_dynamic_rfq: false,
+            is_credit: false,
+        });
+        compiler.register_funding(
+            &weth,
+            FundingChoice::morpho_default(BigInt::from(500_000_000_000_000_000_000u128)),
+        );
+
+        let edge_ids = vec!["e0".to_string(), "e1".to_string()];
+        let amount = BigInt::from(35_000_000_000_000_000_000u128);
+
+        let c1_32 = compile_chunked_cycle_execution(&compiler, &edge_ids, 1, 32, &amount, None)
+            .expect("compile hop1 N=32 hoisted");
+        assert_eq!(c1_32.chunk_count, 32);
+        assert!(c1_32.used_hop0_flash_swap);
+        assert!(c1_32.used_hoisted_push);
+        assert!(c1_32.used_direct_pipe);
+        assert_eq!(&c1_32.calldata[0..4], &[0x06, 0x1c, 0xf1, 0x94]); // executeRaw()
+
+        let c1_32_std = compile_chunked_cycle_execution_with_mode(
+            &compiler,
+            &edge_ids,
+            1,
+            32,
+            &amount,
+            None,
+            ChunkCompileMode::StandardPlanOnly,
+        )
+        .expect("compile hop1 N=32 standard");
+        assert_eq!(c1_32_std.chunk_count, 32);
+        assert!(!c1_32_std.calldata.is_empty());
+
+        let c0_32 = compile_chunked_cycle_execution(&compiler, &edge_ids, 0, 32, &amount, None)
+            .expect("compile hop0 N=32");
+        assert_eq!(c0_32.chunk_count, 32);
+        assert!(!c0_32.calldata.is_empty());
+
+        assert!(compile_chunked_cycle_execution(&compiler, &edge_ids, 1, 33, &amount, None).is_err());
     }
 }

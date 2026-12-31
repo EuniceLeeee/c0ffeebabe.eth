@@ -34,12 +34,12 @@ pub const MULTI_CYCLE_FINE_TOP_K: usize = 28;
 /// Default `fine_top_k` when `multi_cycle_packing_enabled == false`.
 pub const COMPACT_FINE_TOP_K: usize = 3;
 
-/// Maximum disjoint cycles packed into one `0x16 TRY_SUBSCRIPT` payload (`disjoint-cycle-packer.ts:L31`).
-pub const MAX_PACKED_DISJOINT_CYCLES: usize = 4;
+/// Maximum disjoint cycles packed into one `0x16 TRY_SUBSCRIPT` payload.
+pub const MAX_PACKED_DISJOINT_CYCLES: usize = 8;
 
 /// Maximum cycles in one `0x16 TRY_SUBSCRIPT` pack allowed to share the same PropAMM pool
 /// in the exact same `(prop_amm_pool_key, token_in -> token_out)` direction (`U2`).
-pub const MAX_SHARED_PROP_AMM_PACK: usize = 3;
+pub const MAX_SHARED_PROP_AMM_PACK: usize = 7;
 
 /// Maximum total estimated inner gas across packed cycles (`disjoint-cycle-packer.ts:L32`).
 pub const MAX_PACKED_TOTAL_INNER_GAS: u64 = 8_000_000;
@@ -1280,6 +1280,106 @@ pub struct PreparedR3aSeatSelection {
     pub post_dedup_distinct_count: usize,
 }
 
+/// Default landing-probability prior (`5000 bps = 50%`) for any maker bit whose index is absent
+/// from [`MakerBucketSeatConfig::maker_reliability_bps`].
+pub const DEFAULT_MAKER_RELIABILITY_BPS: u16 = 5_000;
+
+/// Per-frame maker bitmask and smoothed landing-reliability configuration for 3-bucket R3a seat
+/// selection ([`prepare_r3a_seat_selection_with_maker_buckets`]).
+#[derive(Debug, Clone)]
+pub struct MakerBucketSeatConfig<'a> {
+    pub edge_maker_mask: &'a HashMap<String, u32>,
+    pub maker_reliability_bps: &'a [u16],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrepCandidateDisposition {
+    PostDedup,
+    PreFiltered,
+    DuplicatePoolSet,
+    ScanCap,
+}
+
+#[derive(Debug, Clone)]
+struct MakerBucketCandidate {
+    orig_idx: usize,
+    maker_mask: u32,
+    ev_bps: f64,
+    spread_bps: f64,
+    counterparty_pools: Vec<String>,
+    counterparty_key: String,
+    pool_set_key: String,
+}
+
+fn compute_cycle_maker_mask(edge_ids: &[String], edge_maker_mask: &HashMap<String, u32>) -> u32 {
+    edge_ids.iter().fold(0u32, |acc, eid| {
+        acc | edge_maker_mask.get(eid).copied().unwrap_or(0)
+    })
+}
+
+fn compute_joint_maker_weight(maker_mask: u32, maker_reliability_bps: &[u16]) -> f64 {
+    let mut weight = 1.0_f64;
+    let mut bits = maker_mask;
+    while bits != 0 {
+        let bit_idx = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        let bps = maker_reliability_bps
+            .get(bit_idx)
+            .copied()
+            .unwrap_or(DEFAULT_MAKER_RELIABILITY_BPS)
+            .min(10_000);
+        weight *= f64::from(bps) / 10_000.0;
+    }
+    weight
+}
+
+fn compute_ev_bps(spread_bps: f64, maker_mask: u32, maker_reliability_bps: &[u16]) -> f64 {
+    if !spread_bps.is_finite() || spread_bps <= 0.0 {
+        return 0.0;
+    }
+    let w = compute_joint_maker_weight(maker_mask, maker_reliability_bps);
+    let ev = spread_bps * w;
+    if ev.is_finite() && ev > 0.0 {
+        ev
+    } else {
+        0.0
+    }
+}
+
+fn extract_counterparty_public_pools(
+    edge_ids: &[String],
+    index: &EdgeTopologyIndex,
+    edge_maker_mask: &HashMap<String, u32>,
+    fallback_pool_set_key: &str,
+) -> (Vec<String>, String) {
+    let mut pools: Vec<String> = Vec::new();
+    for eid in edge_ids {
+        if edge_maker_mask.get(eid).copied().unwrap_or(0) == 0 {
+            let pkey = index
+                .get_edge(eid)
+                .map(|e| e.instance_key.as_str())
+                .filter(|s| !s.is_empty())
+                .unwrap_or(eid.as_str());
+            pools.push(pkey.to_string());
+        }
+    }
+    pools.sort_unstable();
+    pools.dedup();
+    let key = if pools.is_empty() {
+        fallback_pool_set_key.to_string()
+    } else {
+        pools.join("|")
+    };
+    (pools, key)
+}
+
+fn cmp_maker_bucket_ev_desc(a: &MakerBucketCandidate, b: &MakerBucketCandidate) -> Ordering {
+    b.ev_bps
+        .total_cmp(&a.ev_bps)
+        .then_with(|| b.spread_bps.total_cmp(&a.spread_bps))
+        .then_with(|| a.orig_idx.cmp(&b.orig_idx))
+}
+
 /// Prepares ranked candidates, unified `pool_set_key`s, `fine_top_k`, and **post-dedup** Seat #1
 /// incumbent synthesis to feed directly INTO `closure::select_r3a_seats` (ZERO duplication of
 /// `select_r3a_seats` and ZERO capacity/depth influence under `D1-F`!).
@@ -1289,6 +1389,40 @@ pub struct PreparedR3aSeatSelection {
 /// shadowed by another route sharing the same `pool_set_key`, synthesizes `synthesized_incumbent`
 /// so `closure::select_r3a_seats` pins it directly to Seat #1 (`-1` sentinel)!
 pub fn prepare_r3a_seat_selection(input: &R3aSeatPrepInput<'_>) -> PreparedR3aSeatSelection {
+    prepare_r3a_seat_selection_with_maker_buckets(input, None)
+}
+
+/// Maker-reliability-aware 3-bucket R3a seat preparation feeding directly INTO
+/// `closure::select_r3a_seats` while preserving 100% legacy behavior when `maker_buckets` is
+/// `None` (or when no candidate contains a non-zero maker bit).
+///
+/// When `maker_buckets` is `Some(cfg)` and at least one candidate carries a non-zero
+/// `cycle_maker_mask`:
+/// 1. Computes each cycle's `cycle_maker_mask`, joint landing weight
+///    `w = prod_{m in mask} (bps_m / 10000.0)` (default `5000 bps` per missing maker bit), and
+///    expected spread `ev_bps = spread_bps * w`.
+/// 2. Selects `top1_mask` among pure single makers (`mask.count_ones() == 1`) by highest
+///    positive candidate `ev_bps`.
+/// 3. Strictly preserving Seat #1 incumbent (`P0-B7`), partitions `max_cycles` (default `28`)
+///    across 3 guaranteed positive-EV buckets plus lossless backfill:
+///    - **Bucket A** (`mask == top1_mask`, quota `min(12, max_cycles / 2)`): prioritizes disjoint
+///      counterparty public pools (non-maker edges) so the top single maker's 6–7 distinct public
+///      unwind pools are guaranteed seats;
+///    - **Bucket B** (`mask.count_ones() == 1 && mask != top1_mask`, quota `min(8, max_cycles / 3)`):
+///      guarantees representation across distinct other single makers by best `ev_bps` desc and
+///      diversifies `(maker_mask, counterparty_public_pool)`;
+///    - **Bucket C** (`mask.count_ones() >= 2 || mask == 0`, remaining quota, default `8`): ranks
+///      cross-maker and pure-public cycles by `ev_bps` desc across distinct `pool_set_key`s;
+///    - **Lossless backfill**: fills any unused bucket quota from remaining post-dedup survivors
+///      by `ev_bps` desc up to `max_cycles`.
+/// 4. Places the bucket-selected `<= max_cycles` seats first with `pre_filter_reason = None` and
+///    marks unselected post-dedup survivors with `Some(SeatFilterReason::SeatCap)` so
+///    `closure::select_r3a_seats` preserves the exact bucketed seat set and order while reporting
+///    the full `distinct_pool_count`.
+pub fn prepare_r3a_seat_selection_with_maker_buckets(
+    input: &R3aSeatPrepInput<'_>,
+    maker_buckets: Option<&MakerBucketSeatConfig<'_>>,
+) -> PreparedR3aSeatSelection {
     // D1-F: token_marks, weth_address, and EdgeTopologyRecord::depth_score have ZERO influence
     // on candidate filtering, tie-breaking, seat admission, or ordering.
     let _ = (input.token_marks, input.weth_address);
@@ -1300,6 +1434,7 @@ pub fn prepare_r3a_seat_selection(input: &R3aSeatPrepInput<'_>) -> PreparedR3aSe
     };
 
     let mut prepared = Vec::with_capacity(input.ranked_candidates.len());
+    let mut dispositions = Vec::with_capacity(input.ranked_candidates.len());
     let mut seen_pool_sets: HashSet<String> = HashSet::with_capacity(input.ranked_candidates.len());
     let mut post_dedup_route_keys: HashSet<String> = HashSet::new();
     let mut post_dedup_distinct_count = 0usize;
@@ -1324,13 +1459,18 @@ pub fn prepare_r3a_seat_selection(input: &R3aSeatPrepInput<'_>) -> PreparedR3aSe
         // Mirror the exact same-pool dedup + scan-cap + pre-filter survival condition of
         // `closure::select_r3a_seats` so we know with 100% accuracy whether the incumbent
         // survived into `distinct` POST-DEDUP!
-        if post_dedup_distinct_count < scan_cap
-            && seen_pool_sets.insert(pool_set_key.clone())
-            && pre_filter_reason.is_none()
-        {
+        let disp = if post_dedup_distinct_count >= scan_cap {
+            PrepCandidateDisposition::ScanCap
+        } else if !seen_pool_sets.insert(pool_set_key.clone()) {
+            PrepCandidateDisposition::DuplicatePoolSet
+        } else if pre_filter_reason.is_some() {
+            PrepCandidateDisposition::PreFiltered
+        } else {
             post_dedup_distinct_count += 1;
             post_dedup_route_keys.insert(canonical_cycle_route_key_compat(&cand.edge_ids));
-        }
+            PrepCandidateDisposition::PostDedup
+        };
+        dispositions.push(disp);
 
         prepared.push(PreparedSeatCandidate {
             edge_ids: cand.edge_ids.clone(),
@@ -1419,6 +1559,340 @@ pub fn prepare_r3a_seat_selection(input: &R3aSeatPrepInput<'_>) -> PreparedR3aSe
         input.multi_cycle_packing_enabled,
         input.requested_fine_top_k,
     );
+
+    if let Some(maker_cfg) = maker_buckets {
+        let mut survivors: Vec<MakerBucketCandidate> = Vec::with_capacity(post_dedup_distinct_count);
+        let mut has_nonzero_maker = synthesized_incumbent.as_ref().is_some_and(|s| {
+            compute_cycle_maker_mask(&s.edge_ids, maker_cfg.edge_maker_mask) != 0
+        });
+
+        for (idx, disp) in dispositions.iter().enumerate() {
+            if *disp != PrepCandidateDisposition::PostDedup {
+                continue;
+            }
+            let cand = &prepared[idx];
+            let maker_mask = compute_cycle_maker_mask(&cand.edge_ids, maker_cfg.edge_maker_mask);
+            if maker_mask != 0 {
+                has_nonzero_maker = true;
+            }
+            let ev_bps =
+                compute_ev_bps(cand.spread_bps, maker_mask, maker_cfg.maker_reliability_bps);
+            let (counterparty_pools, counterparty_key) = extract_counterparty_public_pools(
+                &cand.edge_ids,
+                input.index,
+                maker_cfg.edge_maker_mask,
+                &cand.pool_set_key,
+            );
+            survivors.push(MakerBucketCandidate {
+                orig_idx: idx,
+                maker_mask,
+                ev_bps,
+                spread_bps: cand.spread_bps,
+                counterparty_pools,
+                counterparty_key,
+                pool_set_key: cand.pool_set_key.clone(),
+            });
+        }
+
+        if has_nonzero_maker && !survivors.is_empty() && input.max_cycles > 0 {
+            // 1. Select `top1_mask` among pure single makers (`mask.count_ones() == 1`) with
+            //    strictly positive `ev_bps`, ranked by each maker's best candidate `ev_bps` desc.
+            let mut best_single_by_mask: BTreeMap<u32, (f64, f64, usize)> = BTreeMap::new();
+            for s in &survivors {
+                if s.maker_mask.count_ones() == 1 && s.ev_bps > 0.0 {
+                    let cand_key = (s.ev_bps, s.spread_bps, s.orig_idx);
+                    best_single_by_mask
+                        .entry(s.maker_mask)
+                        .and_modify(|prev| {
+                            if cand_key.0.total_cmp(&prev.0) == Ordering::Greater
+                                || (cand_key.0.total_cmp(&prev.0) == Ordering::Equal
+                                    && (cand_key.1.total_cmp(&prev.1) == Ordering::Greater
+                                        || (cand_key.1.total_cmp(&prev.1) == Ordering::Equal
+                                            && cand_key.2 < prev.2)))
+                            {
+                                *prev = cand_key;
+                            }
+                        })
+                        .or_insert(cand_key);
+                }
+            }
+            let top1_mask: Option<u32> = best_single_by_mask
+                .iter()
+                .max_by(|(m_a, a), (m_b, b)| {
+                    a.0.total_cmp(&b.0)
+                        .then_with(|| a.1.total_cmp(&b.1))
+                        .then_with(|| b.2.cmp(&a.2))
+                        .then_with(|| m_b.cmp(m_a))
+                })
+                .map(|(&mask, _)| mask);
+
+            // 2. Partition `total_budget` across Bucket A / Bucket B / Bucket C (still reserving
+            //    Seat #1 for `synthesized_incumbent` or any surviving incumbent in `P0-B7`).
+            let total_budget = input.max_cycles.min(scan_cap);
+            let synth_reserved = usize::from(synthesized_incumbent.is_some() && total_budget > 0);
+            let candidate_budget = total_budget.saturating_sub(synth_reserved);
+
+            let (bucket_a_quota, bucket_b_quota, bucket_c_quota) = if total_budget == 1 {
+                if top1_mask.is_some() {
+                    (1usize, 0usize, 0usize)
+                } else {
+                    (0usize, 0usize, 1usize)
+                }
+            } else {
+                let a_q = 12usize.min(total_budget / 2);
+                let b_q = 8usize.min(total_budget / 3);
+                let c_q = total_budget.saturating_sub(a_q).saturating_sub(b_q);
+                (a_q, b_q, c_q)
+            };
+
+            let mut picked = vec![false; survivors.len()];
+            let mut selected_surv_order: Vec<usize> = Vec::with_capacity(candidate_budget);
+            let mut a_picked = 0usize;
+            let mut b_picked = 0usize;
+            let mut c_picked = 0usize;
+            let mut seen_a_pub_pools: HashSet<String> = HashSet::new();
+            let mut seen_a_counterparty_keys: HashSet<String> = HashSet::new();
+            let mut seen_b_makers: HashSet<u32> = HashSet::new();
+            let mut seen_b_maker_pub: HashSet<(u32, String)> = HashSet::new();
+            let mut seen_c_pool_sets: HashSet<String> = HashSet::new();
+
+            let mut record_incumbent_bucket =
+                |mask: u32, cp_pools: &[String], cp_key: &str, pset_key: &str| {
+                    if Some(mask) == top1_mask {
+                        a_picked += 1;
+                        for p in cp_pools {
+                            seen_a_pub_pools.insert(p.clone());
+                        }
+                        seen_a_counterparty_keys.insert(cp_key.to_string());
+                    } else if mask.count_ones() == 1 {
+                        b_picked += 1;
+                        seen_b_makers.insert(mask);
+                        seen_b_maker_pub.insert((mask, cp_key.to_string()));
+                    } else {
+                        c_picked += 1;
+                        seen_c_pool_sets.insert(pset_key.to_string());
+                    }
+                };
+
+            if synth_reserved == 1 {
+                if let Some(ref synth) = synthesized_incumbent {
+                    let s_mask =
+                        compute_cycle_maker_mask(&synth.edge_ids, maker_cfg.edge_maker_mask);
+                    let (s_pools, s_cp_key) = extract_counterparty_public_pools(
+                        &synth.edge_ids,
+                        input.index,
+                        maker_cfg.edge_maker_mask,
+                        &synth.pool_set_key,
+                    );
+                    record_incumbent_bucket(s_mask, &s_pools, &s_cp_key, &synth.pool_set_key);
+                }
+            } else if !incumbent_route_keys.is_empty() && candidate_budget > 0 {
+                let inc_set: HashSet<&str> =
+                    incumbent_route_keys.iter().map(String::as_str).collect();
+                for (si, s) in survivors.iter().enumerate() {
+                    if selected_surv_order.len() >= candidate_budget {
+                        break;
+                    }
+                    let rkey = canonical_cycle_route_key_compat(&prepared[s.orig_idx].edge_ids);
+                    if inc_set.contains(rkey.as_str()) {
+                        picked[si] = true;
+                        selected_surv_order.push(si);
+                        record_incumbent_bucket(
+                            s.maker_mask,
+                            &s.counterparty_pools,
+                            &s.counterparty_key,
+                            &s.pool_set_key,
+                        );
+                    }
+                }
+            }
+
+            // 3. Order survivors by `ev_bps` DESC (tie-breaking on `spread_bps` DESC, `orig_idx` ASC).
+            let mut all_by_ev: Vec<usize> = (0..survivors.len()).collect();
+            all_by_ev.sort_by(|&ia, &ib| cmp_maker_bucket_ev_desc(&survivors[ia], &survivors[ib]));
+
+            let mut bucket_a_pos: Vec<usize> = Vec::new();
+            let mut bucket_b_pos: Vec<usize> = Vec::new();
+            let mut bucket_c_pos: Vec<usize> = Vec::new();
+            for &si in &all_by_ev {
+                let s = &survivors[si];
+                if s.ev_bps <= 0.0 {
+                    continue;
+                }
+                if Some(s.maker_mask) == top1_mask {
+                    bucket_a_pos.push(si);
+                } else if s.maker_mask.count_ones() == 1 {
+                    bucket_b_pos.push(si);
+                } else {
+                    bucket_c_pos.push(si);
+                }
+            }
+
+            // Bucket A (top1 pure single maker):
+            //   Pass A1: mutually disjoint counterparty public pools (guarantees 6-7 distinct public unwinds!)
+            //   Pass A2: distinct counterparty public pool sets
+            //   Pass A3: remaining Bucket A candidates by `ev_bps` desc
+            for &si in &bucket_a_pos {
+                if a_picked >= bucket_a_quota || selected_surv_order.len() >= candidate_budget {
+                    break;
+                }
+                if picked[si] {
+                    continue;
+                }
+                let s = &survivors[si];
+                if !s.counterparty_pools.is_empty()
+                    && s.counterparty_pools
+                        .iter()
+                        .all(|p| !seen_a_pub_pools.contains(p))
+                {
+                    picked[si] = true;
+                    selected_surv_order.push(si);
+                    a_picked += 1;
+                    for p in &s.counterparty_pools {
+                        seen_a_pub_pools.insert(p.clone());
+                    }
+                    seen_a_counterparty_keys.insert(s.counterparty_key.clone());
+                }
+            }
+            for &si in &bucket_a_pos {
+                if a_picked >= bucket_a_quota || selected_surv_order.len() >= candidate_budget {
+                    break;
+                }
+                if picked[si] {
+                    continue;
+                }
+                let s = &survivors[si];
+                if seen_a_counterparty_keys.insert(s.counterparty_key.clone()) {
+                    picked[si] = true;
+                    selected_surv_order.push(si);
+                    a_picked += 1;
+                    for p in &s.counterparty_pools {
+                        seen_a_pub_pools.insert(p.clone());
+                    }
+                }
+            }
+            for &si in &bucket_a_pos {
+                if a_picked >= bucket_a_quota || selected_surv_order.len() >= candidate_budget {
+                    break;
+                }
+                if !picked[si] {
+                    picked[si] = true;
+                    selected_surv_order.push(si);
+                    a_picked += 1;
+                }
+            }
+
+            // Bucket B (remaining pure single makers `mask.count_ones() == 1 && mask != top1_mask`):
+            //   Pass B1: 1 best-EV seat per distinct single maker (protects Metric / ElZorro / Wilbrr)
+            //   Pass B2: distinct `(maker_mask, counterparty_public_pool)` by `ev_bps` desc
+            //   Pass B3: remaining Bucket B candidates by `ev_bps` desc
+            for &si in &bucket_b_pos {
+                if b_picked >= bucket_b_quota || selected_surv_order.len() >= candidate_budget {
+                    break;
+                }
+                if picked[si] {
+                    continue;
+                }
+                let s = &survivors[si];
+                if seen_b_makers.insert(s.maker_mask) {
+                    picked[si] = true;
+                    selected_surv_order.push(si);
+                    b_picked += 1;
+                    seen_b_maker_pub.insert((s.maker_mask, s.counterparty_key.clone()));
+                }
+            }
+            for &si in &bucket_b_pos {
+                if b_picked >= bucket_b_quota || selected_surv_order.len() >= candidate_budget {
+                    break;
+                }
+                if picked[si] {
+                    continue;
+                }
+                let s = &survivors[si];
+                if seen_b_maker_pub.insert((s.maker_mask, s.counterparty_key.clone())) {
+                    picked[si] = true;
+                    selected_surv_order.push(si);
+                    b_picked += 1;
+                }
+            }
+            for &si in &bucket_b_pos {
+                if b_picked >= bucket_b_quota || selected_surv_order.len() >= candidate_budget {
+                    break;
+                }
+                if !picked[si] {
+                    picked[si] = true;
+                    selected_surv_order.push(si);
+                    b_picked += 1;
+                }
+            }
+
+            // Bucket C (cross-maker `mask.count_ones() >= 2` and pure-public `mask == 0`):
+            //   Rank by `ev_bps` desc across distinct `pool_set_key`s.
+            for &si in &bucket_c_pos {
+                if c_picked >= bucket_c_quota || selected_surv_order.len() >= candidate_budget {
+                    break;
+                }
+                if picked[si] {
+                    continue;
+                }
+                let s = &survivors[si];
+                if seen_c_pool_sets.insert(s.pool_set_key.clone()) {
+                    picked[si] = true;
+                    selected_surv_order.push(si);
+                    c_picked += 1;
+                }
+            }
+
+            // Lossless backfill: fill any unused bucket quota up to `candidate_budget` from
+            // remaining post-dedup survivors strictly by `ev_bps` desc (positive-EV before 0-EV).
+            for &si in &all_by_ev {
+                if selected_surv_order.len() >= candidate_budget {
+                    break;
+                }
+                if !picked[si] {
+                    picked[si] = true;
+                    selected_surv_order.push(si);
+                }
+            }
+
+            // 4. Reassemble `prepared` in exact bucket priority order with unselected post-dedup
+            //    survivors marked `SeatCap` so `closure::select_r3a_seats` preserves the exact
+            //    bucket-guaranteed seat list & order while reporting full `distinct_pool_count`.
+            let mut reordered = Vec::with_capacity(prepared.len());
+            for &si in &selected_surv_order {
+                let mut c = prepared[survivors[si].orig_idx].clone();
+                c.pre_filter_reason = None;
+                reordered.push(c);
+            }
+            for (idx, disp) in dispositions.iter().enumerate() {
+                if *disp == PrepCandidateDisposition::PreFiltered {
+                    reordered.push(prepared[idx].clone());
+                }
+            }
+            for &si in &all_by_ev {
+                if !picked[si] {
+                    let mut c = prepared[survivors[si].orig_idx].clone();
+                    c.pre_filter_reason = Some(SeatFilterReason::SeatCap);
+                    reordered.push(c);
+                }
+            }
+            for (idx, disp) in dispositions.iter().enumerate() {
+                if *disp == PrepCandidateDisposition::DuplicatePoolSet {
+                    let mut c = prepared[idx].clone();
+                    c.pre_filter_reason = Some(SeatFilterReason::DuplicatePoolSet);
+                    reordered.push(c);
+                }
+            }
+            for (idx, disp) in dispositions.iter().enumerate() {
+                if *disp == PrepCandidateDisposition::ScanCap {
+                    let mut c = prepared[idx].clone();
+                    c.pre_filter_reason = Some(SeatFilterReason::ScanCap);
+                    reordered.push(c);
+                }
+            }
+            prepared = reordered;
+        }
+    }
 
     PreparedR3aSeatSelection {
         candidates: prepared,
@@ -1625,7 +2099,7 @@ impl QuoteDependencyVersions {
 /// Directed PropAMM pool usage within a packable cycle candidate (`U2`).
 ///
 /// Under mutually disjoint public pools and non-PropAMM write-conflict resources, up to
-/// [`MAX_SHARED_PROP_AMM_PACK`] (3) cycles may share the same `pool_key` ONLY when they traverse
+/// [`MAX_SHARED_PROP_AMM_PACK`] (7) cycles may share the same `pool_key` ONLY when they traverse
 /// it in the **exact same** `(token_in, token_out)` direction.
 ///
 /// `write_conflict_resources` records write-conflicting resources owned by this PropAMM leg
@@ -1662,7 +2136,7 @@ pub struct CyclePackResources {
     /// Extra write-conflicting resources (`conflict_resources`, e.g. Curve `extraResourcePools`,
     /// shared vaults) of non-PropAMM legs — strictly excluding read-only `edgeRec.resources`.
     pub extra_public_conflict_resources: Vec<String>,
-    /// Directed PropAMM legs eligible for same-direction sequential sharing (`<= 3` cycles).
+    /// Directed PropAMM legs eligible for same-direction sequential sharing (`<= 7` cycles).
     pub prop_amm_legs: Vec<PropAmmLegUsage>,
 }
 
@@ -1687,8 +2161,8 @@ impl CyclePackResources {
 /// Stateful compatibility ledger enforcing all U2 `0x16` multi-cycle packing invariants:
 /// 1. Mutually disjoint public pools & non-PropAMM write-conflict resources (incl. Curve
 ///    `extraResourcePools` & shared vaults);
-/// 2. Same-direction shared PropAMM sequential packing (`<= MAX_SHARED_PROP_AMM_PACK = 3` cycles
-///    per PropAMM pool), STRICTLY forbidding opposite-direction use and `>= 4` cycles;
+/// 2. Same-direction shared PropAMM sequential packing (`<= MAX_SHARED_PROP_AMM_PACK = 7` cycles
+///    per PropAMM pool), STRICTLY forbidding opposite-direction use and `>= 8` cycles;
 /// 3. Zero cross-pool write-resource collisions (public vs PropAMM or PropAMM A vs PropAMM B
 ///    sharing a vault / Curve basepool);
 /// 4. Cumulative shared flashloan borrow cap per `(provider_key, borrow_token)`:
@@ -1894,7 +2368,7 @@ pub struct PackableCycleCandidate {
     pub primary_pools: Vec<String>,
     /// Additional write-conflict resources (e.g. Curve `extraResourcePools`, underlying basepools, shared vaults).
     pub extra_resource_pools: Vec<String>,
-    /// Directed PropAMM leg usages (`<= MAX_SHARED_PROP_AMM_PACK = 3` same-direction sharing under
+    /// Directed PropAMM leg usages (`<= MAX_SHARED_PROP_AMM_PACK = 7` same-direction sharing under
     /// mutually disjoint public pools).
     pub prop_amm_legs: Vec<PropAmmLegUsage>,
     /// Optional flashloan borrow usage for cumulative shared flashloan borrow-cap checks (`U2`).
@@ -1975,7 +2449,7 @@ pub fn collect_cycle_conflict_resources(
 ///   `edgeRec.resources`);
 /// - PropAMM legs (identified accurately by `prop_amm_edge_ids`) contribute directed
 ///   [`PropAmmLegUsage`] entries `(pool_key, token_in -> token_out, write_conflict_resources)` so
-///   up to [`MAX_SHARED_PROP_AMM_PACK`] (3) same-direction cycles may pack sequentially under
+///   up to [`MAX_SHARED_PROP_AMM_PACK`] (7) same-direction cycles may pack sequentially under
 ///   mutually disjoint public pools.
 pub fn collect_cycle_pack_resources(
     edge_ids: &[String],
@@ -2144,7 +2618,7 @@ pub struct PackedChildGasPlan {
     pub gas_limit: u64,
 }
 
-/// Selected disjoint multi-cycle pack (`A+B`, `A+B+C`, up to 4 cycles) with unioned `P0-02`
+/// Selected disjoint multi-cycle pack (`A+B`, `A+B+C`, up to 8 cycles) with unioned `P0-02`
 /// `(pinned_venue_versions, shared_state_versions)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SelectedMultiCyclePack {
@@ -2209,8 +2683,8 @@ fn finalize_selected_pack(selected: Vec<PackableCycleCandidate>) -> Option<Selec
 /// - `multi_cycle_packing_enabled && v5_dynamic_sweep && v4_try_subscripts`
 /// - WETH profit token, strictly positive gross & estNet, non-empty write-conflict/PropAMM resources
 /// - Mutually disjoint public pools AND Curve `extraResourcePools` / shared vaults (`P0-C5`)
-/// - Same-direction shared PropAMM sequential packing up to [`MAX_SHARED_PROP_AMM_PACK`] (= 3) cycles,
-///   strictly forbidding opposite-direction use and `>= 4` cycles sharing the same PropAMM
+/// - Same-direction shared PropAMM sequential packing up to [`MAX_SHARED_PROP_AMM_PACK`] (= 7) cycles,
+///   strictly forbidding opposite-direction use and `>= 8` cycles sharing the same PropAMM
 /// - Cumulative shared flashloan borrow cap per `(provider_key, borrow_token)`
 /// - Bounded total inner gas (`<= max_total_inner_gas`)
 /// - Compatible union of `(pinned_venue_versions, shared_state_versions)` (`P0-02`)
@@ -3625,8 +4099,9 @@ mod tests {
     }
 
     #[test]
-    fn u2_drop_readonly_resources_shared_prop_amm_cap3_opposite_public_flashloan_gate2_and_p0_02() {
-        assert_eq!(MAX_SHARED_PROP_AMM_PACK, 3);
+    fn u2_drop_readonly_resources_shared_prop_amm_cap7_opposite_public_flashloan_gate2_and_p0_02() {
+        assert_eq!(MAX_SHARED_PROP_AMM_PACK, 7);
+        assert_eq!(MAX_PACKED_DISJOINT_CYCLES, 8);
 
         // 1. Read-only `edgeRec.resources` (e.g. shared oracle) do NOT falsely block packing,
         //    while write `conflict_resources` & Curve `extraResourcePools` DO block!
@@ -3665,6 +4140,42 @@ mod tests {
                 usdc(),
                 vec!["pool_pub_d", "execution-resource:shared-readonly-oracle"],
                 vec!["pool_pub_d"],
+                None,
+            ),
+            mk_edge(
+                "pub_e_readonly",
+                "pool_pub_e",
+                weth(),
+                usdc(),
+                vec!["pool_pub_e", "execution-resource:shared-readonly-oracle"],
+                vec!["pool_pub_e"],
+                None,
+            ),
+            mk_edge(
+                "pub_f_readonly",
+                "pool_pub_f",
+                weth(),
+                usdc(),
+                vec!["pool_pub_f", "execution-resource:shared-readonly-oracle"],
+                vec!["pool_pub_f"],
+                None,
+            ),
+            mk_edge(
+                "pub_g_readonly",
+                "pool_pub_g",
+                weth(),
+                usdc(),
+                vec!["pool_pub_g", "execution-resource:shared-readonly-oracle"],
+                vec!["pool_pub_g"],
+                None,
+            ),
+            mk_edge(
+                "pub_h_readonly",
+                "pool_pub_h",
+                weth(),
+                usdc(),
+                vec!["pool_pub_h", "execution-resource:shared-readonly-oracle"],
+                vec!["pool_pub_h"],
                 None,
             ),
             mk_edge(
@@ -3775,10 +4286,11 @@ mod tests {
         };
 
         let cfg = MultiCyclePackConfig::production_default(true, true, true, weth(), Some(0));
+        assert_eq!(cfg.max_packed_cycles, 8);
+        assert!(cfg.max_total_inner_gas >= 2_800_000);
 
-        // 2. Same-direction shared PropAMM: 3 cycles pack cleanly, 4th cycle on SAME PropAMM
-        //    rejected, opposite-direction rejected, shared public pool rejected, shared vault across
-        //    different PropAMM rejected, Curve extraResourcePools rejected!
+        // 2. Same-direction shared PropAMM: 7 cycles pack cleanly, 8th cycle on SAME PropAMM
+        //    rejected (> 7), while an 8th disjoint cycle on a distinct pool packs cleanly up to 8!
         let c1 = mk_from_edges(
             0,
             vec!["pub_a_readonly", "prop_p_fwd"],
@@ -3818,7 +4330,7 @@ mod tests {
             (addr(0x6b), 99),
             None,
         );
-        // 2nd valid same-direction PropAMM cycle (disjoint public `pub_b_readonly`) -> ACCEPTED!
+        // 2nd..7th valid same-direction PropAMM cycles (disjoint public `pub_b..pub_g`) -> ACCEPTED!
         let c2 = mk_from_edges(
             4,
             vec!["pub_b_readonly", "prop_p_fwd"],
@@ -3828,7 +4340,6 @@ mod tests {
             (addr(0x62), 20),
             None,
         );
-        // 3rd valid same-direction PropAMM cycle (disjoint public `pub_c_readonly`) -> ACCEPTED!
         let c3 = mk_from_edges(
             5,
             vec!["pub_c_readonly", "prop_p_fwd"],
@@ -3838,14 +4349,60 @@ mod tests {
             (addr(0x63), 0), // 0-sentinel preserved!
             None,
         );
-        // 4th same-direction PropAMM cycle (disjoint public `pub_d_readonly`) -> REJECTED (> 3)!
-        let c4_over_prop_cap = mk_from_edges(
+        let c4 = mk_from_edges(
             6,
             vec!["pub_d_readonly", "prop_p_fwd"],
+            34,
+            30,
+            ("venue-p", 7),
+            (addr(0x64), 40),
+            None,
+        );
+        let c5 = mk_from_edges(
+            7,
+            vec!["pub_e_readonly", "prop_p_fwd"],
+            33,
+            29,
+            ("venue-p", 7),
+            (addr(0x65), 50),
+            None,
+        );
+        let c6 = mk_from_edges(
+            8,
+            vec!["pub_f_readonly", "prop_p_fwd"],
+            32,
+            28,
+            ("venue-p", 7),
+            (addr(0x66), 60),
+            None,
+        );
+        let c7 = mk_from_edges(
+            9,
+            vec!["pub_g_readonly", "prop_p_fwd"],
+            31,
+            27,
+            ("venue-p", 7),
+            (addr(0x67), 70),
+            None,
+        );
+        // 8th same-direction PropAMM cycle (disjoint public `pub_h_readonly`) -> REJECTED (> 7)!
+        let c8_over_prop_cap = mk_from_edges(
+            10,
+            vec!["pub_h_readonly", "prop_p_fwd"],
             30,
             26,
-            ("venue-bad-4th", 99),
-            (addr(0x64), 40),
+            ("venue-bad-8th", 99),
+            (addr(0x68), 80),
+            None,
+        );
+        // Disjoint 8th cycle on unrelated `curve_meta_leg` -> ACCEPTED up to MAX_PACKED_DISJOINT_CYCLES = 8!
+        let c8_disjoint = mk_from_edges(
+            11,
+            vec!["curve_meta_leg"],
+            29,
+            25,
+            ("venue-curve", 12),
+            (addr(0x6c), 90),
             None,
         );
 
@@ -3854,7 +4411,7 @@ mod tests {
         assert!(cycles_share_conflict_resource(&c1, &c_shared_vault));
         assert!(!cycles_share_conflict_resource(&c1, &c2));
 
-        let sel3 = select_disjoint_weth_cycles_for_packing(
+        let sel7 = select_disjoint_weth_cycles_for_packing(
             &cfg,
             &[
                 c1.clone(),
@@ -3863,23 +4420,56 @@ mod tests {
                 c_shared_vault,
                 c2.clone(),
                 c3.clone(),
-                c4_over_prop_cap.clone(),
+                c4.clone(),
+                c5.clone(),
+                c6.clone(),
+                c7.clone(),
+                c8_over_prop_cap.clone(),
             ],
         )
-        .expect("3-cycle same-direction PropAMM pack must succeed");
-        let sel_ids: Vec<usize> = sel3.selected.iter().map(|c| c.cycle_index).collect();
+        .expect("7-cycle same-direction PropAMM pack must succeed");
+        let sel_ids: Vec<usize> = sel7.selected.iter().map(|c| c.cycle_index).collect();
         assert_eq!(
             sel_ids,
-            vec![0, 4, 5],
-            "must select exactly 3 same-direction PropAMM cycles and reject shared-public, opposite-dir, shared-vault, and 4th cycle!"
+            vec![0, 4, 5, 6, 7, 8, 9],
+            "must select exactly 7 same-direction PropAMM cycles and reject shared-public, opposite-dir, shared-vault, and 8th shared-PropAMM cycle!"
         );
         assert_eq!(
-            sel3.merged_quote_dependencies.pinned_venue_versions,
+            sel7.merged_quote_dependencies.pinned_venue_versions,
             BTreeMap::from([("venue-p".to_string(), 7)])
         );
         assert_eq!(
-            sel3.merged_quote_dependencies.shared_state_versions,
-            BTreeMap::from([(addr(0x61), 10), (addr(0x62), 20), (addr(0x63), 0)])
+            sel7.merged_quote_dependencies.shared_state_versions,
+            BTreeMap::from([
+                (addr(0x61), 10),
+                (addr(0x62), 20),
+                (addr(0x63), 0),
+                (addr(0x64), 40),
+                (addr(0x65), 50),
+                (addr(0x66), 60),
+                (addr(0x67), 70),
+            ])
+        );
+
+        // Adding an 8th disjoint non-PropAMM cycle fills up to `MAX_PACKED_DISJOINT_CYCLES = 8`!
+        let sel8 = select_disjoint_weth_cycles_for_packing(
+            &cfg,
+            &[
+                c1.clone(),
+                c2.clone(),
+                c3.clone(),
+                c4.clone(),
+                c5.clone(),
+                c6.clone(),
+                c7.clone(),
+                c8_over_prop_cap,
+                c8_disjoint,
+            ],
+        )
+        .expect("8-cycle pack (7 shared PropAMM + 1 disjoint) must succeed");
+        assert_eq!(
+            sel8.selected.iter().map(|c| c.cycle_index).collect::<Vec<_>>(),
+            vec![0, 4, 5, 6, 7, 8, 9, 11]
         );
 
         // 3. Cumulative shared flashloan borrow cap:
@@ -3921,20 +4511,378 @@ mod tests {
         // 4. Gate 2 worst-case gas survival guard rejects unsafe pack at high base fee!
         let high_bf_eval = PackedSimulationEvaluation {
             packed_gross_weth: U256::from(125_000_000_000_000_000u128),
-            packed_billed_tx_gas: 480_000,
-            packed_pre_refund_inner_gas: Some(450_000),
+            packed_billed_tx_gas: 1_100_000,
+            packed_pre_refund_inner_gas: Some(1_050_000),
             packed_calldata_zero_bytes: 120,
             packed_calldata_nonzero_bytes: 360,
             packed_coinbase_bid_wei: U256::from(90_000_000_000_000_000u128),
             packed_expected_net_wei: U256::from(10_000_000_000_000_000u128),
             primary_single_bid_wei: U256::from(30_000_000_000_000_000u128),
             primary_single_net_wei: U256::from(5_000_000_000_000_000u128),
-            next_base_fee_wei: U256::from(200_000_000_000u64), // 200 gwei -> primary 0.05 ETH cannot cover worst-case 3-cycle gas!
+            next_base_fee_wei: U256::from(200_000_000_000u64), // 200 gwei -> primary 0.05 ETH cannot cover worst-case 7-cycle gas!
             min_net_profit_wei: U256::from(1_000_000_000_000_000u64),
         };
         assert!(
-            evaluate_packed_pareto_and_survival(&sel3, &high_bf_eval).is_none(),
+            evaluate_packed_pareto_and_survival(&sel7, &high_bf_eval).is_none(),
             "Gate 2 MUST reject unsafe packed bundle when primary cannot survive worst-case packed gas"
         );
+    }
+
+    #[test]
+    fn r001_maker_bucket_seat_selection_protects_goliath_7_pools_elzorro_and_wilbrr_goliath_against_zero_rel_spam() {
+        use crate::closure::{
+            select_r3a_seats, R3aFilterReason, R3aSeatCandidateInput, R3aSeatSelectionConfig,
+        };
+
+        // Maker bit assignments:
+        // bit 0: FakeZero (0% landing reliability -> 0 bps)
+        // bit 1: Goliath  (90% landing reliability -> 9000 bps) -> top1 pure single maker!
+        // bit 2: ElZorro  (75% landing reliability -> 7500 bps) -> Bucket B!
+        // bit 3: Metric   (80% landing reliability -> 8000 bps) -> Bucket B!
+        // bit 4: Wilbrr   (omitted from slice -> defaults to 5000 bps) -> Bucket B & cross Bucket C!
+        const MASK_FAKE: u32 = 1 << 0;
+        const MASK_GOLIATH: u32 = 1 << 1;
+        const MASK_ELZORRO: u32 = 1 << 2;
+        const MASK_METRIC: u32 = 1 << 3;
+        const MASK_WILBRR: u32 = 1 << 4;
+
+        let reliability_bps: Vec<u16> = vec![0, 9_000, 7_500, 8_000]; // bit 4 missing -> 5000 bps default
+
+        let mut edges = Vec::new();
+        let mut edge_maker_mask: HashMap<String, u32> = HashMap::new();
+        let mut quotes: HashMap<String, (U256, U256)> = HashMap::new();
+        let mut ranked: Vec<RankedCycleCandidate> = Vec::new();
+        let mut next_rank = 1usize;
+
+        let mut add_edge = |eid: &str, inst: &str, tin: Address, tout: Address, mask: u32| {
+            edges.push(mk_edge(eid, inst, tin, tout, vec![inst], vec![inst], None));
+            if mask != 0 {
+                edge_maker_mask.insert(eid.to_string(), mask);
+            }
+            quotes.insert(
+                eid.to_string(),
+                (U256::from(1_000_000u64), U256::from(1_050_000u64)),
+            );
+        };
+
+        // Shared maker edges
+        add_edge("e_fake_leg", "maker_fake", weth(), usdc(), MASK_FAKE);
+        add_edge("e_goliath_leg", "maker_goliath", weth(), usdc(), MASK_GOLIATH);
+        add_edge("e_elzorro_leg", "maker_elzorro", weth(), usdc(), MASK_ELZORRO);
+        add_edge("e_metric_leg", "maker_metric", weth(), usdc(), MASK_METRIC);
+        add_edge("e_wilbrr_leg", "maker_wilbrr", usdc(), weth(), MASK_WILBRR);
+
+        // 1) 20 inflated 0%-reliability FakeZero cycles topping raw spread_bps (5000..4810 bps)!
+        //    Include both 2-hop AND 3-hop FakeZero cycles to ensure closure's 3-hop floor cannot
+        //    pull 0%-reliability cycles ahead of Bucket A/B/C!
+        for i in 0..20usize {
+            let pub_eid = format!("e_pub_fake_{i}");
+            let pub_pool = format!("pool_fake_{i}");
+            add_edge(&pub_eid, &pub_pool, usdc(), weth(), 0);
+            let eids = if i < 14 {
+                vec!["e_fake_leg".to_string(), pub_eid]
+            } else {
+                let mid_eid = format!("e_pub_fake_mid_{i}");
+                let mid_pool = format!("pool_fake_mid_{i}");
+                add_edge(&mid_eid, &mid_pool, usdc(), token_x(), 0);
+                vec!["e_fake_leg".to_string(), mid_eid, pub_eid]
+            };
+            ranked.push(RankedCycleCandidate {
+                hops: eids.len(),
+                hop_bucket: hop_bucket_index(eids.len()),
+                edge_ids: eids,
+                spread_num: BigUint::from(150u32),
+                spread_den: BigUint::from(100u32),
+                spread_bps: 5_000.0 - (i as f64) * 10.0,
+                in_bucket_rank: i + 1,
+                merged_rank: next_rank,
+            });
+            next_rank += 1;
+        }
+
+        // 2) Pure Goliath (top1_mask) across 7 distinct USDC/USDT/WBTC V3/V4/V2 public pools
+        //    (plus 3 extra 3-hop Goliath routes reusing `pub_goliath_0` to verify Pass A1 picks
+        //    ALL 7 disjoint public pools before overlapping 3-hops!).
+        let goliath_pools = [
+            "univ3_usdc_500",
+            "univ3_usdt_500",
+            "univ4_usdc_100",
+            "univ4_usdt_500",
+            "univ2_usdc_3000",
+            "univ3_wbtc_3000",
+            "curve_usdt_3pool",
+        ];
+        for (i, pool) in goliath_pools.iter().enumerate() {
+            let pub_eid = format!("e_pub_gol_{i}");
+            add_edge(&pub_eid, pool, usdc(), weth(), 0);
+            ranked.push(RankedCycleCandidate {
+                edge_ids: vec!["e_goliath_leg".to_string(), pub_eid],
+                spread_num: BigUint::from(104u32),
+                spread_den: BigUint::from(100u32),
+                spread_bps: 260.0 - (i as f64) * 5.0, // ev = 234..207 bps
+                hops: 2,
+                hop_bucket: 0,
+                in_bucket_rank: 21 + i,
+                merged_rank: next_rank,
+            });
+            next_rank += 1;
+        }
+        // Higher-spread overlapping 3-hop Goliath routes reusing `univ3_usdc_500`
+        for i in 0..3usize {
+            let extra_eid = format!("e_pub_gol_overlap_{i}");
+            add_edge(&extra_eid, &format!("overlap_pool_{i}"), token_x(), weth(), 0);
+            ranked.push(RankedCycleCandidate {
+                edge_ids: vec![
+                    "e_goliath_leg".to_string(),
+                    "e_pub_gol_0".to_string(),
+                    extra_eid,
+                ],
+                spread_num: BigUint::from(104u32),
+                spread_den: BigUint::from(100u32),
+                spread_bps: 258.0 - (i as f64), // ev ~232 bps (higher than pools 1..6!)
+                hops: 3,
+                hop_bucket: 1,
+                in_bucket_rank: 10 + i,
+                merged_rank: next_rank,
+            });
+            next_rank += 1;
+        }
+
+        // 3) Bucket B: 10 pure Metric cycles (higher EV) + pure ElZorro `1713` (lower EV)
+        //    Pass B1 must guarantee pure ElZorro `1713` still enters Bucket B even with 10 Metric cycles!
+        for i in 0..10usize {
+            let pub_eid = format!("e_pub_metric_{i}");
+            add_edge(&pub_eid, &format!("metric_pub_{i}"), usdc(), weth(), 0);
+            ranked.push(RankedCycleCandidate {
+                edge_ids: vec!["e_metric_leg".to_string(), pub_eid],
+                spread_num: BigUint::from(103u32),
+                spread_den: BigUint::from(100u32),
+                spread_bps: 220.0 - (i as f64) * 2.0, // ev = 176..161.6 bps
+                hops: 2,
+                hop_bucket: 0,
+                in_bucket_rank: 30 + i,
+                merged_rank: next_rank,
+            });
+            next_rank += 1;
+        }
+        add_edge("e_pub_elzorro_1713", "elzorro_pub_1713", usdc(), weth(), 0);
+        ranked.push(RankedCycleCandidate {
+            edge_ids: vec!["e_elzorro_leg".to_string(), "e_pub_elzorro_1713".to_string()],
+            spread_num: BigUint::from(102u32),
+            spread_den: BigUint::from(100u32),
+            spread_bps: 180.0, // ev = 135 bps (< all 10 Metric cycles!)
+            hops: 2,
+            hop_bucket: 0,
+            in_bucket_rank: 45,
+            merged_rank: next_rank,
+        });
+        next_rank += 1;
+
+        // 4) Bucket C: cross-maker `7297 Wilbrr + Goliath` (`mask = WILBRR | GOLIATH`, w = 0.5 * 0.9 = 0.45)
+        //    plus 4 pure-public cycles (`mask = 0`, w = 1.0).
+        ranked.push(RankedCycleCandidate {
+            edge_ids: vec!["e_goliath_leg".to_string(), "e_wilbrr_leg".to_string()],
+            spread_num: BigUint::from(105u32),
+            spread_den: BigUint::from(100u32),
+            spread_bps: 400.0, // ev = 400 * 0.45 = 180 bps!
+            hops: 2,
+            hop_bucket: 0,
+            in_bucket_rank: 46,
+            merged_rank: next_rank,
+        });
+        next_rank += 1;
+        for i in 0..4usize {
+            let a_eid = format!("e_pure_pub_a_{i}");
+            let b_eid = format!("e_pure_pub_b_{i}");
+            add_edge(&a_eid, &format!("pure_pub_a_{i}"), weth(), usdc(), 0);
+            add_edge(&b_eid, &format!("pure_pub_b_{i}"), usdc(), weth(), 0);
+            ranked.push(RankedCycleCandidate {
+                edge_ids: vec![a_eid, b_eid],
+                spread_num: BigUint::from(101u32),
+                spread_den: BigUint::from(100u32),
+                spread_bps: 90.0 - (i as f64) * 5.0,
+                hops: 2,
+                hop_bucket: 0,
+                in_bucket_rank: 50 + i,
+                merged_rank: next_rank,
+            });
+            next_rank += 1;
+        }
+
+        let index = EdgeTopologyIndex::from_records(edges);
+        let marks = BTreeMap::from([(weth(), TokenMarkRate::one())]);
+        let prep_input = R3aSeatPrepInput {
+            ranked_candidates: &ranked,
+            pre_filter_reasons: &[],
+            index: &index,
+            active_quotes: &quotes,
+            base_quotes: &HashMap::new(),
+            token_marks: &marks,
+            weth_address: weth(),
+            disabled_edge_ids: &BTreeSet::new(),
+            rejected_pool_instance_keys: &HashSet::new(),
+            touched_instance_keys: &HashSet::new(),
+            incumbent_route_edge_ids: None,
+            max_cycles: 28,
+            distinct_scan_cap: 112,
+            multi_cycle_packing_enabled: true,
+            requested_fine_top_k: None,
+        };
+
+        // Regression check: `None` matches legacy `prepare_r3a_seat_selection` bit-for-bit!
+        let legacy = prepare_r3a_seat_selection(&prep_input);
+        let none_bucket = prepare_r3a_seat_selection_with_maker_buckets(&prep_input, None);
+        assert_eq!(legacy, none_bucket);
+
+        // Maker-bucketed prep fed straight into `closure::select_r3a_seats` + `post_process_r3a_seats`!
+        let maker_cfg = MakerBucketSeatConfig {
+            edge_maker_mask: &edge_maker_mask,
+            maker_reliability_bps: &reliability_bps,
+        };
+        let prep = prepare_r3a_seat_selection_with_maker_buckets(&prep_input, Some(&maker_cfg));
+        assert_eq!(prep.post_dedup_distinct_count, ranked.len());
+
+        let to_closure_reason = |r: SeatFilterReason| match r {
+            SeatFilterReason::ScanCap => R3aFilterReason::ScanCap,
+            SeatFilterReason::DuplicatePoolSet => R3aFilterReason::DuplicatePoolSet,
+            SeatFilterReason::RejectCachePool => R3aFilterReason::RejectCachePool,
+            SeatFilterReason::RejectCacheOverlayWatermark => {
+                R3aFilterReason::RejectCacheOverlayWatermark
+            }
+            SeatFilterReason::RejectCacheRoute => R3aFilterReason::RejectCacheRoute,
+            SeatFilterReason::SeatCap => R3aFilterReason::SeatCap,
+            SeatFilterReason::DeadlineExpired => R3aFilterReason::DeadlineExpired,
+        };
+        let from_closure_reason = |r: R3aFilterReason| match r {
+            R3aFilterReason::ScanCap => SeatFilterReason::ScanCap,
+            R3aFilterReason::DuplicatePoolSet => SeatFilterReason::DuplicatePoolSet,
+            R3aFilterReason::RejectCachePool => SeatFilterReason::RejectCachePool,
+            R3aFilterReason::RejectCacheOverlayWatermark => {
+                SeatFilterReason::RejectCacheOverlayWatermark
+            }
+            R3aFilterReason::RejectCacheRoute => SeatFilterReason::RejectCacheRoute,
+            R3aFilterReason::SeatCap => SeatFilterReason::SeatCap,
+            R3aFilterReason::DeadlineExpired => SeatFilterReason::DeadlineExpired,
+        };
+
+        let seat_inputs: Vec<R3aSeatCandidateInput> = prep
+            .candidates
+            .iter()
+            .map(|c| R3aSeatCandidateInput {
+                edge_ids: c.edge_ids.clone(),
+                pool_set_key: c.pool_set_key.clone(),
+                spread_bps: c.spread_bps,
+                capacity_weth: BigUint::from(0u32),
+                pre_filter_reason: c.pre_filter_reason.map(to_closure_reason),
+            })
+            .collect();
+        let seat_out = select_r3a_seats(
+            &seat_inputs,
+            &R3aSeatSelectionConfig {
+                max_cycles: prep.max_cycles,
+                distinct_scan_cap: prep.distinct_scan_cap,
+                has_capacity: false,
+                incumbent_route_keys: prep.incumbent_route_keys.clone(),
+                synthesized_incumbent: None,
+            },
+        );
+        assert_eq!(seat_out.distinct_pool_count, ranked.len());
+        assert_eq!(seat_out.selected_indices.len(), 28);
+
+        let mapped_reasons: Vec<Option<SeatFilterReason>> = seat_out
+            .filter_reasons
+            .iter()
+            .map(|r| r.map(from_closure_reason))
+            .collect();
+        let finalized = post_process_r3a_seats(&prep, &seat_out.selected_indices, &mapped_reasons);
+        assert_eq!(finalized.selected_seats.len(), 28);
+
+        // 1) ALL 7 distinct pure-Goliath public pools MUST be admitted in Bucket A (first 7 seats)!
+        for (i, pool) in goliath_pools.iter().enumerate() {
+            let found = finalized.selected_seats.iter().any(|s| {
+                s.edge_ids == vec!["e_goliath_leg".to_string(), format!("e_pub_gol_{i}")]
+            });
+            assert!(found, "pure Goliath public pool {pool} (#{i}) MUST enter 28 seats!");
+        }
+        // First 7 seats are all 7 distinct Goliath public pools (Pass A1 ahead of overlapping 3-hops!).
+        for i in 0..7usize {
+            assert_eq!(finalized.selected_seats[i].edge_ids.len(), 2);
+            assert_eq!(finalized.selected_seats[i].edge_ids[0], "e_goliath_leg");
+        }
+
+        // 2) Pure ElZorro `1713` (Bucket B) MUST enter 28 seats!
+        assert!(
+            finalized.selected_seats.iter().any(|s| {
+                s.edge_ids
+                    == vec![
+                        "e_elzorro_leg".to_string(),
+                        "e_pub_elzorro_1713".to_string(),
+                    ]
+            }),
+            "pure ElZorro 1713 MUST enter 28 seats via Bucket B!"
+        );
+
+        // 3) Cross-maker `7297 Wilbrr + Goliath` (Bucket C) MUST enter 28 seats!
+        assert!(
+            finalized.selected_seats.iter().any(|s| {
+                s.edge_ids
+                    == vec!["e_goliath_leg".to_string(), "e_wilbrr_leg".to_string()]
+            }),
+            "cross-maker 7297 Wilbrr + Goliath MUST enter 28 seats via Bucket C!"
+        );
+
+        // 4) ZERO 0%-reliability FakeZero cycles may displace positive-EV seats!
+        //    We have 7+3=10 Goliath + 10 Metric + 1 ElZorro + 1 Wilbrr+Goliath + 4 pure public = 26 positive-EV,
+        //    so at most 2 lossless-backfill seats (seats #26..#27) may be FakeZero, NEVER earlier!
+        let fake_count = finalized
+            .selected_seats
+            .iter()
+            .filter(|s| s.edge_ids.iter().any(|e| e == "e_fake_leg"))
+            .count();
+        assert_eq!(
+            fake_count, 2,
+            "all 26 positive-EV cycles must win before 2 lossless-backfill FakeZero seats fill 28!"
+        );
+
+        // 5) Seat #1 incumbent (`P0-B7`) strictly preserved under maker bucketing (both surviving
+        //    AND synthesized incumbent)!
+        let inc_edges = vec!["e_pub_elzorro_1713".to_string(), "e_elzorro_leg".to_string()]; // rotated
+        let prep_inc = prepare_r3a_seat_selection_with_maker_buckets(
+            &R3aSeatPrepInput {
+                incumbent_route_edge_ids: Some(&inc_edges),
+                ..prep_input
+            },
+            Some(&maker_cfg),
+        );
+        let inc_inputs: Vec<R3aSeatCandidateInput> = prep_inc
+            .candidates
+            .iter()
+            .map(|c| R3aSeatCandidateInput {
+                edge_ids: c.edge_ids.clone(),
+                pool_set_key: c.pool_set_key.clone(),
+                spread_bps: c.spread_bps,
+                capacity_weth: BigUint::from(0u32),
+                pre_filter_reason: c.pre_filter_reason.map(to_closure_reason),
+            })
+            .collect();
+        let inc_out = select_r3a_seats(
+            &inc_inputs,
+            &R3aSeatSelectionConfig {
+                max_cycles: prep_inc.max_cycles,
+                distinct_scan_cap: prep_inc.distinct_scan_cap,
+                has_capacity: false,
+                incumbent_route_keys: prep_inc.incumbent_route_keys.clone(),
+                synthesized_incumbent: None,
+            },
+        );
+        let inc_mapped: Vec<Option<SeatFilterReason>> = inc_out
+            .filter_reasons
+            .iter()
+            .map(|r| r.map(from_closure_reason))
+            .collect();
+        let inc_fin = post_process_r3a_seats(&prep_inc, &inc_out.selected_indices, &inc_mapped);
+        assert_eq!(inc_fin.selected_seats.len(), 28);
+        assert!(inc_fin.prior_incumbent_reevaluated);
+        assert_eq!(inc_fin.incumbent_seat_index, Some(0));
     }
 }

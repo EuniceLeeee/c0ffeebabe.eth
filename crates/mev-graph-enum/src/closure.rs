@@ -16083,8 +16083,9 @@ pub fn select_r3a_seats_with_pure_hop_floors_and_pool_caps(
     let mut distinct: Vec<(i32, &R3aSeatCandidateInput)> =
         Vec::with_capacity(candidates.len().min(scan_cap).saturating_add(1));
 
+    let mut pre_seat_capped_distinct = 0usize;
     for (cand_idx, cand) in candidates.iter().enumerate() {
-        if distinct.len() >= scan_cap {
+        if distinct.len().saturating_add(pre_seat_capped_distinct) >= scan_cap {
             filter_reasons[cand_idx] = Some(R3aFilterReason::ScanCap);
             continue;
         }
@@ -16100,12 +16101,15 @@ pub fn select_r3a_seats_with_pure_hop_floors_and_pool_caps(
             continue;
         }
         if let Some(pre_reason) = cand.pre_filter_reason {
+            if pre_reason == R3aFilterReason::SeatCap {
+                pre_seat_capped_distinct += 1;
+            }
             filter_reasons[cand_idx] = Some(pre_reason);
             continue;
         }
         distinct.push((cand_idx as i32, cand));
     }
-    let distinct_pool_count = distinct.len();
+    let distinct_pool_count = distinct.len().saturating_add(pre_seat_capped_distinct);
 
     // Prepend synthesized incumbent if supplied and its canonical route key is not already present
     // (`victim-evaluator.ts:L3007-L3019`).
@@ -22352,5 +22356,203 @@ mod tests {
             vec![e_usdc_usdt, e_usdt_dai, e_dai_usdc],
             "non-WETH cycle must rotate deterministically to smallest funded token ID (USDC=0)"
         );
+    }
+
+    #[test]
+    fn select_r3a_seats_preserves_maker_bucketed_order_and_synthesized_incumbent() {
+        use crate::econ_rules::{
+            hop_bucket_index, prepare_r3a_seat_selection_with_maker_buckets, EdgeTopologyIndex,
+            EdgeTopologyRecord, MakerBucketSeatConfig, R3aSeatPrepInput, RankedCycleCandidate,
+            SeatFilterReason, TokenMarkRate,
+        };
+        use alloy_primitives::{Address, U256};
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let weth = Address::repeat_byte(0x01);
+        let usdc = Address::repeat_byte(0x02);
+        let mut edges = Vec::new();
+        let mut edge_maker_mask = HashMap::new();
+        let mut quotes = HashMap::new();
+
+        let mut add_e = |id: &str, inst: &str, tin: Address, tout: Address, mask: u32| {
+            edges.push(EdgeTopologyRecord {
+                edge_id: id.to_string(),
+                instance_key: inst.to_string(),
+                token_in: tin,
+                token_out: tout,
+                resources: vec![inst.to_string()],
+                conflict_resources: vec![inst.to_string()],
+                depth_score: None,
+                leaves_standing_position: false,
+                conversion: true,
+            });
+            if mask != 0 {
+                edge_maker_mask.insert(id.to_string(), mask);
+            }
+            quotes.insert(
+                id.to_string(),
+                (U256::from(1_000_000u64), U256::from(1_020_000u64)),
+            );
+        };
+
+        // bit 0 = FakeZero (0 bps), bit 1 = Goliath (9000 bps), bit 2 = ElZorro (7000 bps), bit 3 = Wilbrr (5000 bps)
+        add_e("fake", "m_fake", weth, usdc, 1 << 0);
+        add_e("goliath", "m_goliath", weth, usdc, 1 << 1);
+        add_e("elzorro", "m_elzorro", weth, usdc, 1 << 2);
+        add_e("wilbrr", "m_wilbrr", usdc, weth, 1 << 3);
+
+        let mut ranked = Vec::new();
+        let mut r = 1usize;
+        for i in 0..20usize {
+            let p = format!("p_fake_{i}");
+            add_e(&p, &p, usdc, weth, 0);
+            ranked.push(RankedCycleCandidate {
+                edge_ids: vec!["fake".into(), p],
+                spread_num: BigUint::from(120u32),
+                spread_den: BigUint::from(100u32),
+                spread_bps: 3_000.0 - i as f64,
+                hops: 2,
+                hop_bucket: hop_bucket_index(2),
+                in_bucket_rank: i + 1,
+                merged_rank: r,
+            });
+            r += 1;
+        }
+        // 7 pure Goliath cycles (exceeds MAX_2HOP_NOVEL_UNWIND_SEATS_PER_POOL = 6 if closure were allowed to cap them!)
+        for i in 0..7usize {
+            let p = format!("p_gol_{i}");
+            add_e(&p, &p, usdc, weth, 0);
+            ranked.push(RankedCycleCandidate {
+                edge_ids: vec!["goliath".into(), p],
+                spread_num: BigUint::from(103u32),
+                spread_den: BigUint::from(100u32),
+                spread_bps: 200.0 - i as f64,
+                hops: 2,
+                hop_bucket: 0,
+                in_bucket_rank: 21 + i,
+                merged_rank: r,
+            });
+            r += 1;
+        }
+        add_e("p_ez", "p_ez", usdc, weth, 0);
+        ranked.push(RankedCycleCandidate {
+            edge_ids: vec!["elzorro".into(), "p_ez".into()],
+            spread_num: BigUint::from(102u32),
+            spread_den: BigUint::from(100u32),
+            spread_bps: 160.0,
+            hops: 2,
+            hop_bucket: 0,
+            in_bucket_rank: 28,
+            merged_rank: r,
+        });
+        r += 1;
+        ranked.push(RankedCycleCandidate {
+            edge_ids: vec!["goliath".into(), "wilbrr".into()],
+            spread_num: BigUint::from(104u32),
+            spread_den: BigUint::from(100u32),
+            spread_bps: 350.0,
+            hops: 2,
+            hop_bucket: 0,
+            in_bucket_rank: 29,
+            merged_rank: r,
+        });
+
+        // Absent incumbent route to test synthesized Seat #1 (`-1`) alongside 27 bucketed seats!
+        add_e("p_inc", "p_inc", usdc, weth, 0);
+        let synth_inc_edges = vec!["elzorro".to_string(), "p_inc".to_string()];
+
+        let index = EdgeTopologyIndex::from_records(edges);
+        let marks = BTreeMap::from([(weth, TokenMarkRate::one())]);
+        let rel = [0u16, 9_000, 7_000, 5_000];
+        let cfg_maker = MakerBucketSeatConfig {
+            edge_maker_mask: &edge_maker_mask,
+            maker_reliability_bps: &rel,
+        };
+        let prep = prepare_r3a_seat_selection_with_maker_buckets(
+            &R3aSeatPrepInput {
+                ranked_candidates: &ranked,
+                pre_filter_reasons: &[],
+                index: &index,
+                active_quotes: &quotes,
+                base_quotes: &HashMap::new(),
+                token_marks: &marks,
+                weth_address: weth,
+                disabled_edge_ids: &BTreeSet::new(),
+                rejected_pool_instance_keys: &HashSet::new(),
+                touched_instance_keys: &HashSet::new(),
+                incumbent_route_edge_ids: Some(&synth_inc_edges),
+                max_cycles: 28,
+                distinct_scan_cap: 112,
+                multi_cycle_packing_enabled: true,
+                requested_fine_top_k: None,
+            },
+            Some(&cfg_maker),
+        );
+        assert!(prep.synthesized_incumbent.is_some());
+
+        let to_r = |r: SeatFilterReason| match r {
+            SeatFilterReason::ScanCap => R3aFilterReason::ScanCap,
+            SeatFilterReason::DuplicatePoolSet => R3aFilterReason::DuplicatePoolSet,
+            SeatFilterReason::RejectCachePool => R3aFilterReason::RejectCachePool,
+            SeatFilterReason::RejectCacheOverlayWatermark => {
+                R3aFilterReason::RejectCacheOverlayWatermark
+            }
+            SeatFilterReason::RejectCacheRoute => R3aFilterReason::RejectCacheRoute,
+            SeatFilterReason::SeatCap => R3aFilterReason::SeatCap,
+            SeatFilterReason::DeadlineExpired => R3aFilterReason::DeadlineExpired,
+        };
+        let inputs: Vec<R3aSeatCandidateInput> = prep
+            .candidates
+            .iter()
+            .map(|c| R3aSeatCandidateInput {
+                edge_ids: c.edge_ids.clone(),
+                pool_set_key: c.pool_set_key.clone(),
+                spread_bps: c.spread_bps,
+                capacity_weth: BigUint::from(0u32),
+                pre_filter_reason: c.pre_filter_reason.map(to_r),
+            })
+            .collect();
+        let synth = prep.synthesized_incumbent.as_ref().map(|c| R3aSeatCandidateInput {
+            edge_ids: c.edge_ids.clone(),
+            pool_set_key: c.pool_set_key.clone(),
+            spread_bps: c.spread_bps,
+            capacity_weth: BigUint::from(0u32),
+            pre_filter_reason: None,
+        });
+
+        let out = select_r3a_seats(
+            &inputs,
+            &R3aSeatSelectionConfig {
+                max_cycles: 28,
+                distinct_scan_cap: 112,
+                has_capacity: false,
+                incumbent_route_keys: prep.incumbent_route_keys.clone(),
+                synthesized_incumbent: synth,
+            },
+        );
+        assert_eq!(out.distinct_pool_count, ranked.len());
+        assert_eq!(out.selected_indices.len(), 28);
+        assert_eq!(out.selected_indices[0], -1, "synthesized incumbent MUST be Seat #1");
+
+        // All 7 Goliath pools, pure ElZorro, and Wilbrr + Goliath must appear immediately after Seat #1!
+        let selected_edges: Vec<&Vec<String>> = out
+            .selected_indices
+            .iter()
+            .filter_map(|&idx| (idx >= 0).then(|| &prep.candidates[idx as usize].edge_ids))
+            .collect();
+        for i in 0..7usize {
+            assert!(
+                selected_edges
+                    .iter()
+                    .any(|e| **e == vec!["goliath".to_string(), format!("p_gol_{i}")]),
+                "all 7 Goliath pools (including 7th past MAX_2HOP_NOVEL_UNWIND_SEATS_PER_POOL=6) MUST survive select_r3a_seats!"
+            );
+        }
+        assert!(selected_edges
+            .iter()
+            .any(|e| **e == vec!["elzorro".to_string(), "p_ez".to_string()]));
+        assert!(selected_edges
+            .iter()
+            .any(|e| **e == vec!["goliath".to_string(), "wilbrr".to_string()]));
     }
 }

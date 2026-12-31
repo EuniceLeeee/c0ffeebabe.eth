@@ -50,11 +50,11 @@ use crate::settlement::u256_to_bigint;
 /// Default minimum unchunked primary gross profit required before probing (`50 µETH`).
 pub const DEFAULT_BLACKBOX_CHUNK_MIN_GROSS_WEI: u128 = 50_000_000_000_000;
 
-/// Default maximum chunk count (`16`).
+/// Default maximum chunk count (`32`).
 pub const DEFAULT_BLACKBOX_CHUNK_MAX_CHUNKS: usize = MAX_BLACKBOX_CHUNKS;
 
-/// Default maximum gas ceiling for a chunked cycle execution (`1.2M` gas).
-pub const DEFAULT_BLACKBOX_CHUNK_MAX_GAS: u64 = 1_200_000;
+/// Default maximum gas ceiling for a chunked cycle execution (`2.6M` gas).
+pub const DEFAULT_BLACKBOX_CHUNK_MAX_GAS: u64 = 2_600_000;
 
 /// Default minimum strict net-profit improvement over single-call execution (`5 µETH`).
 pub const DEFAULT_BLACKBOX_CHUNK_MIN_IMPROVEMENT_WEI: u128 = 5_000_000_000_000;
@@ -261,7 +261,7 @@ fn mode_to_tag(mode: ChunkCompileMode) -> u8 {
 /// Runs the 100% black-box two-stage non-additivity detector and multi-chunk optimizer.
 ///
 /// - **Pre-gate**: returns `Ok(None)` with `0` probes unless
-///   `cfg.enabled && single_gross_wei >= cfg.min_primary_gross_wei && (2..=3).contains(&edge_ids.len())`.
+///   `cfg.enabled && single_gross_wei >= cfg.min_primary_gross_wei && (2..=4).contains(&edge_ids.len())`.
 /// - **Stage 1**: tests each leg at `N = 2` with `total = A*` and (if needed) `total = 2 * A*`.
 ///   Normal integral AMMs exit immediately with `Ok(None)` (`0` false positives).
 /// - **Stage 2**: on any triggered leg, searches `(chunk_count, total_amount_in)` across
@@ -284,7 +284,7 @@ where
     if input.single_gross_wei < cfg.min_primary_gross_wei {
         return Ok(None);
     }
-    if !(2..=3).contains(&input.edge_ids.len()) {
+    if !(2..=4).contains(&input.edge_ids.len()) {
         return Ok(None);
     }
     if input.single_optimal_amount_in.is_zero() {
@@ -303,7 +303,7 @@ where
         input.profit_tail_edge_id.as_deref(),
     )?;
     let leg_count = extracted.legs.len();
-    if !(2..=3).contains(&leg_count) {
+    if !(2..=4).contains(&leg_count) {
         return Ok(None);
     }
 
@@ -569,7 +569,6 @@ where
                 .as_ref()
                 .is_some_and(|p| p.is_valid_within_gas(cfg.max_total_gas) && p.net_wei > prev_best_net);
             if !improved {
-                t_hit_upper_wall = false;
                 break;
             }
         }
@@ -595,11 +594,11 @@ where
         }
     }
 
-    let t_anchor = best_t_at_mid.map_or(a_star, |(t, _)| t);
+    let t_anchor_mid = best_t_at_mid.map_or(a_star, |(t, _)| t);
 
-    // Phase 2B: Sweep chunk count `N` across coarse frontier `[4, 6, 8, 12, 16]` around `t_anchor`.
+    // Phase 2B: Sweep chunk count `N` across coarse frontier `[4, 6, 8, 12, 16, 20, 24, 32]`.
     let mut best_n = n_mid;
-    let mut best_t = t_anchor;
+    let mut best_t = t_anchor_mid;
     let mut best_stage2_net = best_t_at_mid.map_or(i128::MIN, |(_, n)| n);
 
     let update_stage2_best = |best_n_ref: &mut usize,
@@ -620,31 +619,45 @@ where
         false
     };
 
-    // Sweep upward (`12`, `16`) with early stop once net profit drops or gas exceeds ceiling.
-    for &n_up in &[12usize, 16] {
+    // Sweep upward (`12`, `16`, `20`, `24`, `32`) testing BOTH fixed volume `t_anchor` AND
+    // proportionally scaled volume `clamp_amount(t_anchor * n_up / prev_best_n_or_mid, cap)` at
+    // every ladder step (even when `n_mid = 8` flattened before `4 * A*`, quadratic-reset pools
+    // frequently surge when `N` and `T` scale together across `16..=32`), dynamically advancing
+    // `(t_anchor, prev_best_n)` while preserving gas ceiling and net-profit-drop early stop.
+    let mut t_anchor = t_anchor_mid;
+    let mut prev_best_n = n_mid;
+    for &n_up in &[12usize, 16, 20, 24, 32] {
         if n_up <= n_mid || n_up > effective_max_chunks {
             continue;
         }
-        let ev_fixed = eval_point(target_leg_idx, n_up, t_anchor, active_mode, false)?;
+        let step_t_anchor = t_anchor;
+        let step_n_anchor = prev_best_n.max(1);
+        let ev_fixed = eval_point(target_leg_idx, n_up, step_t_anchor, active_mode, false)?;
         let improved_fixed = update_stage2_best(
             &mut best_n,
             &mut best_t,
             &mut best_stage2_net,
             n_up,
-            t_anchor,
+            step_t_anchor,
             &ev_fixed,
         );
 
-        // In per-call-cap-limited regimes where volume kept growing with chunks, also test
-        // proportional total volume `t_anchor * n_up / n_mid`.
+        let fixed_gas_over = ev_fixed
+            .as_ref()
+            .is_some_and(|p| p.sim.gas_used > cfg.max_total_gas);
+
         let mut improved_scaled = false;
-        if t_hit_upper_wall {
-            if let Some(t_scaled) = mul_div_u256(t_anchor, n_up as u64, n_mid as u64)
+        let mut scaled_gas_over = false;
+        if !fixed_gas_over {
+            if let Some(t_scaled) = mul_div_u256(step_t_anchor, n_up as u64, step_n_anchor as u64)
                 .map(|v| clamp_amount(v, input.max_total_amount_in))
             {
-                if t_scaled > t_anchor {
+                if t_scaled > step_t_anchor {
                     let ev_scaled =
                         eval_point(target_leg_idx, n_up, t_scaled, active_mode, false)?;
+                    scaled_gas_over = ev_scaled
+                        .as_ref()
+                        .is_some_and(|p| p.sim.gas_used > cfg.max_total_gas);
                     improved_scaled = update_stage2_best(
                         &mut best_n,
                         &mut best_t,
@@ -657,20 +670,22 @@ where
             }
         }
 
-        let gas_over = ev_fixed
-            .as_ref()
-            .is_some_and(|p| p.sim.gas_used > cfg.max_total_gas);
-        if gas_over || (!improved_fixed && !improved_scaled) {
+        if improved_fixed || improved_scaled {
+            t_anchor = best_t;
+            prev_best_n = best_n;
+        }
+
+        if fixed_gas_over || (scaled_gas_over && !improved_fixed) || (!improved_fixed && !improved_scaled) {
             break;
         }
     }
 
-    // Sweep downward (`6`, `4`) from `n_mid` with early stop once net profit falls.
+    // Sweep downward (`6`, `4`) from `n_mid` around `t_anchor_mid` with early stop once net profit falls.
     for &n_dn in &[6usize, 4] {
         if n_dn >= n_mid || n_dn < MIN_BLACKBOX_CHUNKS {
             continue;
         }
-        let ev_dn = eval_point(target_leg_idx, n_dn, t_anchor, active_mode, false)?;
+        let ev_dn = eval_point(target_leg_idx, n_dn, t_anchor_mid, active_mode, false)?;
         let improved = update_stage2_best(
             &mut best_n,
             &mut best_t,
@@ -838,7 +853,9 @@ pub fn simulate_chunked_calldata_on_revm(
     } else {
         None
     };
-    let gas_limit = ctx.gas_limit.max(2_000_000);
+    let gas_limit = ctx
+        .gas_limit
+        .max(DEFAULT_BLACKBOX_CHUNK_MAX_GAS.saturating_add(400_000));
 
     let req = WireMdbxR3aReq {
         chain_id: ctx.chain_id,
@@ -1253,7 +1270,7 @@ mod tests {
         .expect("quadratic per-call-reset pool MUST trigger chunking");
 
         assert_eq!(winner.chunk_leg_idx, 1);
-        assert!(winner.chunk_count >= 8 && winner.chunk_count <= 16);
+        assert!(winner.chunk_count >= 8 && winner.chunk_count <= MAX_BLACKBOX_CHUNKS);
         assert!(winner.gas_used <= cfg.max_total_gas);
         assert!(
             winner.net_profit_wei > winner.single_net_profit_wei * 3,
@@ -1336,5 +1353,116 @@ mod tests {
         assert_eq!(winner.chunk_leg_idx, 0);
         assert!(winner.chunk_count >= 4);
         assert!(winner.improvement_wei > 200_000_000_000_000);
+    }
+
+    #[test]
+    fn quadratic_reset_flattening_at_n8_scales_synchronously_past_16_within_2_6m_gas() {
+        let compiler = build_test_compiler();
+        let cfg = BlackBoxChunkConfig::default();
+        assert_eq!(cfg.max_chunks, 32);
+        assert_eq!(cfg.max_total_gas, 2_600_000);
+        let base_fee: u128 = 50_000_000; // 0.05 gwei
+
+        // Goliath-style quadratic-reset pool paired with a deep opposite public AMM:
+        // - At N=1:  b + c = 100e-6       -> T*(1)  = 1.00 W, G*(1)  = 100 uETH
+        // - At N=8:  b + c/8^0.6 = 31.6e-6 -> T*(8)  = 3.16 W (3*A*=3.0 beats 4*A*=4.0 -> t_hit_upper_wall=false!)
+        // - At N=16: b + c/16^0.6 = 22.2e-6 -> T*(16) = 4.51 W, G*(16) = 451 uETH, gas = 1.14M
+        // - At N=24: b + c/24^0.6 = 18.3e-6 -> T*(24) = 5.47 W, G*(24) = 547 uETH, gas = 1.62M
+        // - At N=32: b + c/32^0.6 = 16.0e-6 -> T*(32) = 6.25 W, G*(32) = 625 uETH, gas = 2.10M
+        let eval_goliath_sync = |leg_idx: usize, n: usize, total_weth: f64| -> (bool, u128, u64) {
+            let eff_n = if leg_idx == 1 { n as f64 } else { 1.0 };
+            let s = 200.0e-6;
+            let b = 4.0e-6;
+            let c = 96.0e-6;
+            let g = s * total_weth - (b + c / eff_n.powf(0.6)) * total_weth * total_weth;
+            let gas = 240_000 + ((n - 1) as u64) * 60_000;
+            if g > 0.0 {
+                (true, (g * 1e18) as u128, gas)
+            } else {
+                (false, 0, gas)
+            }
+        };
+
+        let (_, single_gross, single_gas) = eval_goliath_sync(1, 1, 1.0);
+        // Verify precondition: at N=8, 3*A* strictly beats 4*A* (so Phase 2A does NOT hit upper wall!).
+        let (_, g8_3x, gas8) = eval_goliath_sync(1, 8, 3.0);
+        let (_, g8_4x, _) = eval_goliath_sync(1, 8, 4.0);
+        assert!(
+            signed_net_profit_wei(g8_3x, gas8, base_fee)
+                > signed_net_profit_wei(g8_4x, gas8, base_fee),
+            "N=8 must peak near 3*A* so t_hit_upper_wall is false"
+        );
+
+        let a_star = U256::from(1_000_000_000_000_000_000u128);
+        let input = BlackBoxChunkProbeInput {
+            edge_ids: vec!["e0".to_string(), "e1".to_string()],
+            single_optimal_amount_in: a_star,
+            single_gross_wei: single_gross,
+            single_gas_used: single_gas,
+            base_fee_wei: base_fee,
+            profit_tail_edge_id: None,
+            max_total_amount_in: None,
+        };
+
+        let winner = optimize_blackbox_chunked_cycle(&cfg, &compiler, &input, |compiled| {
+            let amt_u128 = u128::try_from(&compiled.total_amount_in).unwrap_or(0);
+            let amt_weth = amt_u128 as f64 / 1e18;
+            let (ok, g, gas) =
+                eval_goliath_sync(compiled.chunk_leg_idx, compiled.chunk_count, amt_weth);
+            Ok(ChunkProbeSimResult {
+                ok,
+                gross_profit_wei: g,
+                gas_used: gas,
+                pre_refund_inner_gas_used: Some(gas),
+                pre_balance: U256::ZERO,
+                post_balance: U256::from(g),
+                evm_error: None,
+            })
+        })
+        .expect("probe ok")
+        .expect("must discover >16 chunk synchronized scaling winner");
+
+        assert_eq!(winner.chunk_leg_idx, 1);
+        assert!(
+            winner.chunk_count > 16 && winner.chunk_count <= 32,
+            "expected >16 chunks, got {}",
+            winner.chunk_count
+        );
+        assert!(
+            winner.total_amount_in > U256::from(4_000_000_000_000_000_000u128),
+            "synchronized scaling must grow total_amount_in past 4*A*, got {}",
+            winner.total_amount_in
+        );
+        assert!(
+            winner.gas_used > 1_200_000 && winner.gas_used <= 2_600_000,
+            "expected gas in (1.2M, 2.6M], got {}",
+            winner.gas_used
+        );
+
+        // Gas ceiling protection: capping `max_total_gas = 1_200_000` must early-stop <= 1_200_000.
+        let tight_cfg = BlackBoxChunkConfig {
+            max_total_gas: 1_200_000,
+            ..cfg
+        };
+        let capped_winner =
+            optimize_blackbox_chunked_cycle(&tight_cfg, &compiler, &input, |compiled| {
+                let amt_u128 = u128::try_from(&compiled.total_amount_in).unwrap_or(0);
+                let amt_weth = amt_u128 as f64 / 1e18;
+                let (ok, g, gas) =
+                    eval_goliath_sync(compiled.chunk_leg_idx, compiled.chunk_count, amt_weth);
+                Ok(ChunkProbeSimResult {
+                    ok,
+                    gross_profit_wei: g,
+                    gas_used: gas,
+                    pre_refund_inner_gas_used: Some(gas),
+                    pre_balance: U256::ZERO,
+                    post_balance: U256::from(g),
+                    evm_error: None,
+                })
+            })
+            .expect("tight probe ok")
+            .expect("tight winner");
+        assert!(capped_winner.gas_used <= 1_200_000);
+        assert!(winner.net_profit_wei > capped_winner.net_profit_wei);
     }
 }
