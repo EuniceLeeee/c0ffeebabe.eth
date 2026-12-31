@@ -11282,7 +11282,38 @@ fn recompile_unchunked_child_at_amount(
         .map(|(cd, _, _)| format!("0x{}", hex::encode(&cd)))
 }
 
-const BLACKBOX_CHUNK_TOP_K: usize = 4;
+const BLACKBOX_CHUNK_TOP_K: usize = 3;
+const BLACKBOX_CHUNK_WALL_BUDGET_MS: u64 = 15;
+
+fn group_est_profit_key(cands: &[SettlementCandidateInput], base_fee_wei: u128) -> (U256, U256) {
+    let base_fee = U256::from(base_fee_wei);
+    let mut max_est_net = U256::ZERO;
+    let mut max_gross = U256::ZERO;
+    for c in cands {
+        let est_net = c
+            .gross_profit_weth
+            .saturating_sub(U256::from(c.raw_swap_gas_used).saturating_mul(base_fee));
+        if est_net > max_est_net {
+            max_est_net = est_net;
+        }
+        if c.gross_profit_weth > max_gross {
+            max_gross = c.gross_profit_weth;
+        }
+    }
+    (max_est_net, max_gross)
+}
+
+fn group_est_ev_key(
+    mask: u32,
+    cands: &[SettlementCandidateInput],
+    base_fee_wei: u128,
+    frame_maker_ctx: &FrameMakerMaskContext,
+) -> (U512, U256, U256) {
+    let (max_est_net, max_gross) = group_est_profit_key(cands, base_fee_wei);
+    let p_bps = frame_maker_ctx.joint_slot0_prob_bps(mask);
+    let est_ev = U512::from(max_est_net).saturating_mul(U512::from(p_bps));
+    (est_ev, max_est_net, max_gross)
+}
 
 impl UnifiedOpportunityEvaluator {
     #[allow(clippy::too_many_arguments)]
@@ -11392,7 +11423,8 @@ impl UnifiedOpportunityEvaluator {
     /// `C15.2` + `R001` Cut 3: Runs the 100% black-box non-additivity probe & multi-chunk
     /// optimizer across ALL qualifying WETH single-cycle candidates (`(2..=4).contains(&len)` —
     /// NEVER excluding demoted or cross-maker groups!), sorted descending by estimated net profit
-    /// and deduplicated by pool set up to `BLACKBOX_CHUNK_TOP_K` (`4`).
+    /// and deduplicated by pool set up to `BLACKBOX_CHUNK_TOP_K` (`3`) within a strict
+    /// `BLACKBOX_CHUNK_WALL_BUDGET_MS` (`15 ms`) wall-clock budget via `clock.now_unix_ms()`.
     ///
     /// Whenever a candidate strictly improves post-gas net profit via multi-chunking, upgrades its
     /// `SettlementCandidateInput` IN-PLACE (`execute_calldata_hex`, `gross_profit_weth`,
@@ -11415,16 +11447,23 @@ impl UnifiedOpportunityEvaluator {
         let mut chunk_counts_by_ci: HashMap<u32, u8> = HashMap::new();
 
         let cfg = &self.config.blackbox_chunk_config;
+        let chunk_start_ms = clock.now_unix_ms();
         if !cfg.enabled
             || upgraded.is_empty()
             || cancel_token.load(Ordering::Acquire)
             || (settlement_ctx.frame_deadline_ms > 0
-                && clock.now_unix_ms() >= settlement_ctx.frame_deadline_ms)
+                && chunk_start_ms >= settlement_ctx.frame_deadline_ms)
         {
             return Ok((upgraded, chunk_counts_by_ci));
         }
         let Some(compiler) = self.route_compiler.as_ref() else {
             return Ok((upgraded, chunk_counts_by_ci));
+        };
+        let chunk_deadline_ms = chunk_start_ms.saturating_add(BLACKBOX_CHUNK_WALL_BUDGET_MS);
+        let sim_deadline_ms = if settlement_ctx.frame_deadline_ms > 0 {
+            settlement_ctx.frame_deadline_ms.min(chunk_deadline_ms)
+        } else {
+            0
         };
 
         let base_fee_u256 = U256::from(settlement_ctx.next_base_fee_wei);
@@ -11490,9 +11529,11 @@ impl UnifiedOpportunityEvaluator {
         }
 
         for idx in top_indices {
+            let now_ms = clock.now_unix_ms();
             if cancel_token.load(Ordering::Acquire)
+                || now_ms.saturating_sub(chunk_start_ms) >= BLACKBOX_CHUNK_WALL_BUDGET_MS
                 || (settlement_ctx.frame_deadline_ms > 0
-                    && clock.now_unix_ms() >= settlement_ctx.frame_deadline_ms)
+                    && now_ms >= settlement_ctx.frame_deadline_ms)
             {
                 break;
             }
@@ -11540,7 +11581,7 @@ impl UnifiedOpportunityEvaluator {
                     base_r3a_overrides: &settlement_ctx.base_r3a_overrides,
                     required_code_bundle_ids: &settlement_ctx.required_code_bundle_ids,
                     gas_limit: cfg.max_total_gas.saturating_add(400_000).max(3_200_000),
-                    deadline_ms: settlement_ctx.frame_deadline_ms,
+                    deadline_ms: sim_deadline_ms,
                     cancel_flag: settlement_ctx.cancel_flag.as_deref(),
                     priority_tier: settle_compute_ctx.priority_tier,
                     stream_weight: settle_compute_ctx.stream_weight,
@@ -11550,9 +11591,12 @@ impl UnifiedOpportunityEvaluator {
                     compiler.as_ref(),
                     &probe_input,
                     |compiled| {
+                        let sim_now_ms = clock.now_unix_ms();
                         if cancel_token.load(Ordering::Acquire)
+                            || sim_now_ms.saturating_sub(chunk_start_ms)
+                                >= BLACKBOX_CHUNK_WALL_BUDGET_MS
                             || (settlement_ctx.frame_deadline_ms > 0
-                                && clock.now_unix_ms() >= settlement_ctx.frame_deadline_ms)
+                                && sim_now_ms >= settlement_ctx.frame_deadline_ms)
                         {
                             return Err("cancelled_or_deadline_expired".to_string());
                         }
@@ -15401,26 +15445,14 @@ impl UnifiedOpportunityEvaluator {
                     .fetch_add(1, Ordering::Relaxed);
                 let s_t0 = Instant::now();
 
-                // R001 Cut 3 Step 1: Run Top-4 ALL-candidate black-box chunk probe BEFORE
-                // same-`maker_mask` grouping & `0x16` packing (NEVER excludes demoted or
-                // cross-maker candidates like `7297 Wilbrr + Goliath x 5`!), writing winning
-                // chunked sub-scripts straight back into `upgraded_inputs`.
-                let (upgraded_inputs, chunk_counts_by_ci) =
-                    self.upgrade_candidates_with_blackbox_chunk_probe(
-                        settle_inputs,
-                        bundle.snapshot.static_topology.as_ref(),
-                        &settlement_ctx,
-                        settle_compute_ctx,
-                        st.r3a_session.as_ref(),
-                        &st.compiled_seat_cache,
-                        &mut st.chunk_probe_cache,
-                        &task.cancel_token,
-                        ctx.clock,
-                    )?;
-                st.last_upgraded_inputs = upgraded_inputs.clone();
-                st.last_chunk_counts_by_ci = chunk_counts_by_ci.clone();
+                // Pass 1 (Fast-Emit First): NEVER block per-hop fast `slot0` emission on
+                // black-box chunk probing or full-maker serial REVM sweeps! Rank exact
+                // `maker_mask` groups in O(1) memory by `max(est_net) * joint_slot0_prob_bps`
+                // and settle ONLY #1 (trying #2 only if #1 yields no winner). Bounded
+                // black-box chunk probing runs once in Pass 2 AFTER fast `slot0` has emitted!
                 st.settled_pure_maker_groups.clear();
 
+                let empty_chunk_counts: HashMap<u32, u8> = HashMap::new();
                 let packer = self.sizing_engine.settlement_packer();
                 let route_compiler_opt = self.route_compiler.as_ref();
                 let compiled_seat_cache_ref = &st.compiled_seat_cache;
@@ -15428,12 +15460,12 @@ impl UnifiedOpportunityEvaluator {
                 let settle_group = |group_inputs: &[SettlementCandidateInput],
                                     group_ctx: &SettlementExecutionContext|
                  -> Result<WaveSettlementOutcome, String> {
-                    let mut group_out = if let Some(compiler) = route_compiler_opt {
+                    if let Some(compiler) = route_compiler_opt {
                         let resizer = |cand: &SettlementCandidateInput, scaled_amt: U256| {
                             recompile_unchunked_child_at_amount(
                                 compiler.as_ref(),
                                 compiled_seat_cache_ref,
-                                &chunk_counts_by_ci,
+                                &empty_chunk_counts,
                                 cand,
                                 scaled_amt,
                             )
@@ -15446,7 +15478,7 @@ impl UnifiedOpportunityEvaluator {
                             group_inputs,
                             ctx.clock,
                             Some(resizer),
-                        )?
+                        )
                     } else {
                         packer.settle_and_pack_wave_with_session_and_compute(
                             Some(self.revm_core.as_ref()),
@@ -15455,19 +15487,15 @@ impl UnifiedOpportunityEvaluator {
                             settle_compute_ctx,
                             group_inputs,
                             ctx.clock,
-                        )?
-                    };
-                    if let Some(ref mut w) = group_out.winner {
-                        stamp_winner_chunk_count(w, &chunk_counts_by_ci);
+                        )
                     }
-                    Ok(group_out)
                 };
 
                 let out = if is_state_stream && !frame_maker_ctx.edge_maker_mask.is_empty() {
-                    // R001 Cut 3 Step 2: Partition strictly by exact `maker_mask` (splitting
-                    // pair-scoped `0/12` demoted pure single-maker candidates out of healthy
-                    // single-maker groups so unlanded pairs NEVER contaminate healthy `slot0`,
-                    // and NEVER mixing two different `maker_mask`s in one `0x16` bundle!).
+                    // Partition strictly by exact `maker_mask` (splitting pair-scoped `0/12`
+                    // demoted pure single-maker candidates out of healthy single-maker groups
+                    // so unlanded pairs NEVER contaminate healthy `slot0`, and NEVER mixing
+                    // two different `maker_mask`s in one `0x16` bundle!).
                     let mut pure_healthy_groups: BTreeMap<u32, Vec<SettlementCandidateInput>> =
                         BTreeMap::new();
                     let mut pure_demoted_groups: BTreeMap<u32, Vec<SettlementCandidateInput>> =
@@ -15476,7 +15504,7 @@ impl UnifiedOpportunityEvaluator {
                         BTreeMap::new();
                     let mut public_only_group: Vec<SettlementCandidateInput> = Vec::new();
 
-                    for si in &upgraded_inputs {
+                    for si in settle_inputs {
                         let mask = frame_maker_ctx.candidate_maker_mask(si);
                         let ones = mask.count_ones();
                         if ones == 1 {
@@ -15513,9 +15541,18 @@ impl UnifiedOpportunityEvaluator {
                     let mut any_packed_revm_verified = false;
                     let mut last_rej: Option<String> = None;
 
+                    let base_fee_wei = bundle.snapshot.next_base_fee_wei;
+                    let mut ranked_healthy: Vec<(u32, Vec<SettlementCandidateInput>)> =
+                        pure_healthy_groups.into_iter().collect();
+                    ranked_healthy.sort_by(|(m_a, c_a), (m_b, c_b)| {
+                        group_est_ev_key(*m_b, c_b, base_fee_wei, &frame_maker_ctx)
+                            .cmp(&group_est_ev_key(*m_a, c_a, base_fee_wei, &frame_maker_ctx))
+                            .then_with(|| m_a.cmp(m_b))
+                    });
+
                     let mut settled_pure: Vec<(u32, bool, SettledWaveResult)> = Vec::new();
-                    for (&mask, group_cands) in &pure_healthy_groups {
-                        let g_out = settle_group(group_cands, &settlement_ctx)?;
+                    for (mask, group_cands) in ranked_healthy.into_iter().take(2) {
+                        let g_out = settle_group(&group_cands, &settlement_ctx)?;
                         any_packed_attempted |= g_out.packed_attempted;
                         any_packed_revm_verified |= g_out.packed_revm_verified;
                         if g_out.cancelled {
@@ -15524,14 +15561,22 @@ impl UnifiedOpportunityEvaluator {
                         }
                         if let Some(w) = g_out.winner {
                             settled_pure.push((mask, false, w));
+                            break;
                         } else if let Some(r) = g_out.rejected_reason {
                             last_rej = Some(r);
                         }
                     }
 
                     if !any_cancelled && settled_pure.is_empty() {
-                        for (&mask, group_cands) in &pure_demoted_groups {
-                            let g_out = settle_group(group_cands, &settlement_ctx)?;
+                        let mut ranked_demoted: Vec<(u32, Vec<SettlementCandidateInput>)> =
+                            pure_demoted_groups.into_iter().collect();
+                        ranked_demoted.sort_by(|(m_a, c_a), (m_b, c_b)| {
+                            group_est_ev_key(*m_b, c_b, base_fee_wei, &frame_maker_ctx)
+                                .cmp(&group_est_ev_key(*m_a, c_a, base_fee_wei, &frame_maker_ctx))
+                                .then_with(|| m_a.cmp(m_b))
+                        });
+                        for (mask, group_cands) in ranked_demoted.into_iter().take(2) {
+                            let g_out = settle_group(&group_cands, &settlement_ctx)?;
                             any_packed_attempted |= g_out.packed_attempted;
                             any_packed_revm_verified |= g_out.packed_revm_verified;
                             if g_out.cancelled {
@@ -15540,22 +15585,12 @@ impl UnifiedOpportunityEvaluator {
                             }
                             if let Some(w) = g_out.winner {
                                 settled_pure.push((mask, true, w));
+                                break;
                             } else if let Some(r) = g_out.rejected_reason {
                                 last_rej = Some(r);
                             }
                         }
                     }
-
-                    let ev_key = |mask: u32, w: &SettledWaveResult| {
-                        let p_bps = frame_maker_ctx.joint_slot0_prob_bps(mask);
-                        let ev = U512::from(w.wave_candidate.net_profit_wei)
-                            .saturating_mul(U512::from(p_bps));
-                        (
-                            ev,
-                            w.economics.coinbase_bid_wei,
-                            w.wave_candidate.net_profit_wei,
-                        )
-                    };
 
                     if any_cancelled {
                         WaveSettlementOutcome {
@@ -15567,13 +15602,6 @@ impl UnifiedOpportunityEvaluator {
                             packed_rejected_reason: None,
                         }
                     } else if !settled_pure.is_empty() {
-                        // R001 Cut 3 `slot0`: highest expected value (`net * p_hat`) pure
-                        // single-maker group! Save all settled pure groups for `slot1` reuse.
-                        settled_pure.sort_by(|(m_a, d_a, w_a), (m_b, d_b, w_b)| {
-                            d_a.cmp(d_b)
-                                .then_with(|| ev_key(*m_b, w_b).cmp(&ev_key(*m_a, w_a)))
-                                .then_with(|| m_a.cmp(m_b))
-                        });
                         st.settled_pure_maker_groups = settled_pure.clone();
                         let best_slot0 = settled_pure[0].2.clone();
                         WaveSettlementOutcome {
@@ -15585,11 +15613,18 @@ impl UnifiedOpportunityEvaluator {
                             packed_rejected_reason: None,
                         }
                     } else {
-                        // No pure single-maker group won -> fall back to overall best across
-                        // exact cross-maker `maker_mask` groups and pure-public `mask == 0`.
+                        // No pure single-maker group won -> fall back to Top-2 cross-maker groups
+                        // by in-memory estimated net profit and pure-public `mask == 0`.
+                        let mut ranked_cross: Vec<(u32, Vec<SettlementCandidateInput>)> =
+                            cross_maker_groups.into_iter().collect();
+                        ranked_cross.sort_by(|(m_a, c_a), (m_b, c_b)| {
+                            group_est_profit_key(c_b, base_fee_wei)
+                                .cmp(&group_est_profit_key(c_a, base_fee_wei))
+                                .then_with(|| m_a.cmp(m_b))
+                        });
                         let mut fallback_winners: Vec<(u32, SettledWaveResult)> = Vec::new();
-                        for (&mask, group_cands) in &cross_maker_groups {
-                            let g_out = settle_group(group_cands, &settlement_ctx)?;
+                        for (mask, group_cands) in ranked_cross.into_iter().take(2) {
+                            let g_out = settle_group(&group_cands, &settlement_ctx)?;
                             any_packed_attempted |= g_out.packed_attempted;
                             any_packed_revm_verified |= g_out.packed_revm_verified;
                             if g_out.cancelled {
@@ -15598,11 +15633,18 @@ impl UnifiedOpportunityEvaluator {
                             }
                             if let Some(w) = g_out.winner {
                                 fallback_winners.push((mask, w));
+                                break;
                             } else if let Some(r) = g_out.rejected_reason {
                                 last_rej = Some(r);
                             }
                         }
-                        if !any_cancelled && !public_only_group.is_empty() {
+                        if !any_cancelled
+                            && !public_only_group.is_empty()
+                            && fallback_winners.first().is_none_or(|(_, prev)| {
+                                group_est_profit_key(&public_only_group, base_fee_wei).0
+                                    > prev.wave_candidate.net_profit_wei
+                            })
+                        {
                             let g_out = settle_group(&public_only_group, &settlement_ctx)?;
                             any_packed_attempted |= g_out.packed_attempted;
                             any_packed_revm_verified |= g_out.packed_revm_verified;
@@ -15657,7 +15699,7 @@ impl UnifiedOpportunityEvaluator {
                         }
                     }
                 } else {
-                    settle_group(&upgraded_inputs, &settlement_ctx)?
+                    settle_group(settle_inputs, &settlement_ctx)?
                 };
                 st.settle_wall_us_total = st
                     .settle_wall_us_total
@@ -17585,6 +17627,363 @@ impl UnifiedOpportunityEvaluator {
             }
         }
 
+        // Pass 2 (Post-Fast-Emit Bounded Chunk Upgrade): Runs ONCE after final hop fast `slot0`
+        // has already emitted and BEFORE `slot1`/`slot2`, strictly capped at `BLACKBOX_CHUNK_TOP_K`
+        // (`3`) pool sets and `BLACKBOX_CHUNK_WALL_BUDGET_MS` (`15 ms`). Upgrades `slot0`
+        // monotonically onto the SAME `replacementUuid` only when a candidate inside `slot0`'s
+        // maker group actually improved via chunking AND strictly beats `best_submitted_net_wei`;
+        // all upgraded candidates remain available in `per_hop_state.last_upgraded_inputs` for
+        // `slot1`/`slot2` (e.g. `7297 Wilbrr + Goliath x 5`).
+        let pass2_has_time_budget = frame_deadline_ms == 0
+            || ctx
+                .clock
+                .now_unix_ms()
+                .saturating_add(BLACKBOX_CHUNK_WALL_BUDGET_MS)
+                < frame_deadline_ms;
+        if self.config.blackbox_chunk_config.enabled
+            && !sizing_cancelled
+            && !final_sizing.cancelled
+            && !final_sizing.stale_tip
+            && !task.cancel_token.load(Ordering::Acquire)
+            && pass2_has_time_budget
+            && (quote_expiry_ms == 0 || ctx.clock.now_unix_ms() < quote_expiry_ms)
+            && !final_sizing.settlement_inputs.is_empty()
+        {
+            if let Some(ovs_pass2) = per_hop_state.r3a_overrides.clone() {
+                let pass2_ctx = SettlementExecutionContext {
+                    chain_id: self.config.chain_id,
+                    stream_name: stream_name.clone(),
+                    connection_epoch,
+                    seq,
+                    target_block,
+                    parent_block: bundle.snapshot.block_number,
+                    head_hash: bundle.snapshot.block_hash,
+                    graph_generation: bundle.snapshot.graph_generation,
+                    execution_epoch: bundle.execution_epoch,
+                    logical_replacement_uuid: logical_replacement_uuid.clone(),
+                    cancel_gen: per_hop_state
+                        .best_emitted
+                        .as_ref()
+                        .map_or(0, |b| b.winner.wave_candidate.cancel_gen),
+                    revision: 0,
+                    wave_index: per_hop_state.emitted_wave_count.saturating_add(1),
+                    executor_address: self.config.executor_address,
+                    owner_address: self.config.owner_address,
+                    nonce: 0,
+                    next_base_fee_wei: bundle.snapshot.next_base_fee_wei,
+                    wallet_balance_wei: self.config.wallet_balance_wei,
+                    target_env: target_env.clone(),
+                    blob_base_fee: None,
+                    base_r3a_overrides: ovs_pass2,
+                    forbidden_r2_harness_addresses: self
+                        .config
+                        .forbidden_r2_harness_addresses
+                        .clone(),
+                    required_code_bundle_ids: self.config.required_code_bundle_ids.clone(),
+                    quote_expiry_ms,
+                    frame_deadline_ms,
+                    received_at_ms,
+                    eval_started_at_ms,
+                    cancel_flag: Some(Arc::clone(&task.cancel_token)),
+                };
+                let pass2_compute_ctx =
+                    SettlementComputeContext::new(task_priority_tier, task_stream_weight);
+                let p2_t0 = Instant::now();
+                let (upgraded_inputs, chunk_counts_by_ci) =
+                    self.upgrade_candidates_with_blackbox_chunk_probe(
+                        &final_sizing.settlement_inputs,
+                        bundle.snapshot.static_topology.as_ref(),
+                        &pass2_ctx,
+                        pass2_compute_ctx,
+                        per_hop_state.r3a_session.as_ref(),
+                        &per_hop_state.compiled_seat_cache,
+                        &mut per_hop_state.chunk_probe_cache,
+                        &task.cancel_token,
+                        ctx.clock,
+                    )?;
+                per_hop_state.last_upgraded_inputs = upgraded_inputs;
+                per_hop_state.last_chunk_counts_by_ci = chunk_counts_by_ci;
+
+                if !per_hop_state.last_chunk_counts_by_ci.is_empty()
+                    && !task.cancel_token.load(Ordering::Acquire)
+                    && (frame_deadline_ms == 0 || ctx.clock.now_unix_ms() < frame_deadline_ms)
+                    && (quote_expiry_ms == 0 || ctx.clock.now_unix_ms() < quote_expiry_ms)
+                {
+                    let base_fee_wei = bundle.snapshot.next_base_fee_wei;
+                    let slot0_upgrade_group: Vec<SettlementCandidateInput> =
+                        if is_state_stream && !frame_maker_ctx.edge_maker_mask.is_empty() {
+                            if let Some(slot0_snap) = per_hop_state.best_emitted.as_ref() {
+                                let slot0_mask = frame_maker_ctx
+                                    .edge_ids_maker_mask(&slot0_snap.winner.wave_candidate.edge_ids);
+                                let slot0_is_dem = slot0_mask.count_ones() == 1
+                                    && !demoted_makers.is_empty()
+                                    && per_hop_state
+                                        .settled_pure_maker_groups
+                                        .first()
+                                        .is_some_and(|(m, d, _)| *m == slot0_mask && *d);
+                                per_hop_state
+                                    .last_upgraded_inputs
+                                    .iter()
+                                    .filter(|si| {
+                                        let m = frame_maker_ctx.candidate_maker_mask(si);
+                                        if m != slot0_mask {
+                                            return false;
+                                        }
+                                        if slot0_mask.count_ones() == 1 && !demoted_makers.is_empty()
+                                        {
+                                            let is_dem = candidate_uses_demoted_maker(
+                                                si,
+                                                &r2_bundle,
+                                                bundle.snapshot.static_topology.as_ref(),
+                                                &demoted_makers,
+                                            );
+                                            is_dem == slot0_is_dem
+                                        } else {
+                                            true
+                                        }
+                                    })
+                                    .cloned()
+                                    .collect()
+                            } else {
+                                let mut grouped: BTreeMap<
+                                    (u8, u32, bool),
+                                    Vec<SettlementCandidateInput>,
+                                > = BTreeMap::new();
+                                for si in &per_hop_state.last_upgraded_inputs {
+                                    let m = frame_maker_ctx.candidate_maker_mask(si);
+                                    let ones = m.count_ones();
+                                    let (tier, is_dem) = if ones == 1 {
+                                        let dem = !demoted_makers.is_empty()
+                                            && candidate_uses_demoted_maker(
+                                                si,
+                                                &r2_bundle,
+                                                bundle.snapshot.static_topology.as_ref(),
+                                                &demoted_makers,
+                                            );
+                                        (if dem { 1u8 } else { 0u8 }, dem)
+                                    } else if ones >= 2 {
+                                        (2u8, false)
+                                    } else {
+                                        (3u8, false)
+                                    };
+                                    grouped
+                                        .entry((tier, m, is_dem))
+                                        .or_default()
+                                        .push(si.clone());
+                                }
+                                let mut eligible: Vec<((u8, u32), Vec<SettlementCandidateInput>)> =
+                                    grouped
+                                        .into_iter()
+                                        .filter(|(_, cands)| {
+                                            cands.iter().any(|c| {
+                                                per_hop_state
+                                                    .last_chunk_counts_by_ci
+                                                    .contains_key(&c.cycle_index)
+                                            })
+                                        })
+                                        .map(|((tier, m, _), cands)| ((tier, m), cands))
+                                        .collect();
+                                eligible.sort_by(|((t_a, m_a), c_a), ((t_b, m_b), c_b)| {
+                                    t_a.cmp(t_b)
+                                        .then_with(|| {
+                                            if *t_a <= 1 {
+                                                group_est_ev_key(
+                                                    *m_b,
+                                                    c_b,
+                                                    base_fee_wei,
+                                                    &frame_maker_ctx,
+                                                )
+                                                .cmp(&group_est_ev_key(
+                                                    *m_a,
+                                                    c_a,
+                                                    base_fee_wei,
+                                                    &frame_maker_ctx,
+                                                ))
+                                            } else {
+                                                let (nb, gb) =
+                                                    group_est_profit_key(c_b, base_fee_wei);
+                                                let (na, ga) =
+                                                    group_est_profit_key(c_a, base_fee_wei);
+                                                (U512::from(nb), nb, gb).cmp(&(
+                                                    U512::from(na),
+                                                    na,
+                                                    ga,
+                                                ))
+                                            }
+                                        })
+                                        .then_with(|| m_a.cmp(m_b))
+                                });
+                                eligible
+                                    .into_iter()
+                                    .next()
+                                    .map(|(_, cands)| cands)
+                                    .unwrap_or_default()
+                            }
+                        } else {
+                            per_hop_state.last_upgraded_inputs.clone()
+                        };
+
+                    let slot0_has_chunked_candidate = slot0_upgrade_group.iter().any(|c| {
+                        per_hop_state
+                            .last_chunk_counts_by_ci
+                            .contains_key(&c.cycle_index)
+                    });
+                    if slot0_has_chunked_candidate {
+                        let packer = self.sizing_engine.settlement_packer();
+                        let route_compiler_opt = self.route_compiler.as_ref();
+                        let compiled_seat_cache_ref = &per_hop_state.compiled_seat_cache;
+                        let r3a_session_ref = per_hop_state.r3a_session.as_ref();
+                        let chunk_counts_ref = &per_hop_state.last_chunk_counts_by_ci;
+                        let pass2_settle = if let Some(compiler) = route_compiler_opt {
+                            let resizer = |cand: &SettlementCandidateInput, scaled_amt: U256| {
+                                recompile_unchunked_child_at_amount(
+                                    compiler.as_ref(),
+                                    compiled_seat_cache_ref,
+                                    chunk_counts_ref,
+                                    cand,
+                                    scaled_amt,
+                                )
+                            };
+                            packer.settle_and_pack_wave_with_session_and_compute_and_resizer(
+                                Some(self.revm_core.as_ref()),
+                                r3a_session_ref,
+                                &pass2_ctx,
+                                pass2_compute_ctx,
+                                &slot0_upgrade_group,
+                                ctx.clock,
+                                Some(resizer),
+                            )
+                        } else {
+                            packer.settle_and_pack_wave_with_session_and_compute(
+                                Some(self.revm_core.as_ref()),
+                                r3a_session_ref,
+                                &pass2_ctx,
+                                pass2_compute_ctx,
+                                &slot0_upgrade_group,
+                                ctx.clock,
+                            )
+                        };
+                        match pass2_settle {
+                            Ok(mut up_out) if !up_out.cancelled => {
+                                if let Some(mut winner) = up_out.winner.take() {
+                                    stamp_winner_chunk_count(
+                                        &mut winner,
+                                        &per_hop_state.last_chunk_counts_by_ci,
+                                    );
+                                    if winner.wave_candidate.net_profit_wei
+                                        > per_hop_state.best_submitted_net_wei
+                                    {
+                                        let next_wave_index =
+                                            per_hop_state.emitted_wave_count.saturating_add(1);
+                                        let rev =
+                                            self.next_revision.fetch_add(1, Ordering::Relaxed);
+                                        winner.wave_candidate.logical_replacement_uuid =
+                                            logical_replacement_uuid.clone();
+                                        winner.wave_candidate.wave_index = next_wave_index;
+                                        winner.wave_candidate.revision = rev;
+                                        let disp = self.submit_settled_wave_wire(
+                                            ctx,
+                                            &winner,
+                                            &sub_ctx,
+                                            task.task_id,
+                                            bundle.snapshot.block_number,
+                                            bundle.snapshot.block_hash,
+                                            &stream_name,
+                                            seq,
+                                            is_state_stream,
+                                            has_active_or_venue_provenance,
+                                        )?;
+                                        let best_opt_amt = if winner.chunk_count.is_some() {
+                                            winner.optimal_amount_in_raw
+                                        } else {
+                                            winner
+                                                .selected_cycle_indices
+                                                .first()
+                                                .and_then(|ci| opt_amts_final.get(ci).copied())
+                                                .unwrap_or(winner.optimal_amount_in_raw)
+                                        };
+                                        let primary_candidate = if winner.kind
+                                            == WaveSettlementWinnerKind::SingleCycle
+                                            && winner.chunk_count.is_none()
+                                        {
+                                            let win_rk = canonical_cycle_route_key(
+                                                &winner.wave_candidate.edge_ids,
+                                            );
+                                            winner
+                                                .selected_cycle_indices
+                                                .first()
+                                                .and_then(|&ci| {
+                                                    final_sizing
+                                                        .settlement_inputs
+                                                        .iter()
+                                                        .find(|s| s.cycle_index == ci)
+                                                })
+                                                .or_else(|| {
+                                                    final_sizing.settlement_inputs.iter().find(
+                                                        |s| {
+                                                            canonical_cycle_route_key(&s.edge_ids)
+                                                                == win_rk
+                                                        },
+                                                    )
+                                                })
+                                                .cloned()
+                                        } else {
+                                            None
+                                        };
+                                        let signed_ms = disp
+                                            .first_wave_ready_at_ms
+                                            .unwrap_or_else(|| ctx.clock.now_unix_ms());
+                                        let mut disp_with_ts = disp.clone();
+                                        if disp_with_ts.first_wave_ready_at_ms.is_none() {
+                                            disp_with_ts.first_wave_ready_at_ms = Some(signed_ms);
+                                        }
+                                        let snap = EmittedWaveSnapshot {
+                                            winner,
+                                            primary_candidate,
+                                            disposition: disp_with_ts,
+                                            optimal_amount_in_raw: best_opt_amt,
+                                            enum_cycles_found,
+                                            selected_seat_count,
+                                            sized_cycle_count,
+                                            total_r3a_trials,
+                                            enum_candidate_facts: enum_candidate_facts.clone(),
+                                            cycle_exec_facts:
+                                                build_cycle_exec_facts_from_reports(
+                                                    &final_sizing.cycles,
+                                                ),
+                                        };
+                                        if matches!(
+                                            disp.kind,
+                                            WaveDispositionKind::Submitted
+                                                | WaveDispositionKind::DryRunSignedReady
+                                        ) {
+                                            per_hop_state.emitted_wave_count = next_wave_index;
+                                            per_hop_state.best_submitted_net_wei =
+                                                snap.winner.wave_candidate.net_profit_wei;
+                                            if per_hop_state.emitted_wave_count == 1 {
+                                                per_hop_state.first_wave_hop = final_hop_num;
+                                                per_hop_state.first_signed_at_ms =
+                                                    Some(signed_ms);
+                                            }
+                                            per_hop_state.best_emitted = Some(snap);
+                                        } else if per_hop_state.emitted_wave_count == 0 {
+                                            per_hop_state.last_rejected_attempt = Some(snap);
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(_) => {}
+                            Err(err) if is_fatal_infra_error(&err) => return Err(err),
+                            Err(_) => {}
+                        }
+                    }
+                }
+                per_hop_state.settle_wall_us_total = per_hop_state
+                    .settle_wall_us_total
+                    .saturating_add(u64::try_from(p2_t0.elapsed().as_micros()).unwrap_or(u64::MAX));
+            }
+        }
+
         // C14.1 ②b + R001 Cut 3: Same-Nonce 3 Clean Independent UUID Slots for `StateStream`:
         // - `slot0` (`state-stream:<stream>:<block>`): highest-EV pure single-maker group (already emitted);
         // - `slot1` (`state-stream:<stream>:slot1:<block>`): second-best mutually disjoint pure
@@ -17708,25 +18107,28 @@ impl UnifiedOpportunityEvaluator {
                 let s1_t0 = Instant::now();
                 let mut slot1_winner_opt: Option<SettledWaveResult> = None;
 
+                let cur_addr_idx = self.current_address_index();
+                let disjoint_slot1_pool: Vec<SettlementCandidateInput> =
+                    filter_disjoint_maker_slot_candidates(
+                        &slot0_winner,
+                        &upgraded_pool,
+                        &r2_bundle,
+                        bundle.snapshot.static_topology.as_ref(),
+                        cur_addr_idx.as_deref(),
+                    );
+                let mut tried_disjoint_pure_group = false;
                 if !frame_maker_ctx.edge_maker_mask.is_empty() {
-                    // 1a. Check pure single-maker groups with `mask != slot0_mask` (including any
-                    // demoted pure single-maker group not yet settled in `slot0`, e.g. `c14_2`!).
+                    // 1a. Rank unsettled truly disjoint pure single-maker groups (`mask != slot0_mask`,
+                    // pre-filtered by `filter_disjoint_maker_slot_candidates` so same-venue /
+                    // same-overlay-pool aggregator hooks / pure-L0 candidates are NEVER admitted!)
+                    // in O(1) memory by `max(est_net) * p_hat` and settle ONLY Top-1 group!
                     let mut disjoint_pure_candidates: Vec<(u32, bool, SettledWaveResult)> =
-                        per_hop_state
-                            .settled_pure_maker_groups
-                            .iter()
-                            .filter(|(m, _, _)| m.count_ones() == 1 && *m != slot0_mask)
-                            .cloned()
-                            .collect();
-                    let already_settled_masks: HashSet<(u32, bool)> = disjoint_pure_candidates
-                        .iter()
-                        .map(|(m, d, _)| (*m, *d))
-                        .collect();
+                        Vec::new();
                     let mut unsettled_disjoint_pure: BTreeMap<
                         (u32, bool),
                         Vec<SettlementCandidateInput>,
                     > = BTreeMap::new();
-                    for si in &upgraded_pool {
+                    for si in &disjoint_slot1_pool {
                         let m = frame_maker_ctx.candidate_maker_mask(si);
                         if m.count_ones() == 1 && m != slot0_mask {
                             let is_dem = !demoted_makers.is_empty()
@@ -17736,64 +18138,67 @@ impl UnifiedOpportunityEvaluator {
                                     bundle.snapshot.static_topology.as_ref(),
                                     &demoted_makers,
                                 );
-                            if !already_settled_masks.contains(&(m, is_dem)) {
-                                unsettled_disjoint_pure
-                                    .entry((m, is_dem))
-                                    .or_default()
-                                    .push(si.clone());
-                            }
+                            unsettled_disjoint_pure
+                                .entry((m, is_dem))
+                                .or_default()
+                                .push(si.clone());
                         }
                     }
-                    for ((m, is_dem), group_cands) in unsettled_disjoint_pure {
+                    let mut ranked_disjoint_pure: Vec<((u32, bool), Vec<SettlementCandidateInput>)> =
+                        unsettled_disjoint_pure.into_iter().collect();
+                    ranked_disjoint_pure.sort_by(|((m_a, d_a), c_a), ((m_b, d_b), c_b)| {
+                        d_a.cmp(d_b)
+                            .then_with(|| {
+                                group_est_ev_key(
+                                    *m_b,
+                                    c_b,
+                                    bundle.snapshot.next_base_fee_wei,
+                                    &frame_maker_ctx,
+                                )
+                                .cmp(&group_est_ev_key(
+                                    *m_a,
+                                    c_a,
+                                    bundle.snapshot.next_base_fee_wei,
+                                    &frame_maker_ctx,
+                                ))
+                            })
+                            .then_with(|| m_a.cmp(m_b))
+                    });
+                    if let Some(((m, is_dem), group_cands)) =
+                        ranked_disjoint_pure.into_iter().next()
+                    {
+                        tried_disjoint_pure_group = true;
                         match settle_slot_group(&group_cands, &slot1_ctx) {
                             Ok(g_out) if !g_out.cancelled => {
                                 if let Some(w) = g_out.winner {
                                     disjoint_pure_candidates.push((m, is_dem, w));
                                 }
                             }
-                            Ok(_) => break,
+                            Ok(_) => {}
                             Err(err) if is_fatal_infra_error(&err) => return Err(err),
                             Err(_) => {}
                         }
                     }
-                    if !disjoint_pure_candidates.is_empty() {
-                        disjoint_pure_candidates.sort_by(|(m_a, d_a, w_a), (m_b, d_b, w_b)| {
-                            let ev_a = U512::from(w_a.wave_candidate.net_profit_wei)
-                                .saturating_mul(U512::from(
-                                    frame_maker_ctx.joint_slot0_prob_bps(*m_a),
-                                ));
-                            let ev_b = U512::from(w_b.wave_candidate.net_profit_wei)
-                                .saturating_mul(U512::from(
-                                    frame_maker_ctx.joint_slot0_prob_bps(*m_b),
-                                ));
-                            d_a.cmp(d_b)
-                                .then_with(|| ev_b.cmp(&ev_a))
-                                .then_with(|| {
-                                    w_b.economics
-                                        .coinbase_bid_wei
-                                        .cmp(&w_a.economics.coinbase_bid_wei)
-                                })
-                                .then_with(|| m_a.cmp(m_b))
-                        });
-                        slot1_winner_opt = Some(disjoint_pure_candidates[0].2.clone());
+                    if let Some((_, _, w)) = disjoint_pure_candidates.into_iter().next() {
+                        slot1_winner_opt = Some(w);
                     }
                 }
 
                 // 1b. Pair-scoped disjoint fallback (handles multi-pair routers like Goliath
                 // `WETH/USDT` vs `WETH/USDC` in `c14_2` / `c14_4` or mask-less harnesses):
-                // strictly restricted to pure single-maker candidates (`mask.count_ones() <= 1`)!
+                // strictly restricted to pure single-maker candidates (and never re-bundling
+                // skipped cold makers when 1a already settled Top-1 disjoint maker)!
                 if slot1_winner_opt.is_none() {
-                    let cur_addr_idx = self.current_address_index();
-                    let slot1_inputs: Vec<SettlementCandidateInput> =
-                        filter_disjoint_maker_slot_candidates(
-                            &slot0_winner,
-                            &upgraded_pool,
-                            &r2_bundle,
-                            bundle.snapshot.static_topology.as_ref(),
-                            cur_addr_idx.as_deref(),
-                        )
+                    let slot1_inputs: Vec<SettlementCandidateInput> = disjoint_slot1_pool
                         .into_iter()
-                        .filter(|c| frame_maker_ctx.candidate_maker_mask(c).count_ones() <= 1)
+                        .filter(|c| {
+                            let m = frame_maker_ctx.candidate_maker_mask(c);
+                            if tried_disjoint_pure_group {
+                                m == slot0_mask
+                            } else {
+                                m.count_ones() <= 1
+                            }
+                        })
                         .collect();
                     if !slot1_inputs.is_empty() {
                         match settle_slot_group(&slot1_inputs, &slot1_ctx) {
@@ -17833,7 +18238,7 @@ impl UnifiedOpportunityEvaluator {
                     }
                 }
 
-                // ---- slot2: Cross-maker group (`maker_mask.count_ones() >= 2`) strictly beating `slot0` ----
+                // ---- slot2: Top-1 cross-maker group (`maker_mask.count_ones() >= 2`) strictly beating `slot0` ----
                 if !frame_maker_ctx.edge_maker_mask.is_empty()
                     && !task.cancel_token.load(Ordering::Acquire)
                     && (frame_deadline_ms == 0 || ctx.clock.now_unix_ms() < frame_deadline_ms)
@@ -17847,7 +18252,17 @@ impl UnifiedOpportunityEvaluator {
                             cross_groups.entry(m).or_default().push(si.clone());
                         }
                     }
-                    if !cross_groups.is_empty() {
+                    let mut ranked_cross_slot2: Vec<(u32, Vec<SettlementCandidateInput>)> =
+                        cross_groups.into_iter().collect();
+                    ranked_cross_slot2.sort_by(|(m_a, c_a), (m_b, c_b)| {
+                        group_est_profit_key(c_b, bundle.snapshot.next_base_fee_wei)
+                            .cmp(&group_est_profit_key(
+                                c_a,
+                                bundle.snapshot.next_base_fee_wei,
+                            ))
+                            .then_with(|| m_a.cmp(m_b))
+                    });
+                    if let Some((_mask, group_cands)) = ranked_cross_slot2.into_iter().next() {
                         let slot2_logical_uuid = format_logical_replacement_uuid_for_maker_slot(
                             &stream_name,
                             target_block,
@@ -17856,36 +18271,13 @@ impl UnifiedOpportunityEvaluator {
                         );
                         let slot2_ctx = make_slot_ctx(slot2_logical_uuid.clone());
                         let s2_t0 = Instant::now();
-                        let mut best_slot2: Option<SettledWaveResult> = None;
-                        for (_mask, group_cands) in cross_groups {
-                            if task.cancel_token.load(Ordering::Acquire)
-                                || (frame_deadline_ms > 0
-                                    && ctx.clock.now_unix_ms() >= frame_deadline_ms)
-                            {
-                                break;
-                            }
+                        let best_slot2: Option<SettledWaveResult> =
                             match settle_slot_group(&group_cands, &slot2_ctx) {
-                                Ok(g_out) if !g_out.cancelled => {
-                                    if let Some(w) = g_out.winner {
-                                        let beats_best = best_slot2.as_ref().is_none_or(|prev| {
-                                            (
-                                                w.wave_candidate.net_profit_wei,
-                                                w.economics.coinbase_bid_wei,
-                                            ) > (
-                                                prev.wave_candidate.net_profit_wei,
-                                                prev.economics.coinbase_bid_wei,
-                                            )
-                                        });
-                                        if beats_best {
-                                            best_slot2 = Some(w);
-                                        }
-                                    }
-                                }
-                                Ok(_) => break,
+                                Ok(g_out) if !g_out.cancelled => g_out.winner,
+                                Ok(_) => None,
                                 Err(err) if is_fatal_infra_error(&err) => return Err(err),
-                                Err(_) => {}
-                            }
-                        }
+                                Err(_) => None,
+                            };
                         per_hop_state.settle_wall_us_total = per_hop_state
                             .settle_wall_us_total
                             .saturating_add(

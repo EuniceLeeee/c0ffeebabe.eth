@@ -19,8 +19,8 @@ use num_bigint::BigUint;
 
 use crate::closure::{
     canonical_cycle_route_key, default_pure_three_hop_floor, default_pure_two_hop_floor,
-    select_r3a_seats_with_pure_hop_floors_and_pool_caps, R3aFilterReason, R3aSeatCandidateInput,
-    R3aSeatSelectionConfig,
+    select_r3a_seats_with_pure_hop_floors_and_pool_caps_and_token_pairs, R3aFilterReason,
+    R3aSeatCandidateInput, R3aSeatSelectionConfig,
 };
 pub use crate::closure::{
     DOMINANT_2HOP_HUB_EXEMPT_PCT, MAX_2HOP_NOVEL_UNWIND_SEATS_PER_POOL, MAX_2HOP_SEATS_PER_POOL,
@@ -252,6 +252,17 @@ impl UnifiedSeatSelector {
             maker_buckets,
         );
 
+        let unordered_pair_for = |edge_ids: &[String]| -> Option<(Address, Address)> {
+            if edge_ids.len() > 2 {
+                return None;
+            }
+            let e = edge_ids.first().and_then(|eid| req.index.get_edge(eid))?;
+            Some(if e.token_in <= e.token_out {
+                (e.token_in, e.token_out)
+            } else {
+                (e.token_out, e.token_in)
+            })
+        };
         let zero_cap = BigUint::from(0u32);
         let seat_inputs: Vec<R3aSeatCandidateInput> = prep
             .candidates
@@ -264,6 +275,15 @@ impl UnifiedSeatSelector {
                 pre_filter_reason: c.pre_filter_reason.map(to_closure_filter_reason),
             })
             .collect();
+        let seat_token_pairs: Vec<Option<(Address, Address)>> = prep
+            .candidates
+            .iter()
+            .map(|c| unordered_pair_for(&c.edge_ids))
+            .collect();
+        let synth_token_pair = prep
+            .synthesized_incumbent
+            .as_ref()
+            .and_then(|c| unordered_pair_for(&c.edge_ids));
         let synth = prep
             .synthesized_incumbent
             .as_ref()
@@ -274,8 +294,9 @@ impl UnifiedSeatSelector {
                 capacity_weth: zero_cap.clone(),
                 pre_filter_reason: None,
             });
-        let seat_out = select_r3a_seats_with_pure_hop_floors_and_pool_caps(
+        let seat_out = select_r3a_seats_with_pure_hop_floors_and_pool_caps_and_token_pairs(
             &seat_inputs,
+            Some(&seat_token_pairs),
             &R3aSeatSelectionConfig {
                 max_cycles: prep.max_cycles,
                 distinct_scan_cap: prep.distinct_scan_cap,
@@ -283,6 +304,7 @@ impl UnifiedSeatSelector {
                 incumbent_route_keys: prep.incumbent_route_keys.clone(),
                 synthesized_incumbent: synth,
             },
+            synth_token_pair,
             two_hop_floor,
             three_hop_floor,
             max_3hop_seats_per_pool_pair,
@@ -1225,5 +1247,184 @@ mod tests {
         assert_eq!(res_clean.ranked_candidates, res_perturbed.ranked_candidates);
         assert_eq!(res_clean.finalized, res_perturbed.finalized);
         assert_eq!(res_clean.recorded_facts, res_perturbed.recorded_facts);
+    }
+
+    #[test]
+    fn r001_v2b_two_hop_cap_keys_by_pool_and_unordered_token_pair_26747468() {
+        // Multi-pair PropAMM router (Goliath) shares ONE contract `instance_key` across
+        // `WETH/USDT` and `WETH/USDC`. Even when 8 high-spread `WETH/USDT` 2-hop seats saturate
+        // Goliath's `WETH/USDT` cap, Goliath's `WETH/USDC` 2-hop cycle (lower spread) MUST be
+        // admitted in Pass 1 under its own independent `(pool_key, unordered_token_pair)` counter!
+        let weth = Address::repeat_byte(0xc0);
+        let usdt = Address::repeat_byte(0xd1);
+        let usdc = Address::repeat_byte(0xd2);
+        let goliath_key = "1:0xmaker_goliath_router";
+
+        let mut recs = Vec::new();
+        recs.push(EdgeTopologyRecord {
+            edge_id: "e_gol_usdt".into(),
+            instance_key: goliath_key.into(),
+            token_in: weth,
+            token_out: usdt,
+            conversion: true,
+            leaves_standing_position: false,
+            resources: vec![goliath_key.into()],
+            conflict_resources: vec![goliath_key.into()],
+            depth_score: None,
+        });
+        recs.push(EdgeTopologyRecord {
+            edge_id: "e_gol_usdc".into(),
+            instance_key: goliath_key.into(),
+            token_in: weth,
+            token_out: usdc,
+            conversion: true,
+            leaves_standing_position: false,
+            resources: vec![goliath_key.into()],
+            conflict_resources: vec![goliath_key.into()],
+            depth_score: None,
+        });
+        // 8 distinct public WETH/USDT unwinds + 1 public WETH/USDC unwind
+        for i in 0..8usize {
+            let pk = format!("1:0xpub_usdt_{i:02}");
+            recs.push(EdgeTopologyRecord {
+                edge_id: format!("e_pub_usdt_{i}"),
+                instance_key: pk.clone(),
+                token_in: usdt,
+                token_out: weth,
+                conversion: true,
+                leaves_standing_position: false,
+                resources: vec![pk.clone()],
+                conflict_resources: vec![pk],
+                depth_score: None,
+            });
+        }
+        recs.push(EdgeTopologyRecord {
+            edge_id: "e_pub_usdc_target".into(),
+            instance_key: "1:0xpub_usdc_target".into(),
+            token_in: usdc,
+            token_out: weth,
+            conversion: true,
+            leaves_standing_position: false,
+            resources: vec!["1:0xpub_usdc_target".into()],
+            conflict_resources: vec!["1:0xpub_usdc_target".into()],
+            depth_score: None,
+        });
+        // 24 unrelated diverse 2-hop cycles on other makers so Pass 1 saturates all 28 seats
+        for i in 0..24usize {
+            let mk = format!("1:0xother_m_{i:02}");
+            let pk = format!("1:0xother_p_{i:02}");
+            recs.push(EdgeTopologyRecord {
+                edge_id: format!("e_om_{i}"),
+                instance_key: mk.clone(),
+                token_in: weth,
+                token_out: usdt,
+                conversion: true,
+                leaves_standing_position: false,
+                resources: vec![mk.clone()],
+                conflict_resources: vec![mk],
+                depth_score: None,
+            });
+            recs.push(EdgeTopologyRecord {
+                edge_id: format!("e_op_{i}"),
+                instance_key: pk.clone(),
+                token_in: usdt,
+                token_out: weth,
+                conversion: true,
+                leaves_standing_position: false,
+                resources: vec![pk.clone()],
+                conflict_resources: vec![pk],
+                depth_score: None,
+            });
+        }
+
+        let mut cycles = Vec::new();
+        let mut slot = 0u32;
+        // Top 8 seats: Goliath WETH/USDT (spread 60..53 bps)
+        for i in 0..8usize {
+            let num = 100_600u32 - (i as u32) * 10;
+            cycles.push(UnifiedEnumCycle {
+                edge_slots: vec![slot, slot + 1],
+                edge_ids: vec!["e_gol_usdt".into(), format!("e_pub_usdt_{i}")],
+                hops: 2,
+                spread_num: BigUint::from(num),
+                spread_den: BigUint::from(100_000u32),
+                spread_bps: (num - 100_000) as f64 / 10.0,
+            });
+            slot += 2;
+        }
+        // Next 10 seats: other makers (spread 45..36 bps)
+        for i in 0..10usize {
+            let num = 100_450u32 - (i as u32) * 10;
+            cycles.push(UnifiedEnumCycle {
+                edge_slots: vec![slot, slot + 1],
+                edge_ids: vec![format!("e_om_{i}"), format!("e_op_{i}")],
+                hops: 2,
+                spread_num: BigUint::from(num),
+                spread_den: BigUint::from(100_000u32),
+                spread_bps: (num - 100_000) as f64 / 10.0,
+            });
+            slot += 2;
+        }
+        // Seat #19: Goliath WETH/USDC (30.0 bps — AFTER 8 Goliath WETH/USDT cycles!)
+        let target_usdc = vec!["e_gol_usdc".to_string(), "e_pub_usdc_target".to_string()];
+        cycles.push(UnifiedEnumCycle {
+            edge_slots: vec![slot, slot + 1],
+            edge_ids: target_usdc.clone(),
+            hops: 2,
+            spread_num: BigUint::from(100_300u32),
+            spread_den: BigUint::from(100_000u32),
+            spread_bps: 30.0,
+        });
+        slot += 2;
+        // Remaining 14 seats: other makers (spread 25..12 bps) filling all 28 seats in Pass 1
+        for i in 10..24usize {
+            let num = 100_250u32 - ((i - 10) as u32) * 10;
+            cycles.push(UnifiedEnumCycle {
+                edge_slots: vec![slot, slot + 1],
+                edge_ids: vec![format!("e_om_{i}"), format!("e_op_{i}")],
+                hops: 2,
+                spread_num: BigUint::from(num),
+                spread_den: BigUint::from(100_000u32),
+                spread_bps: (num - 100_000) as f64 / 10.0,
+            });
+            slot += 2;
+        }
+
+        let idx = EdgeTopologyIndex::from_records(recs);
+        let empty_marks = BTreeMap::new();
+        let req = UnifiedSeatSelectionRequest {
+            cycles: &cycles,
+            index: &idx,
+            active_quotes: &HashMap::new(),
+            base_quotes: &HashMap::new(),
+            token_marks: &empty_marks,
+            extra_marks: &empty_marks,
+            weth_address: weth,
+            disabled_edge_ids: &BTreeSet::new(),
+            rejected_pool_instance_keys: &HashSet::new(),
+            touched_instance_keys: &HashSet::new(),
+            incumbent_route_edge_ids: None,
+            max_cycles: DEFAULT_UNIFIED_MAX_SEATS,
+            distinct_scan_cap: DEFAULT_UNIFIED_SCAN_CAP,
+            multi_cycle_packing_enabled: true,
+            requested_fine_top_k: None,
+            use_two_sided_capacity: false,
+        };
+        let res = UnifiedSeatSelector::select(&req);
+        assert_eq!(res.finalized.selected_seats.len(), 28);
+        assert!(
+            res.contains_selected_route(&target_usdc),
+            "Goliath WETH/USDC MUST NOT be starved by Goliath WETH/USDT saturating the per-pool 2-hop cap!"
+        );
+        let gol_usdt_count = res
+            .finalized
+            .selected_seats
+            .iter()
+            .filter(|s| s.edge_ids.iter().any(|e| e == "e_gol_usdt"))
+            .count();
+        assert_eq!(
+            gol_usdt_count, MAX_2HOP_NOVEL_UNWIND_SEATS_PER_POOL,
+            "Goliath WETH/USDT itself must remain strictly capped at MAX_2HOP_NOVEL_UNWIND_SEATS_PER_POOL (6)"
+        );
     }
 }

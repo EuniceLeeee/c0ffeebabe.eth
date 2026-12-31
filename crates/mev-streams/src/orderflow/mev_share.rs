@@ -9,7 +9,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -36,6 +36,9 @@ pub const DEFAULT_MEV_SHARE_SSE_URL: &str = "https://mev-share.flashbots.net";
 const ALLOWED_MEV_SHARE_HOSTS: &[&str] = &["mev-share.flashbots.net"];
 const DEFAULT_HIGH_WATERMARK: usize = 256;
 const DEFAULT_MAX_SEEN_HASHES: usize = 16_384;
+/// Short-window deduplication TTL (`200 ms`): suppresses immediate burst duplicates within the
+/// same slot while allowing legitimate cross-block hint re-submissions (`>= 200 ms`) to pass.
+pub const MEV_SHARE_DEDUP_TTL_MS: u64 = 200;
 
 #[inline]
 fn lock_ok<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -133,13 +136,15 @@ pub struct MevShareFeedMetrics {
     pub emitted: u64,
 }
 
+type SeenHintWindow = (VecDeque<(B256, u64)>, HashMap<B256, u64>);
+
 struct MevShareShared {
     clock: Arc<dyn RuntimeClock>,
     input_journal: Option<Arc<AsyncInputJournalWriter>>,
     high_watermark: usize,
     max_seen_hashes: usize,
     queue: Mutex<VecDeque<OrderflowEvent>>,
-    seen: Mutex<(VecDeque<B256>, HashSet<B256>)>,
+    seen: Mutex<SeenHintWindow>,
     event_notify: Arc<Notify>,
     stopped: Arc<AtomicBool>,
     connected: AtomicBool,
@@ -173,14 +178,29 @@ impl MevShareShared {
 
         {
             let mut seen = lock_ok(&self.seen);
-            if !seen.1.insert(hint_hash) {
-                self.duplicates_dropped.fetch_add(1, Ordering::Relaxed);
-                return false;
+            while let Some(&(old_hash, old_ts)) = seen.0.front() {
+                if received_at_ms.saturating_sub(old_ts) >= MEV_SHARE_DEDUP_TTL_MS {
+                    seen.0.pop_front();
+                    if seen.1.get(&old_hash).copied() == Some(old_ts) {
+                        seen.1.remove(&old_hash);
+                    }
+                } else {
+                    break;
+                }
             }
-            seen.0.push_back(hint_hash);
+            if let Some(&prev_ms) = seen.1.get(&hint_hash) {
+                if received_at_ms.saturating_sub(prev_ms) < MEV_SHARE_DEDUP_TTL_MS {
+                    self.duplicates_dropped.fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+            }
+            seen.1.insert(hint_hash, received_at_ms);
+            seen.0.push_back((hint_hash, received_at_ms));
             while seen.0.len() > self.max_seen_hashes {
-                if let Some(old) = seen.0.pop_front() {
-                    seen.1.remove(&old);
+                if let Some((old_hash, old_ts)) = seen.0.pop_front() {
+                    if seen.1.get(&old_hash).copied() == Some(old_ts) {
+                        seen.1.remove(&old_hash);
+                    }
                 }
             }
         }
@@ -301,7 +321,7 @@ impl MevShareOrderflowFeed {
             high_watermark,
             max_seen_hashes: max_seen,
             queue: Mutex::new(VecDeque::with_capacity(high_watermark.min(256))),
-            seen: Mutex::new((VecDeque::new(), HashSet::new())),
+            seen: Mutex::new((VecDeque::new(), HashMap::new())),
             event_notify: Arc::new(Notify::new()),
             stopped: Arc::new(AtomicBool::new(false)),
             connected: AtomicBool::new(false),
@@ -561,5 +581,44 @@ async fn run_mev_share_sse_loop(
             return;
         }
         backoff_ms = backoff_ms.saturating_mul(2).min(max_backoff_ms);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mev_contracts::VirtualClock;
+
+    #[test]
+    fn r001_v2d_mev_share_dedup_drops_within_200ms_and_admits_after_ttl() {
+        let clock = Arc::new(VirtualClock::new(1_799_000_000_000));
+        let feed = MevShareOrderflowFeed::new(
+            MevShareFeedConfig {
+                sse_url: "http://127.0.0.1:9999/mev-share".to_string(),
+                allow_localhost_for_tests: true,
+                ..MevShareFeedConfig::default()
+            },
+            clock,
+        )
+        .expect("feed init");
+        let payload = r#"{"hash":"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","logs":[]}"#;
+
+        // First submission at t=1000 -> admitted
+        assert!(feed.ingest_raw_sse_data(payload, 1_000));
+        // Duplicate within < 200 ms (t=1100, t=1199) -> dropped
+        assert!(!feed.ingest_raw_sse_data(payload, 1_100));
+        assert!(!feed.ingest_raw_sse_data(payload, 1_199));
+        assert_eq!(feed.metrics().duplicates_dropped, 2);
+        assert_eq!(feed.metrics().hints_received, 1);
+
+        // Re-submission at >= 200 ms (t=1200) -> admitted and refreshes TTL window!
+        assert!(feed.ingest_raw_sse_data(payload, 1_200));
+        assert_eq!(feed.metrics().hints_received, 2);
+        // Immediate duplicate after refresh (t=1350 < 1200+200) -> dropped
+        assert!(!feed.ingest_raw_sse_data(payload, 1_350));
+        assert_eq!(feed.metrics().duplicates_dropped, 3);
+        // Next re-submission after refreshed window (t=1400 >= 1200+200) -> admitted
+        assert!(feed.ingest_raw_sse_data(payload, 1_400));
+        assert_eq!(feed.metrics().hints_received, 3);
     }
 }

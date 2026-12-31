@@ -6982,10 +6982,13 @@ impl ProductionL0EdgeQuoter {
             .collect()
     }
 
-    /// Runs the 2-point follow-up conservative L0 probe (Point B = `3x`, `ts + 1`,
-    /// `keccak256(prevrandao || 1u8)`; Point C = `17x`, `ts + 2`,
+    /// Runs the 2-point follow-up conservative L0 probe (Point B = `1x`, `ts + 1`,
+    /// `keccak256(prevrandao || 1u8)`; Point C = `1x`, `ts + 2`,
     /// `keccak256(prevrandao || 2u8)`) strictly for admitted edges that touched env-sensitive
-    /// opcodes (`C13-2`, ZERO protocol/hook blacklists).
+    /// opcodes (`C13-2`, ZERO protocol/hook blacklists). Using `1x` (`cand.base_amount_in`)
+    /// preserves timestamp/`PREVRANDAO` anti-sim trapping without imposing artificial 3x/17x
+    /// concave AMM slippage onto deterministic pools whose bytecode literals happen to contain
+    /// byte `0x44` (`PREVRANDAO`, e.g. `"INSUFFICIENT_LIQUIDITY"` ending in `'D'`).
     #[allow(clippy::too_many_arguments)]
     fn run_env_sensitive_multipoint_reprobe(
         &self,
@@ -7024,7 +7027,7 @@ impl ProductionL0EdgeQuoter {
             }));
         };
 
-        // --- Point B: 3x input, timestamp + 1, prevrandao = keccak256(base || 1u8) ---
+        // --- Point B: 1x input, timestamp + 1, prevrandao = keccak256(base || 1u8) ---
         let mut target_env_b = target_env.clone();
         target_env_b.timestamp = target_env.timestamp.saturating_add(1);
         target_env_b.prevrandao = Some(derive_env_probe_prevrandao(base_prevrandao, 1));
@@ -7035,7 +7038,7 @@ impl ProductionL0EdgeQuoter {
 
         for cand in candidates {
             let req = &reqs[cand.req_idx];
-            let amount_in_b = cand.base_amount_in.saturating_mul(U256::from(3u64));
+            let amount_in_b = cand.base_amount_in;
             let Some(leg) = leg_session.compile_execution_leg(&req.edge_id, executor_hex, None)
             else {
                 reject_edge(results, cand.req_idx, cand.base_amount_in, cand.base_gas_used);
@@ -7127,7 +7130,7 @@ impl ProductionL0EdgeQuoter {
             return Ok(());
         }
 
-        // --- Point C: 17x input, timestamp + 2, prevrandao = keccak256(base || 2u8) ---
+        // --- Point C: 1x input, timestamp + 2, prevrandao = keccak256(base || 2u8) ---
         let mut target_env_c = target_env.clone();
         target_env_c.timestamp = target_env.timestamp.saturating_add(2);
         target_env_c.prevrandao = Some(derive_env_probe_prevrandao(base_prevrandao, 2));
@@ -7139,7 +7142,7 @@ impl ProductionL0EdgeQuoter {
 
         for (cand, amount_in_b, out_b, gas_b) in survivors_b {
             let req = &reqs[cand.req_idx];
-            let amount_in_c = cand.base_amount_in.saturating_mul(U256::from(17u64));
+            let amount_in_c = cand.base_amount_in;
             let Some(leg) = leg_session.compile_execution_leg(&req.edge_id, executor_hex, None)
             else {
                 reject_edge(

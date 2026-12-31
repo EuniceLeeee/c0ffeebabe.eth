@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering 
 use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+use alloy_primitives::Address;
 use mev_contracts::clock::RuntimeClock;
 use mev_contracts::{ComputePoolError, ComputePoolKind, ComputePriorityTier, ComputeStage};
 use mev_revm::{
@@ -16068,8 +16069,42 @@ pub fn select_r3a_seats_with_pure_hop_floors_and_pool_caps(
     max_3hop_seats_per_pool_pair: Option<usize>,
     max_2hop_seats_per_pool: Option<usize>,
 ) -> R3aSeatSelectionOutput {
+    select_r3a_seats_with_pure_hop_floors_and_pool_caps_and_token_pairs(
+        candidates,
+        None,
+        cfg,
+        None,
+        two_hop_floor,
+        three_hop_floor,
+        max_3hop_seats_per_pool_pair,
+        max_2hop_seats_per_pool,
+    )
+}
+
+/// Same as [`select_r3a_seats_with_pure_hop_floors_and_pool_caps`], with optional per-candidate
+/// unordered token pairs (`(min(token_in, token_out), max(token_in, token_out))`) so the 2-hop
+/// per-pool crowding cap [`MAX_2HOP_SEATS_PER_POOL`] counts by `(pool_key, unordered_token_pair)`.
+///
+/// Keying by `(pool_key, unordered_token_pair)` ensures multi-pair PropAMM routers sharing one
+/// contract address (e.g. Goliath serving `WETH/USDT`, `WETH/USDC`, and `WETH/WBTC` under the
+/// same `instance_key`) never let one pair saturate 4 seats and starve sibling token pairs on the
+/// same router, while single-pair Cartesian repeats stay strictly capped.
+pub fn select_r3a_seats_with_pure_hop_floors_and_pool_caps_and_token_pairs(
+    candidates: &[R3aSeatCandidateInput],
+    two_hop_token_pairs: Option<&[Option<(Address, Address)>]>,
+    cfg: &R3aSeatSelectionConfig,
+    synthesized_incumbent_token_pair: Option<(Address, Address)>,
+    two_hop_floor: usize,
+    three_hop_floor: usize,
+    max_3hop_seats_per_pool_pair: Option<usize>,
+    max_2hop_seats_per_pool: Option<usize>,
+) -> R3aSeatSelectionOutput {
     // D1-F: explicitly ignore retired capacity flag.
     let _ = cfg.has_capacity;
+
+    let canonical_pair = |p: Option<(Address, Address)>| -> Option<(Address, Address)> {
+        p.map(|(a, b)| if a <= b { (a, b) } else { (b, a) })
+    };
 
     let scan_cap = if cfg.distinct_scan_cap == 0 {
         usize::MAX
@@ -16079,8 +16114,8 @@ pub fn select_r3a_seats_with_pure_hop_floors_and_pool_caps(
 
     let mut filter_reasons: Vec<Option<R3aFilterReason>> = vec![None; candidates.len()];
     let mut seen_pool_sets: HashSet<String> = HashSet::with_capacity(candidates.len());
-    // `(orig_idx_or_neg1, candidate_ref)`
-    let mut distinct: Vec<(i32, &R3aSeatCandidateInput)> =
+    // `(orig_idx_or_neg1, candidate_ref, unordered_2hop_token_pair)`
+    let mut distinct: Vec<(i32, &R3aSeatCandidateInput, Option<(Address, Address)>)> =
         Vec::with_capacity(candidates.len().min(scan_cap).saturating_add(1));
 
     let mut pre_seat_capped_distinct = 0usize;
@@ -16107,7 +16142,14 @@ pub fn select_r3a_seats_with_pure_hop_floors_and_pool_caps(
             filter_reasons[cand_idx] = Some(pre_reason);
             continue;
         }
-        distinct.push((cand_idx as i32, cand));
+        let pair_opt = if cand.edge_ids.len() <= 2 {
+            two_hop_token_pairs
+                .and_then(|pairs| pairs.get(cand_idx).copied().flatten())
+                .map(|(a, b)| if a <= b { (a, b) } else { (b, a) })
+        } else {
+            None
+        };
+        distinct.push((cand_idx as i32, cand, pair_opt));
     }
     let distinct_pool_count = distinct.len().saturating_add(pre_seat_capped_distinct);
 
@@ -16117,9 +16159,14 @@ pub fn select_r3a_seats_with_pure_hop_floors_and_pool_caps(
         let synth_key = canonical_cycle_route_key(&synth.edge_ids);
         let already_in_distinct = distinct
             .iter()
-            .any(|(_, c)| canonical_cycle_route_key(&c.edge_ids) == synth_key);
+            .any(|(_, c, _)| canonical_cycle_route_key(&c.edge_ids) == synth_key);
         if !already_in_distinct {
-            distinct.insert(0, (-1, synth));
+            let synth_pair = if synth.edge_ids.len() <= 2 {
+                canonical_pair(synthesized_incumbent_token_pair)
+            } else {
+                None
+            };
+            distinct.insert(0, (-1, synth, synth_pair));
         }
     }
 
@@ -16158,17 +16205,20 @@ pub fn select_r3a_seats_with_pure_hop_floors_and_pool_caps(
     }
 }
 
+type TwoHopPoolPairKey<'a> = (&'a str, Option<(Address, Address)>);
+
 /// Core pure-spread + valid incumbent #1 + pure short-hop floor seat picker operating on `distinct`
 /// positions (`0..distinct.len()`) under `D1-F` (ZERO capacity, ZERO depth, ZERO `capacity * spread`):
 /// 1. Valid incumbent takes Seat #1 (counts toward `max_cycles` and toward its hop floor if 2-hop/3-hop);
 /// 2. Guarantee pure-spread short-hop floors if enough eligible candidates exist, applying pure-topology
-///    Pass-1 diversity caps (`max_2hop_seats_per_pool` with `>= 80%` single-dominant-hub exemption +
-///    `max_3hop_seats_per_pool_pair`) and Pass-2 lossless tiered backfill;
+///    Pass-1 diversity caps (`max_2hop_seats_per_pool` keyed by `(pool_key, unordered_token_pair)`
+///    with `>= 80%` single-dominant-hub exemption + `max_3hop_seats_per_pool_pair`) and Pass-2 lossless
+///    tiered backfill;
 /// 3. Fill remaining seats up to `max_cycles` strictly by merged pure-spread order (automatically
 ///    releasing unused slots when a hop bucket has fewer eligible candidates);
 /// 4. Final order preserves valid incumbent first, then original candidate spread order.
 fn select_short_protected_positions<'a>(
-    distinct: &[(i32, &'a R3aSeatCandidateInput)],
+    distinct: &[(i32, &'a R3aSeatCandidateInput, Option<(Address, Address)>)],
     cfg: &R3aSeatSelectionConfig,
     two_hop_floor: usize,
     three_hop_floor: usize,
@@ -16190,7 +16240,7 @@ fn select_short_protected_positions<'a>(
     let mut pinned_incumbents: Vec<usize> = Vec::new();
     let mut is_pinned = vec![false; distinct.len()];
     if !incumbent_keys.is_empty() {
-        for (pos, (_, c)) in distinct.iter().enumerate() {
+        for (pos, (_, c, _)) in distinct.iter().enumerate() {
             if pinned_incumbents.len() >= max_cycles {
                 break;
             }
@@ -16235,7 +16285,7 @@ fn select_short_protected_positions<'a>(
         }
         let first_short = distinct
             .iter()
-            .position(|(_, c)| c.edge_ids.len() <= 3)
+            .position(|(_, c, _)| c.edge_ids.len() <= 3)
             .unwrap_or(0);
         return vec![first_short];
     }
@@ -16243,32 +16293,38 @@ fn select_short_protected_positions<'a>(
     let cand_pairs: Vec<Vec<(&'a str, &'a str)>> = if max_3hop_seats_per_pool_pair.is_some() {
         distinct
             .iter()
-            .map(|&(_, c)| extract_three_plus_hop_pool_pairs(c))
+            .map(|&(_, c, _)| extract_three_plus_hop_pool_pairs(c))
             .collect()
     } else {
         Vec::new()
     };
-    let cand_two_hop_pools: Vec<Vec<&'a str>> = if max_2hop_seats_per_pool.is_some() {
+    let cand_two_hop_pools: Vec<Vec<TwoHopPoolPairKey<'a>>> = if max_2hop_seats_per_pool.is_some() {
         distinct
             .iter()
-            .map(|&(_, c)| extract_two_hop_pools(c))
+            .map(|&(_, c, pair_opt)| {
+                extract_two_hop_pools(c)
+                    .into_iter()
+                    .map(|pool| (pool, pair_opt))
+                    .collect()
+            })
             .collect()
     } else {
         Vec::new()
     };
 
-    // Pure-topology single-dominant-hub detection for 2-hop cycles: if a pool appears in
-    // `>= DOMINANT_2HOP_HUB_EXEMPT_PCT` (80%) of all eligible 2-hop candidates (`count >= 2`),
-    // exempt it from the 2-hop per-pool cap so single-active-maker frames never starve their own
-    // unwind pools.
+    // Pure-topology single-dominant-hub detection for 2-hop cycles: if a bare `pool_key` appears
+    // in `>= DOMINANT_2HOP_HUB_EXEMPT_PCT` (80%) of all eligible 2-hop candidates (`count >= 2`)
+    // across all token pairs, exempt that hub from the 2-hop per-`(pool, token_pair)` cap so
+    // single-active-maker multi-pair frames (e.g. Bombora `26708652 seq=59/61/72`) never starve
+    // their own unwind pools.
     let mut dominant_two_hop_hubs: FxHashSet<&'a str> = FxHashSet::default();
     if max_2hop_seats_per_pool.is_some() {
         let mut two_hop_total = 0usize;
         let mut two_hop_pool_freq: FxHashMap<&'a str, usize> = FxHashMap::default();
-        for (pos, &(_, c)) in distinct.iter().enumerate() {
+        for (pos, &(_, c, _)) in distinct.iter().enumerate() {
             if c.edge_ids.len() <= 2 {
                 two_hop_total += 1;
-                for &pool in &cand_two_hop_pools[pos] {
+                for &(pool, _) in &cand_two_hop_pools[pos] {
                     *two_hop_pool_freq.entry(pool).or_insert(0) += 1;
                 }
             }
@@ -16284,7 +16340,7 @@ fn select_short_protected_positions<'a>(
     }
 
     let mut pair_counts: FxHashMap<(&'a str, &'a str), usize> = FxHashMap::default();
-    let mut two_hop_pool_counts: FxHashMap<&'a str, usize> = FxHashMap::default();
+    let mut two_hop_pool_counts: FxHashMap<TwoHopPoolPairKey<'a>, usize> = FxHashMap::default();
 
     let can_admit_3hop = |pos: usize,
                           counts: &FxHashMap<(&'a str, &'a str), usize>,
@@ -16301,7 +16357,7 @@ fn select_short_protected_positions<'a>(
             .all(|pair| counts.get(pair).copied().unwrap_or(0) < cap)
     };
     let can_admit_2hop = |pos: usize,
-                          counts: &FxHashMap<&'a str, usize>,
+                          counts: &FxHashMap<TwoHopPoolPairKey<'a>, usize>,
                           cap_opt: Option<usize>,
                           allow_novel_bonus: bool|
      -> bool {
@@ -16318,12 +16374,12 @@ fn select_short_protected_positions<'a>(
         let mut introduces_unseen_pool = false;
         let mut max_non_dom_count = 0usize;
         let mut has_non_dom = false;
-        for &pool in pools {
-            if dominant_two_hop_hubs.contains(pool) {
+        for &pool_pair_key in pools {
+            if dominant_two_hop_hubs.contains(pool_pair_key.0) {
                 continue;
             }
             has_non_dom = true;
-            let c = counts.get(pool).copied().unwrap_or(0);
+            let c = counts.get(&pool_pair_key).copied().unwrap_or(0);
             if c == 0 {
                 introduces_unseen_pool = true;
             }
@@ -16343,15 +16399,15 @@ fn select_short_protected_positions<'a>(
     };
     let record_admitted = |pos: usize,
                            p3_counts: &mut FxHashMap<(&'a str, &'a str), usize>,
-                           p2_counts: &mut FxHashMap<&'a str, usize>| {
+                           p2_counts: &mut FxHashMap<TwoHopPoolPairKey<'a>, usize>| {
         if !cand_pairs.is_empty() {
             for &pair in &cand_pairs[pos] {
                 *p3_counts.entry(pair).or_insert(0) += 1;
             }
         }
         if !cand_two_hop_pools.is_empty() {
-            for &pool in &cand_two_hop_pools[pos] {
-                *p2_counts.entry(pool).or_insert(0) += 1;
+            for &pool_pair_key in &cand_two_hop_pools[pos] {
+                *p2_counts.entry(pool_pair_key).or_insert(0) += 1;
             }
         }
     };
@@ -16359,7 +16415,7 @@ fn select_short_protected_positions<'a>(
     let short_cycles: Vec<usize> = distinct
         .iter()
         .enumerate()
-        .filter_map(|(pos, (_, c))| (c.edge_ids.len() <= 3).then_some(pos))
+        .filter_map(|(pos, (_, c, _))| (c.edge_ids.len() <= 3).then_some(pos))
         .collect();
 
     if short_cycles.is_empty() {

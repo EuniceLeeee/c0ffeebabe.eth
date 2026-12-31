@@ -684,7 +684,7 @@ impl DryRunWaveSink {
                 &disp,
                 pre_sign_ms,
                 None,
-                Some(vec!["dry-run".to_string()]),
+                Some(planned_target_builders_for_dry_run(candidate, ctx)),
                 None,
             );
             return disp;
@@ -722,7 +722,7 @@ impl DryRunWaveSink {
                 &disp,
                 pre_sign_ms,
                 None,
-                Some(vec!["dry-run".to_string()]),
+                Some(planned_target_builders_for_dry_run(candidate, ctx)),
                 None,
             );
             return disp;
@@ -759,7 +759,7 @@ impl DryRunWaveSink {
                     &disp,
                     pre_sign_ms,
                     None,
-                    Some(vec!["dry-run".to_string()]),
+                    Some(planned_target_builders_for_dry_run(candidate, ctx)),
                     None,
                 );
                 return disp;
@@ -799,7 +799,7 @@ impl DryRunWaveSink {
                     &disp,
                     clock.now_unix_ms(),
                     Some(nonce),
-                    Some(vec!["dry-run".to_string()]),
+                    Some(planned_target_builders_for_dry_run(candidate, ctx)),
                     None,
                 );
                 return disp;
@@ -843,7 +843,7 @@ impl DryRunWaveSink {
                 &disp,
                 signed.first_wave_ready_at_ms,
                 Some(signed.nonce),
-                Some(vec!["dry-run".to_string()]),
+                Some(planned_target_builders_for_dry_run(candidate, ctx)),
                 None,
             );
             return disp;
@@ -903,11 +903,53 @@ impl DryRunWaveSink {
             &disp,
             signed.first_wave_ready_at_ms,
             Some(signed.nonce),
-            Some(vec!["dry-run".to_string()]),
+            Some(planned_target_builders_for_dry_run(candidate, ctx)),
             Some(eff_rev),
         );
         disp
     }
+}
+
+/// Derives the planned logical target builders for `DryRunWaveSink` `CP-5` checkpoints from
+/// `ctx.target_channels` (deduped, preserving order) so offline dry-run replay audits evaluate
+/// against real target builders instead of a hardcoded `"dry-run"` placeholder.
+pub fn planned_target_builders_for_dry_run(
+    candidate: &WaveCandidate,
+    ctx: &SubmissionContext,
+) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut push_unique = |label: &str| {
+        if !out.iter().any(|existing| existing == label) {
+            out.push(label.to_string());
+        }
+    };
+    let is_bombora = candidate
+        .stream_name
+        .to_ascii_lowercase()
+        .contains("bombora")
+        || ctx
+            .overlay_builder_stream
+            .as_deref()
+            .is_some_and(|s| s.to_ascii_lowercase().contains("bombora"));
+    for &ch in &ctx.target_channels {
+        match ch {
+            WaveChannelKind::BuilderBundle => {
+                if is_bombora {
+                    push_unique("bombora");
+                } else {
+                    push_unique("titan");
+                }
+            }
+            WaveChannelKind::MevBlocker => push_unique("mev-blocker"),
+            WaveChannelKind::Servo => push_unique("servo"),
+            WaveChannelKind::MevShare => push_unique("mev-share"),
+            WaveChannelKind::DryRun => {}
+        }
+    }
+    if out.is_empty() {
+        out.push("dry-run".to_string());
+    }
+    out
 }
 
 impl WaveSink for DryRunWaveSink {
@@ -7943,6 +7985,164 @@ mod tests {
         assert_eq!(c15_cps[1].maker_slot.as_deref(), Some("slot0"));
         assert_eq!(c15_cps[1].chunk_count, Some(8));
         assert_eq!(c15_cps[1].scale_down_bps, None);
+    }
+
+    #[test]
+    fn r001_planned_target_builders_for_dry_run_maps_all_channels_and_fallback() {
+        let now_ms = 1_798_600_000_000u64;
+        let clock = VirtualClock::new(now_ms);
+        let tb = 26_747_496u64;
+
+        let mut cand_titan = sample_candidate(
+            &mev_contracts::format_logical_replacement_uuid_for_maker_slot("titan-eu", tb, 0, 0),
+            101,
+            now_ms,
+        );
+        cand_titan.stream_name = "titan-eu".to_string();
+        assert_eq!(
+            planned_target_builders_for_dry_run(
+                &cand_titan,
+                &SubmissionContext {
+                    target_channels: vec![WaveChannelKind::BuilderBundle],
+                    ..SubmissionContext::default()
+                },
+            ),
+            vec!["titan".to_string()]
+        );
+
+        let mut cand_bombora = cand_titan.clone();
+        cand_bombora.stream_name = "bombora-us".to_string();
+        assert_eq!(
+            planned_target_builders_for_dry_run(
+                &cand_bombora,
+                &SubmissionContext {
+                    target_channels: vec![WaveChannelKind::BuilderBundle],
+                    ..SubmissionContext::default()
+                },
+            ),
+            vec!["bombora".to_string()]
+        );
+        assert_eq!(
+            planned_target_builders_for_dry_run(
+                &cand_titan,
+                &SubmissionContext {
+                    target_channels: vec![WaveChannelKind::BuilderBundle],
+                    overlay_builder_stream: Some("bombora".to_string()),
+                    ..SubmissionContext::default()
+                },
+            ),
+            vec!["bombora".to_string()]
+        );
+
+        assert_eq!(
+            planned_target_builders_for_dry_run(
+                &cand_titan,
+                &SubmissionContext {
+                    target_channels: vec![WaveChannelKind::MevBlocker],
+                    ..SubmissionContext::default()
+                },
+            ),
+            vec!["mev-blocker".to_string()]
+        );
+        assert_eq!(
+            planned_target_builders_for_dry_run(
+                &cand_titan,
+                &SubmissionContext {
+                    target_channels: vec![WaveChannelKind::Servo],
+                    ..SubmissionContext::default()
+                },
+            ),
+            vec!["servo".to_string()]
+        );
+        assert_eq!(
+            planned_target_builders_for_dry_run(
+                &cand_titan,
+                &SubmissionContext {
+                    target_channels: vec![WaveChannelKind::MevShare],
+                    ..SubmissionContext::default()
+                },
+            ),
+            vec!["mev-share".to_string()]
+        );
+
+        // Dedup preserving order + ignore DryRun
+        assert_eq!(
+            planned_target_builders_for_dry_run(
+                &cand_titan,
+                &SubmissionContext {
+                    target_channels: vec![
+                        WaveChannelKind::BuilderBundle,
+                        WaveChannelKind::DryRun,
+                        WaveChannelKind::MevShare,
+                        WaveChannelKind::BuilderBundle,
+                        WaveChannelKind::Servo,
+                        WaveChannelKind::MevBlocker,
+                        WaveChannelKind::Servo,
+                    ],
+                    ..SubmissionContext::default()
+                },
+            ),
+            vec![
+                "titan".to_string(),
+                "mev-share".to_string(),
+                "servo".to_string(),
+                "mev-blocker".to_string(),
+            ]
+        );
+
+        // Empty or DryRun-only falls back cleanly to ["dry-run"]
+        assert_eq!(
+            planned_target_builders_for_dry_run(&cand_titan, &SubmissionContext::default()),
+            vec!["dry-run".to_string()]
+        );
+        assert_eq!(
+            planned_target_builders_for_dry_run(
+                &cand_titan,
+                &SubmissionContext {
+                    target_channels: vec![WaveChannelKind::DryRun],
+                    ..SubmissionContext::default()
+                },
+            ),
+            vec!["dry-run".to_string()]
+        );
+
+        // End-to-end DryRunWaveSink CP-5 stamps planned target_builders while preserving dry_run mode/channel
+        use mev_contracts::{CheckpointRecordV1, CheckpointRunMode};
+        struct LocalCpEmitter {
+            records: Mutex<Vec<CheckpointRecordV1>>,
+        }
+        impl CheckpointAuditEmitter for LocalCpEmitter {
+            fn emit_checkpoint(&self, record: CheckpointRecordV1) {
+                lock_unpoisoned(&self.records).push(record);
+            }
+            fn checkpoint_run_mode(&self) -> CheckpointRunMode {
+                CheckpointRunMode::DryRun
+            }
+            fn checkpoint_binary_git_sha(&self) -> String {
+                "r001polishsha".to_string()
+            }
+        }
+        let emitter = Arc::new(LocalCpEmitter {
+            records: Mutex::new(Vec::new()),
+        });
+        let dry_sink = DryRunWaveSink::new(1, TEST_ANVIL_PK_0, sample_dry_run_safety_config())
+            .with_checkpoint_emitter(Arc::clone(&emitter) as Arc<dyn CheckpointAuditEmitter>);
+        cand_titan.target_block = tb;
+        let disp = dry_sink.submit_wave_with_context(
+            &cand_titan,
+            &SubmissionContext {
+                target_channels: vec![WaveChannelKind::BuilderBundle],
+                ..SubmissionContext::default()
+            },
+            &clock,
+        );
+        assert_eq!(disp.kind, WaveDispositionKind::DryRunSignedReady);
+        assert_eq!(disp.channel, WaveChannelKind::DryRun);
+        let cps = lock_unpoisoned(&emitter.records).clone();
+        assert_eq!(cps.len(), 1);
+        assert_eq!(cps[0].mode, CheckpointRunMode::DryRun);
+        assert_eq!(cps[0].channel.as_deref(), Some("dry_run"));
+        assert_eq!(cps[0].target_builders, Some(vec!["titan".to_string()]));
     }
 
     #[test]
